@@ -2,8 +2,11 @@ package io.github.yukonga.kanvassvg
 
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.Color as ComposeColor
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.isSpecified
+import androidx.compose.ui.graphics.toArgb
 
 /** A clickable `<a>` link region in CSS layout coordinates of the rendered SVG. */
 public class SvgLinkRegion(
@@ -303,6 +306,7 @@ public class SvgRenderOptions private constructor(
     public val styleSheetLoader: SvgStyleSheetLoader?,
     public val additionalCss: String?,
     public val defaultFontFamily: String?,
+    public val currentColor: ComposeColor,
     public val renderDpi: Float,
     public val viewBox: SvgRect?,
     public val preserveAspectRatio: String?,
@@ -326,6 +330,7 @@ public class SvgRenderOptions private constructor(
             styleSheetLoader == other.styleSheetLoader &&
             additionalCss == other.additionalCss &&
             defaultFontFamily == other.defaultFontFamily &&
+            currentColor == other.currentColor &&
             renderDpi == other.renderDpi &&
             viewBox == other.viewBox &&
             preserveAspectRatio == other.preserveAspectRatio &&
@@ -345,6 +350,7 @@ public class SvgRenderOptions private constructor(
         result = 31 * result + styleSheetLoader.hashCode()
         result = 31 * result + additionalCss.hashCode()
         result = 31 * result + defaultFontFamily.hashCode()
+        result = 31 * result + currentColor.hashCode()
         result = 31 * result + renderDpi.hashCode()
         result = 31 * result + (viewBox?.hashCode() ?: 0)
         result = 31 * result + (preserveAspectRatio?.hashCode() ?: 0)
@@ -357,7 +363,7 @@ public class SvgRenderOptions private constructor(
     override fun toString(): String =
         "SvgRenderOptions(viewport=$viewport, maxLayoutSide=$maxLayoutSide, maxRasterSide=$maxRasterSide, " +
             "maxRasterScale=$maxRasterScale, darkMode=$darkMode, fragment=$fragment, " +
-            "defaultFontFamily=$defaultFontFamily, renderDpi=$renderDpi, viewBox=$viewBox, " +
+            "defaultFontFamily=$defaultFontFamily, currentColor=$currentColor, renderDpi=$renderDpi, viewBox=$viewBox, " +
             "preserveAspectRatio=$preserveAspectRatio, targetId=$targetId, " +
             "softwareFiltering=$softwareFiltering, displayListCachePolicy=$displayListCachePolicy)"
 
@@ -395,6 +401,12 @@ public class SvgRenderOptions private constructor(
         /** Font family inherited by the root document when it supplies none. Use `serif` for the AndroidSVG default. */
         public var defaultFontFamily: String? = null
 
+        /**
+         * Default root CSS `color` inherited by `currentColor` references when the SVG does not specify `color`.
+         * Applies in both [SvgInput.Static] and [SvgInput.Readme] modes; leave [ComposeColor.Unspecified] for standard CSS defaults.
+         */
+        public var currentColor: ComposeColor = ComposeColor.Unspecified
+
         /** Dots-per-inch factor used to convert physical CSS units (`in`, `cm`, `mm`, `q`, `pt`, `pc`). Defaults to 96 DPI. */
         public var renderDpi: Float = DEFAULT_RENDER_DPI
 
@@ -425,6 +437,7 @@ public class SvgRenderOptions private constructor(
             styleSheetLoader = source.styleSheetLoader
             additionalCss = source.additionalCss
             defaultFontFamily = source.defaultFontFamily
+            currentColor = source.currentColor
             renderDpi = source.renderDpi
             viewBox = source.viewBox
             preserveAspectRatio = source.preserveAspectRatio
@@ -454,6 +467,7 @@ public class SvgRenderOptions private constructor(
                 styleSheetLoader = styleSheetLoader,
                 additionalCss = additionalCss,
                 defaultFontFamily = defaultFontFamily,
+                currentColor = currentColor,
                 renderDpi = renderDpi,
                 viewBox = viewBox,
                 preserveAspectRatio = preserveAspectRatio,
@@ -565,6 +579,7 @@ public class ParsedSvgDocument internal constructor(
                 styleSheetLoader = options.styleSheetLoader?.let { loader -> loader::load },
                 additionalCss = options.additionalCss,
                 defaultFontFamily = options.defaultFontFamily,
+                defaultColor = options.currentColor.toCssColorString(),
                 renderDpi = options.renderDpi,
                 viewBoxOverride = options.viewBox,
                 preserveAspectRatioOverride = options.preserveAspectRatio,
@@ -602,6 +617,7 @@ public class ParsedSvgDocument internal constructor(
             styleSheetLoader = options.styleSheetLoader?.let { loader -> loader::load },
             additionalCss = options.additionalCss,
             defaultFontFamily = options.defaultFontFamily,
+            defaultColor = options.currentColor.toCssColorString(),
             renderDpi = options.renderDpi,
             viewBoxOverride = options.viewBox,
             preserveAspectRatioOverride = options.preserveAspectRatio,
@@ -638,6 +654,7 @@ public class ParsedSvgDocument internal constructor(
                 styleSheetLoader = options.styleSheetLoader?.let { loader -> loader::load },
                 additionalCss = options.additionalCss,
                 defaultFontFamily = options.defaultFontFamily,
+                defaultColor = options.currentColor.toCssColorString(),
                 renderDpi = options.renderDpi,
                 viewBoxOverride = options.viewBox,
                 preserveAspectRatioOverride = options.preserveAspectRatio,
@@ -720,6 +737,7 @@ public class ParsedSvgDocument internal constructor(
                 styleSheetLoader = trackedStyleSheetLoader,
                 additionalCss = options.additionalCss,
                 defaultFontFamily = options.defaultFontFamily,
+                defaultColor = options.currentColor.toCssColorString(),
                 renderDpi = options.renderDpi,
                 viewBoxOverride = options.viewBox,
                 preserveAspectRatioOverride = options.preserveAspectRatio,
@@ -769,11 +787,34 @@ public fun parseSvgDocumentResult(
     is SvgResult.Failure -> parsed
 }
 
+/**
+ * Parses an SVG XML string, returning a detailed [SvgResult].
+ * [SvgParseOptions.maxBytes] bounds the UTF-8 encoded size and entity expansion and supplies resource limits for each render.
+ */
+public fun parseSvgDocumentResult(
+    svg: String,
+    options: SvgParseOptions = SvgParseOptions.Default,
+): SvgResult<ParsedSvgDocument> {
+    if (svg.length > options.maxBytes) {
+        return SvgResult.Failure(
+            SvgFailureReason.InputLimitExceeded,
+            "SVG input exceeds maxBytes (${options.maxBytes})",
+        )
+    }
+    return parseSvgDocumentResult(svg.encodeToByteArray(), options)
+}
+
 /** Convenience overload of [parseSvgDocumentResult] returning the parsed document or null for malformed or rejected input. */
 public fun parseSvgDocument(
     bytes: ByteArray,
     options: SvgParseOptions = SvgParseOptions.Default,
 ): ParsedSvgDocument? = parseSvgDocumentResult(bytes, options).getOrNull()
+
+/** Convenience overload of [parseSvgDocumentResult] accepting an SVG XML string and returning the parsed document or null. */
+public fun parseSvgDocument(
+    svg: String,
+    options: SvgParseOptions = SvgParseOptions.Default,
+): ParsedSvgDocument? = parseSvgDocumentResult(svg, options).getOrNull()
 
 /**
  * Parses and rasterizes an SVG into a Compose [ImageBitmap] synchronously, returning a detailed [SvgResult].
@@ -788,9 +829,50 @@ public fun renderSvgImageResult(
     is SvgResult.Failure -> parsed
 }
 
+/**
+ * Parses and rasterizes an SVG XML string into a Compose [ImageBitmap] synchronously, returning a detailed [SvgResult].
+ * Call off the UI thread where possible for expensive inputs. In a browser, call after Compose's graphics runtime is ready.
+ */
+public fun renderSvgImageResult(
+    svg: String,
+    parseOptions: SvgParseOptions = SvgParseOptions.Default,
+    renderOptions: SvgRenderOptions = SvgRenderOptions.Default,
+): SvgResult<SvgImageRaster> = when (val parsed = parseSvgDocumentResult(svg, parseOptions)) {
+    is SvgResult.Success -> parsed.value.renderResult(renderOptions)
+    is SvgResult.Failure -> parsed
+}
+
 /** Convenience overload of [renderSvgImageResult] returning the rendered [SvgImageRaster] or null on failure. */
 public fun renderSvgImage(
     bytes: ByteArray,
     parseOptions: SvgParseOptions = SvgParseOptions.Default,
     renderOptions: SvgRenderOptions = SvgRenderOptions.Default,
 ): SvgImageRaster? = renderSvgImageResult(bytes, parseOptions, renderOptions).getOrNull()
+
+/** Convenience overload of [renderSvgImageResult] accepting an SVG XML string and returning the rendered [SvgImageRaster] or null. */
+public fun renderSvgImage(
+    svg: String,
+    parseOptions: SvgParseOptions = SvgParseOptions.Default,
+    renderOptions: SvgRenderOptions = SvgRenderOptions.Default,
+): SvgImageRaster? = renderSvgImageResult(svg, parseOptions, renderOptions).getOrNull()
+
+private fun ComposeColor.toCssColorString(): String? {
+    if (!isSpecified) return null
+    val argb = toArgb()
+    val hex = "0123456789abcdef"
+    val r = (argb ushr 16) and 0xff
+    val g = (argb ushr 8) and 0xff
+    val b = argb and 0xff
+    val a = (argb ushr 24) and 0xff
+    return buildString(9) {
+        append('#')
+        append(hex[r ushr 4])
+        append(hex[r and 0xf])
+        append(hex[g ushr 4])
+        append(hex[g and 0xf])
+        append(hex[b ushr 4])
+        append(hex[b and 0xf])
+        append(hex[a ushr 4])
+        append(hex[a and 0xf])
+    }
+}

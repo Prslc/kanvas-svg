@@ -2,15 +2,24 @@ package io.github.yukonga.kanvassvg
 
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asComposeCanvas
+import androidx.compose.ui.graphics.asComposeColorFilter
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import io.github.yukonga.kanvassvg.graphics.Bitmap
+import org.jetbrains.skia.BlendMode as SkBlendMode
+import org.jetbrains.skia.ColorFilter as SkColorFilter
+import kotlin.math.abs
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -167,9 +176,12 @@ class ParsedSvgDocumentTest {
             darkMode = true
             fragment = "view"
             defaultFontFamily = "serif"
+            currentColor = Color(0xCC112233)
             displayListCachePolicy = SvgDisplayListCachePolicy.Always
         }
         assertEquals(baseRender, baseRender.newBuilder().build())
+        assertEquals(Color(0xCC112233), baseRender.newBuilder().build().currentColor)
+        assertEquals(Color.Unspecified, SvgRenderOptions.Default.currentColor)
         assertEquals(
             SvgDisplayListCachePolicy.Disabled,
             baseRender.newBuilder().apply { displayListCachePolicy = SvgDisplayListCachePolicy.Disabled }.build().displayListCachePolicy,
@@ -394,5 +406,171 @@ class ParsedSvgDocumentTest {
         assertNotNull(extDoc.draw(bmp3.newCanvas().asComposeCanvas(), Size(20f, 20f), alwaysOpts))
         assertEquals(2, resolveCalls, "clearCache() should force re-recording with updated external resources")
         assertEquals(0xff00ff00.toInt(), bmp3.asImageBitmap().toPixelMap()[10, 10].toArgb())
+    }
+
+    @Test
+    fun stringOverloadsParseAndEnforceByteLimits() = svgRasterTest {
+        val svg = """<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><rect width="16" height="8" fill="lime"/></svg>"""
+        val doc = assertNotNull(parseSvgDocument(svg))
+        assertEquals(16f, doc.intrinsicWidth)
+        assertEquals(8f, doc.intrinsicHeight)
+
+        val raster = assertNotNull(renderSvgImage(svg, renderOptions = SvgRenderOptions { maxRasterScale = 1f }))
+        assertEquals(16, raster.width)
+        assertEquals(8, raster.height)
+        assertEquals(Color.Green, raster.bitmap.toPixelMap()[8, 4])
+
+        // Early char-length guard rejects oversized strings without allocating full UTF-8 buffers.
+        val tooLong = parseSvgDocumentResult(svg, SvgParseOptions { maxBytes = svg.length - 1 })
+        assertEquals(SvgFailureReason.InputLimitExceeded, tooLong.failureOrNull()?.reason)
+
+        // Multibyte UTF-8 characters (3 bytes each) still obey maxBytes even when string.length <= maxBytes.
+        val multibyteSvg = """<svg width="8" height="8"><title>中文标题</title><rect width="8" height="8"/></svg>"""
+        val utf8Bytes = multibyteSvg.encodeToByteArray().size
+        assertTrue(multibyteSvg.length < utf8Bytes)
+        val multiFail = renderSvgImageResult(multibyteSvg, SvgParseOptions { maxBytes = multibyteSvg.length })
+        assertEquals(SvgFailureReason.InputLimitExceeded, multiFail.failureOrNull()?.reason)
+        assertTrue(renderSvgImageResult(multibyteSvg, SvgParseOptions { maxBytes = utf8Bytes }).isSuccess)
+    }
+
+    @Test
+    fun currentColorInjectsRootColorRespectsCascadeAndWorksInReadmeMode() = svgRasterTest {
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="30" height="10">
+                <rect x="0" y="0" width="10" height="10" fill="currentColor"/>
+                <g color="#ff0000">
+                    <rect x="10" y="0" width="10" height="10" fill="currentColor"/>
+                </g>
+                <rect x="20" y="0" width="10" height="10" fill="currentColor" opacity="1"/>
+            </svg>
+        """.trimIndent()
+
+        // Default (Color.Unspecified) keeps standard CSS default black.
+        val defaultRaster = assertNotNull(renderSvgImage(svg, renderOptions = SvgRenderOptions { maxRasterScale = 1f }))
+        assertEquals(0xff000000.toInt(), defaultRaster.bitmap.toPixelMap()[5, 5].toArgb())
+        assertEquals(0xffff0000.toInt(), defaultRaster.bitmap.toPixelMap()[15, 5].toArgb())
+
+        // Translucent currentColor applies to inherited currentColor while author color="#ff0000" takes precedence.
+        val tintedOpts = SvgRenderOptions {
+            maxRasterScale = 1f
+            currentColor = Color(0x802060c0)
+        }
+        val tinted = assertNotNull(renderSvgImage(svg, renderOptions = tintedOpts))
+        val tintedPx = tinted.bitmap.toPixelMap()[5, 5].toArgb()
+        assertEquals(0x80, (tintedPx ushr 24) and 0xff)
+        assertTrue(abs(((tintedPx ushr 16) and 0xff) - 0x20) <= 2)
+        assertTrue(abs(((tintedPx ushr 8) and 0xff) - 0x60) <= 2)
+        assertTrue(abs((tintedPx and 0xff) - 0xc0) <= 2)
+        assertEquals(0xffff0000.toInt(), tinted.bitmap.toPixelMap()[15, 5].toArgb())
+
+        // Color.Transparent is specified and overrides to transparent.
+        val transparent = assertNotNull(
+            renderSvgImage(svg, renderOptions = SvgRenderOptions { maxRasterScale = 1f; currentColor = Color.Transparent }),
+        )
+        assertEquals(0, transparent.bitmap.toPixelMap()[5, 5].toArgb())
+
+        // Readme mode also honors typed currentColor (unlike additionalCss which is ignored in Readme mode).
+        val readme = assertNotNull(
+            renderSvgImage(
+                svg,
+                parseOptions = SvgParseOptions { input = SvgInput.Readme },
+                renderOptions = SvgRenderOptions { maxRasterScale = 1f; currentColor = Color(0xff00aa44) },
+            ),
+        )
+        assertEquals(0xff00aa44.toInt(), readme.bitmap.toPixelMap()[5, 5].toArgb())
+        assertEquals(0xffff0000.toInt(), readme.bitmap.toPixelMap()[15, 5].toArgb())
+
+        // Embedded <image> SVG stays isolated and does not inherit outer currentColor (SVG 2 §2.2-2.3).
+        val embeddedData = "data:image/svg+xml,%3Csvg%20xmlns%3D'http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg'%20width%3D'10'%20height%3D'10'%3E%3Crect%20width%3D'10'%20height%3D'10'%20fill%3D'currentColor'%2F%3E%3C%2Fsvg%3E"
+        val outerWithImage = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="10">
+                <rect x="0" y="0" width="10" height="10" fill="currentColor"/>
+                <image x="10" y="0" width="10" height="10" href="$embeddedData"/>
+            </svg>
+        """.trimIndent()
+        val isolated = assertNotNull(
+            renderSvgImage(outerWithImage, renderOptions = SvgRenderOptions { maxRasterScale = 1f; currentColor = Color(0xff0055ff) }),
+        )
+        assertEquals(0xff0055ff.toInt(), isolated.bitmap.toPixelMap()[5, 5].toArgb())
+        assertEquals(0xff000000.toInt(), isolated.bitmap.toPixelMap()[15, 5].toArgb())
+
+        // Direct draw display-list cache keys on currentColor so switching colors never replays stale cache.
+        val doc = assertNotNull(parseSvgDocument(svg))
+        val bmpBlue = Bitmap.createBitmap(30, 10, Bitmap.Config.ARGB_8888)
+        val bmpGreen = Bitmap.createBitmap(30, 10, Bitmap.Config.ARGB_8888)
+        assertNotNull(doc.draw(bmpBlue.newCanvas().asComposeCanvas(), Size(30f, 10f), SvgRenderOptions { currentColor = Color.Blue }))
+        assertNotNull(doc.draw(bmpGreen.newCanvas().asComposeCanvas(), Size(30f, 10f), SvgRenderOptions { currentColor = Color.Green }))
+        assertEquals(Color.Blue.toArgb(), bmpBlue.asImageBitmap().toPixelMap()[5, 5].toArgb())
+        assertEquals(Color.Green.toArgb(), bmpGreen.asImageBitmap().toPixelMap()[5, 5].toArgb())
+    }
+
+    @Test
+    fun svgPainterExposesIntrinsicSizeLinksGroupAlphaTintAndCacheReuse() = svgRasterTest {
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20">
+                <a href="https://example.com/icon">
+                    <rect x="0" y="0" width="30" height="20" fill="#ff0000"/>
+                    <rect x="10" y="0" width="30" height="20" fill="#ff0000"/>
+                </a>
+            </svg>
+        """.trimIndent()
+        val doc = assertNotNull(parseSvgDocument(svg))
+        val painter = SvgPainter(doc)
+        val samePainter = SvgPainter(doc)
+        val customPainter = SvgPainter(doc, SvgRenderOptions { viewport = SvgSize(80, 40) })
+        val oversizedPainter = SvgPainter(doc, SvgRenderOptions { maxLayoutSide = 10 })
+
+        assertEquals(painter, samePainter)
+        assertEquals(painter.hashCode(), samePainter.hashCode())
+        assertNotEquals(painter, customPainter)
+        assertEquals(Size(40f, 20f), painter.intrinsicSize)
+        assertEquals(Size(80f, 40f), customPainter.intrinsicSize)
+        assertEquals(Size.Unspecified, oversizedPainter.intrinsicSize)
+
+        fun drawPainter(
+            target: SvgPainter,
+            width: Int,
+            height: Int,
+            alpha: Float = 1f,
+            colorFilter: ColorFilter? = null,
+        ): Bitmap {
+            val bmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            CanvasDrawScope().draw(
+                density = Density(1f),
+                layoutDirection = LayoutDirection.Ltr,
+                canvas = bmp.newCanvas().asComposeCanvas(),
+                size = Size(width.toFloat(), height.toFloat()),
+            ) {
+                with(target) { draw(size, alpha = alpha, colorFilter = colorFilter) }
+            }
+            return bmp
+        }
+
+        // First draw records display list and updates linkRegions / hitTest.
+        val first = drawPainter(painter, 40, 20)
+        assertEquals(0xffff0000.toInt(), first.asImageBitmap().toPixelMap()[20, 10].toArgb())
+        assertEquals(1, painter.linkRegions.size)
+        assertEquals("https://example.com/icon", painter.hitTest(20f, 10f)?.href)
+        assertEquals(0, doc.displayListCacheHits)
+
+        // Group alpha=0.5 composites overlapping red rects as ONE group (same alpha on overlapped center and non-overlapped left)
+        // AND reuses the cached display list without re-recording.
+        val halfAlpha = drawPainter(painter, 40, 20, alpha = 0.5f)
+        val halfPixels = halfAlpha.asImageBitmap().toPixelMap()
+        val leftAlpha = (halfPixels[5, 10].toArgb() ushr 24) and 0xff
+        val overlapAlpha = (halfPixels[20, 10].toArgb() ushr 24) and 0xff
+        assertTrue(leftAlpha in 126..130, "Expected ~0.5 group alpha, got $leftAlpha")
+        assertEquals(leftAlpha, overlapAlpha, "Overlapping shapes must composite as one group under Painter alpha")
+        assertEquals(1, doc.displayListCacheHits)
+
+        // ColorFilter.tint recolors the SVG cleanly while still hitting the cached display list.
+        val blueTint = assertNotNull(SkColorFilter.makeBlend(Color.Blue.toArgb(), SkBlendMode.SRC_IN)).asComposeColorFilter()
+        val tinted = drawPainter(painter, 40, 20, colorFilter = blueTint)
+        assertEquals(Color.Blue.toArgb(), tinted.asImageBitmap().toPixelMap()[20, 10].toArgb())
+        assertEquals(2, doc.displayListCacheHits)
+
+        // alpha=0 produces transparent output cleanly.
+        val invisible = drawPainter(painter, 40, 20, alpha = 0f)
+        assertEquals(0, invisible.asImageBitmap().toPixelMap()[20, 10].toArgb())
     }
 }

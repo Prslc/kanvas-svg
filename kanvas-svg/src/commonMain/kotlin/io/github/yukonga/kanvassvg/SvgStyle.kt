@@ -135,6 +135,7 @@ internal class SvgStyles(
     private val inheritedFonts: SvgFontResources? = null,
     private val defaultFontFamily: String? = null,
     private val loadWebFont: ((SvgFontSource, String?, Int, Boolean) -> SvgResolvedFont?)? = null,
+    private val defaultColor: String? = null,
 ) {
     var sourceDocument: SvgDocument? = null
         private set
@@ -580,8 +581,9 @@ internal class SvgStyles(
         }
         fun apply(declaration: Declaration, layer: Int, order: Int) =
             cascade.apply(declaration, 0L, order, layer)
-        if (node === root && parent == null && defaultFontFamily != null) {
-            applyUa(Declaration("font-family", defaultFontFamily), 0)
+        if (node === root && parent == null) {
+            if (defaultFontFamily != null) applyUa(Declaration("font-family", defaultFontFamily), 0)
+            if (defaultColor != null) applyUa(Declaration("color", defaultColor), 0)
         }
         val clipsViewport = node.name in clippedViewportElements &&
             (node.name != "svg" || links[node] != null || shadow?.root === node)

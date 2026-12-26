@@ -1,8 +1,11 @@
 package io.github.yukonga.kanvassvg
 
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.asSkiaColorFilter
 import androidx.compose.ui.graphics.skiaCanvas
 import io.github.yukonga.kanvassvg.graphics.Canvas
+import org.jetbrains.skia.Paint as SkPaint
 import org.jetbrains.skia.Picture
 import org.jetbrains.skia.PictureRecorder
 import org.jetbrains.skia.Rect as SkRect
@@ -57,5 +60,27 @@ internal actual fun recordSvgDisplayList(
         throw error
     } finally {
         recorder.close()
+    }
+}
+
+internal actual fun withSvgPainterLayer(
+    composeCanvas: ComposeCanvas,
+    width: Float,
+    height: Float,
+    alpha: Float,
+    colorFilter: ColorFilter?,
+    draw: () -> Unit,
+) {
+    val skCanvas = composeCanvas.skiaCanvas
+    val paint = SkPaint().apply {
+        this.alpha = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        this.colorFilter = colorFilter?.asSkiaColorFilter()
+    }
+    val save = skCanvas.saveLayer(SkRect.makeWH(width, height), paint)
+    try {
+        draw()
+    } finally {
+        skCanvas.restoreToCount(save)
+        paint.close()
     }
 }

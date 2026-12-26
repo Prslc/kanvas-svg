@@ -1,6 +1,7 @@
 package io.github.yukonga.kanvassvg
 
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.ColorFilter
 import io.github.yukonga.kanvassvg.graphics.Canvas
 import kotlin.concurrent.atomics.AtomicInt
 import kotlin.concurrent.atomics.AtomicReference
@@ -27,6 +28,15 @@ internal expect fun recordSvgDisplayList(
     recordHeight: Float,
     draw: (Canvas) -> Unit,
 ): SvgDisplayList?
+
+internal expect fun withSvgPainterLayer(
+    composeCanvas: ComposeCanvas,
+    width: Float,
+    height: Float,
+    alpha: Float,
+    colorFilter: ColorFilter?,
+    draw: () -> Unit,
+)
 
 internal data class DisplayListCacheKey(
     val options: SvgRenderOptions,

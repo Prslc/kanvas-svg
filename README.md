@@ -32,7 +32,7 @@ when (val result = renderSvgImageResult(svgBytes)) {
 }
 ```
 
-Nullable overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`, `draw`, `measureLayoutSize`, `measureElementBounds`) and `SvgResult` helpers (`getOrThrow`, `map`, `onSuccess`, `onFailure`, `getOrElse`) are also available.
+Nullable and `String` overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`, `draw`, `measureLayoutSize`, `measureElementBounds`) and `SvgResult` helpers (`getOrThrow`, `map`, `onSuccess`, `onFailure`, `getOrElse`) are also available.
 
 ### Parse once, reuse across renders or draw directly on GPU
 
@@ -44,10 +44,15 @@ val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
 val dark = doc.renderResult(SvgRenderOptions {
     viewport = SvgSize(360, 240)
     darkMode = true
+    currentColor = Color.White
     targetId = "hero"
 })
 
-// 2) Or draw vectors & eligible filters directly onto Compose's GPU Canvas (no output bitmap)
+// 2) Use directly as a Compose Painter (reuses GPU display-list cache, supports alpha & ColorFilter tint)
+val painter = rememberSvgPainter(doc, SvgRenderOptions { currentColor = Color.White })
+// Image(painter = painter, contentDescription = doc.title)
+
+// 3) Or draw vectors & eligible filters directly onto Compose's GPU Canvas (no output bitmap)
 Canvas(modifier = Modifier.size(240.dp)) {
     drawSvg(doc)
 }

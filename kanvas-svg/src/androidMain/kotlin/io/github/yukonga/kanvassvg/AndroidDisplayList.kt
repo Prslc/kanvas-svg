@@ -1,7 +1,10 @@
 package io.github.yukonga.kanvassvg
 
+import android.graphics.Paint as AndroidPaint
 import android.graphics.RenderNode
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.asAndroidColorFilter
 import androidx.compose.ui.graphics.nativeCanvas
 import io.github.yukonga.kanvassvg.graphics.Canvas
 import kotlin.math.ceil
@@ -58,4 +61,25 @@ internal actual fun recordSvgDisplayList(
         if (!complete) node.discardDisplayList()
     }
     return SvgDisplayList(node, recordWidth, recordHeight)
+}
+
+internal actual fun withSvgPainterLayer(
+    composeCanvas: ComposeCanvas,
+    width: Float,
+    height: Float,
+    alpha: Float,
+    colorFilter: ColorFilter?,
+    draw: () -> Unit,
+) {
+    val native = composeCanvas.nativeCanvas
+    val paint = AndroidPaint().apply {
+        this.alpha = (alpha.coerceIn(0f, 1f) * 255f + 0.5f).toInt()
+        this.colorFilter = colorFilter?.asAndroidColorFilter()
+    }
+    val save = native.saveLayer(0f, 0f, width, height, paint)
+    try {
+        draw()
+    } finally {
+        native.restoreToCount(save)
+    }
 }

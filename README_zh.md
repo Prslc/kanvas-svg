@@ -32,7 +32,7 @@ when (val result = renderSvgImageResult(svgBytes)) {
 }
 ```
 
-也提供可空便捷重载（`renderSvgImage`、`parseSvgDocument`、`ParsedSvgDocument.render`、`draw`、`measureLayoutSize`、`measureElementBounds`）及 `SvgResult` 辅助扩展（`getOrThrow`、`map`、`onSuccess`、`onFailure`、`getOrElse`）。
+也提供可空及 `String` 便捷重载（`renderSvgImage`、`parseSvgDocument`、`ParsedSvgDocument.render`、`draw`、`measureLayoutSize`、`measureElementBounds`）及 `SvgResult` 辅助扩展（`getOrThrow`、`map`、`onSuccess`、`onFailure`、`getOrElse`）。
 
 ### 一次解析，多次渲染或 GPU 矢量直绘
 
@@ -44,10 +44,15 @@ val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
 val dark = doc.renderResult(SvgRenderOptions {
     viewport = SvgSize(360, 240)
     darkMode = true
+    currentColor = Color.White
     targetId = "hero"
 })
 
-// 2）直接绘制到 Compose GPU Canvas（不分配整图位图，符合条件的滤镜直接在 GPU 上执行）
+// 2）作为 Compose Painter 直接使用（复用 GPU 录制缓存，支持整组 alpha 与 ColorFilter 着色）
+val painter = rememberSvgPainter(doc, SvgRenderOptions { currentColor = Color.White })
+// Image(painter = painter, contentDescription = doc.title)
+
+// 3）或直接绘制到 Compose GPU Canvas（不分配整图位图，符合条件的滤镜直接在 GPU 上执行）
 Canvas(modifier = Modifier.size(240.dp)) {
     drawSvg(doc)
 }

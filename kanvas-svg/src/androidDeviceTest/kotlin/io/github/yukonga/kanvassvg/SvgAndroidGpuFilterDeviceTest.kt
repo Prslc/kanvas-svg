@@ -11,7 +11,12 @@ import android.media.ImageReader
 import android.os.Build
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import kotlin.math.abs
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -200,6 +205,45 @@ class SvgAndroidGpuFilterDeviceTest {
         }
         firstBitmap.recycle()
         secondBitmap.recycle()
+    }
+
+    @Test
+    fun svgPainterAndCurrentColorWorkOnAndroidCanvas() {
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20" viewBox="0 0 40 20">
+              <rect x="0" y="0" width="30" height="20" fill="currentColor"/>
+              <rect x="10" y="0" width="30" height="20" fill="currentColor"/>
+            </svg>
+        """.trimIndent()
+        val doc = parseSvgDocument(svg)!!
+        val painter = SvgPainter(doc, SvgRenderOptions { currentColor = ComposeColor(0xffff0000) })
+        assertEquals(Size(40f, 20f), painter.intrinsicSize)
+
+        fun renderWith(alpha: Float = 1f, filter: ColorFilter? = null): AndroidBitmap {
+            val bmp = AndroidBitmap.createBitmap(40, 20, AndroidBitmap.Config.ARGB_8888)
+            CanvasDrawScope().draw(
+                density = Density(1f),
+                layoutDirection = LayoutDirection.Ltr,
+                canvas = ComposeCanvas(android.graphics.Canvas(bmp)),
+                size = Size(40f, 20f),
+            ) {
+                with(painter) { draw(size, alpha = alpha, colorFilter = filter) }
+            }
+            return bmp
+        }
+
+        val half = renderWith(alpha = 0.5f)
+        val tinted = renderWith(filter = ColorFilter.tint(ComposeColor.Blue))
+        try {
+            val leftAlpha = Color.alpha(half.getPixel(5, 10))
+            val overlapAlpha = Color.alpha(half.getPixel(20, 10))
+            assertTrue("Expected ~0.5 group alpha, got $leftAlpha", leftAlpha in 126..130)
+            assertEquals("Overlapping rects must composite as a single group", leftAlpha, overlapAlpha)
+            assertEquals(Color.BLUE, tinted.getPixel(20, 10))
+        } finally {
+            half.recycle()
+            tinted.recycle()
+        }
     }
 
     private fun renderFrame(

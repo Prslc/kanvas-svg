@@ -126,6 +126,7 @@ private fun <T> withMeasuredRenderer(
     styleSheetLoader: ((String) -> String?)?,
     additionalCss: String?,
     defaultFontFamily: String?,
+    defaultColor: String?,
     renderDpi: Float,
     viewBoxOverride: SvgRect?,
     preserveAspectRatioOverride: String?,
@@ -145,7 +146,8 @@ private fun <T> withMeasuredRenderer(
     } else null
     val renderer = SvgRenderer(document, rasterSide, maxBytes, SvgBudget(rasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
-        defaultFontFamily.takeIf { static }, input = input, renderDpi = renderDpi, softwareFiltering = softwareFiltering)
+        defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
+        softwareFiltering = softwareFiltering)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -184,6 +186,7 @@ internal fun measureSvgLayoutSizeResult(
     styleSheetLoader: ((String) -> String?)? = null,
     additionalCss: String? = null,
     defaultFontFamily: String? = null,
+    defaultColor: String? = null,
     renderDpi: Float = 96f,
     viewBoxOverride: SvgRect? = null,
     preserveAspectRatioOverride: String? = null,
@@ -191,7 +194,7 @@ internal fun measureSvgLayoutSizeResult(
     softwareFiltering: Boolean = false,
 ): SvgResult<SvgSize> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
-    darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, renderDpi,
+    darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
     viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering,
 ) { _, _, width, height -> SvgSize(width.roundToInt(), height.roundToInt()) }
 
@@ -210,6 +213,7 @@ internal fun measureSvgElementBoundsResult(
     styleSheetLoader: ((String) -> String?)? = null,
     additionalCss: String? = null,
     defaultFontFamily: String? = null,
+    defaultColor: String? = null,
     renderDpi: Float = 96f,
     viewBoxOverride: SvgRect? = null,
     preserveAspectRatioOverride: String? = null,
@@ -217,7 +221,7 @@ internal fun measureSvgElementBoundsResult(
     softwareFiltering: Boolean = false,
 ): SvgResult<SvgRect?> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
-    darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, renderDpi,
+    darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
     viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering,
 ) { renderer, viewport, _, _ ->
     val target = document.ids[id] ?: return@withMeasuredRenderer null
@@ -239,6 +243,7 @@ internal fun renderSvgRasterResult(
     styleSheetLoader: ((String) -> String?)? = null,
     additionalCss: String? = null,
     defaultFontFamily: String? = null,
+    defaultColor: String? = null,
     renderDpi: Float = 96f,
     viewBoxOverride: SvgRect? = null,
     preserveAspectRatioOverride: String? = null,
@@ -258,7 +263,8 @@ internal fun renderSvgRasterResult(
     } else null
     val renderer = SvgRenderer(document, rasterSide, maxBytes, SvgBudget(rasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
-        defaultFontFamily.takeIf { static }, input = input, renderDpi = renderDpi, softwareFiltering = softwareFiltering)
+        defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
+        softwareFiltering = softwareFiltering)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -322,6 +328,7 @@ internal fun drawSvgToCanvasResult(
     styleSheetLoader: ((String) -> String?)? = null,
     additionalCss: String? = null,
     defaultFontFamily: String? = null,
+    defaultColor: String? = null,
     renderDpi: Float = 96f,
     viewBoxOverride: SvgRect? = null,
     preserveAspectRatioOverride: String? = null,
@@ -353,7 +360,8 @@ internal fun drawSvgToCanvasResult(
     val effectiveRasterSide = maxOf(rasterSide, targetMaxSide)
     val renderer = SvgRenderer(document, effectiveRasterSide, maxBytes, SvgBudget(effectiveRasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
-        defaultFontFamily.takeIf { static }, input = input, renderDpi = renderDpi, softwareFiltering = softwareFiltering)
+        defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
+        softwareFiltering = softwareFiltering)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -503,11 +511,12 @@ private class SvgRenderer(
     private val styleSheets: SvgStyleSheets? = null,
     private val fonts: SvgFontResources? = null,
     private val defaultFontFamily: String? = null,
+    private val defaultColor: String? = null,
     private val input: SvgInput = SvgInput.Static,
     private val renderDpi: Float = 96f,
     private val softwareFiltering: Boolean = false,
 ) {
-    private var styles = SvgStyles(document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont)
+    private var styles = SvgStyles(document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont, defaultColor)
     private val importedDocuments by lazy { HashMap<SvgDocument, String>() }
     private val resolvedBases by lazy { HashMap<SvgXmlBase, String?>() }
     private var importedStyles: MutableMap<SvgNode, SvgStyles>? = null
@@ -585,7 +594,7 @@ private class SvgRenderer(
             mediaViewport = viewport
             if (styles.hasMediaQueries) {
                 styles.closeFonts()
-                styles = SvgStyles(document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont)
+                styles = SvgStyles(document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont, defaultColor)
             } else {
                 styles.updateViewport(viewport)
             }
@@ -620,7 +629,7 @@ private class SvgRenderer(
             mediaViewport = viewport
             if (styles.hasMediaQueries) {
                 styles.closeFonts()
-                styles = SvgStyles(document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont)
+                styles = SvgStyles(document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont, defaultColor)
             } else {
                 styles.updateViewport(viewport)
             }
