@@ -32,13 +32,13 @@ when (val result = renderSvgImageResult(svgBytes)) {
 }
 ```
 
-也提供可空便捷重载：`renderSvgImage`、`parseSvgDocument`、`ParsedSvgDocument.render`。
+也提供可空便捷重载（`renderSvgImage`、`parseSvgDocument`、`ParsedSvgDocument.render`、`draw`、`measureLayoutSize`、`measureElementBounds`）及 `SvgResult` 辅助扩展（`getOrThrow`、`map`、`onSuccess`、`onFailure`、`getOrElse`）。
 
 ### 一次解析，多次渲染或 GPU 矢量直绘
 
 ```kotlin
 val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
-// 几何与元数据：doc.intrinsicWidth、doc.intrinsicHeight、doc.viewBox、doc.title、doc.viewIds
+// 几何与查询：doc.intrinsicWidth、doc.intrinsicHeight、doc.viewBox、doc.title、doc.viewIds、doc.elementIds、doc.measureLayoutSize()、doc.measureElementBounds("hero")
 
 // 1）光栅化为 ImageBitmap（每次调用拥有独立缓存与预算；复杂 SVG 建议在后台线程调用）
 val dark = doc.renderResult(SvgRenderOptions {
@@ -53,7 +53,7 @@ Canvas(modifier = Modifier.size(240.dp)) {
 }
 ```
 
-如需确定性的纯 CPU 软算滤镜，可设置 `SvgRenderOptions { softwareFiltering = true }`。
+如需确定性的纯 CPU 软算滤镜，可设置 `SvgRenderOptions { softwareFiltering = true }`；直绘缓存策略可通过 `displayListCachePolicy`（`Auto` / `Always` / `Disabled`）配置，并可通过 `doc.clearCache()` 显式释放已缓存的 GPU 录制对象。
 
 ### 外部资源注入
 

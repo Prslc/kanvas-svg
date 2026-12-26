@@ -29,6 +29,15 @@ public class SvgLinkRegion(
     }
 
     override fun toString(): String = "SvgLinkRegion(href=$href, bounds=$bounds, baseUri=$baseUri)"
+
+    public companion object {
+        /**
+         * Returns the topmost clickable `<a>` region in [regions] containing `(x, y)`, or null.
+         * Useful for hit-testing the link list returned by [ParsedSvgDocument.drawResult] and [DrawScope.drawSvg].
+         */
+        public fun hitTest(regions: List<SvgLinkRegion>, x: Float, y: Float): SvgLinkRegion? =
+            regions.lastOrNull { it.contains(x, y) }
+    }
 }
 
 /** Rendered pixels, CSS layout dimensions, and clickable `<a>` link regions in layout coordinates. */
@@ -39,7 +48,7 @@ public class SvgImageRaster internal constructor(
     public val linkRegions: List<SvgLinkRegion> = emptyList(),
 ) {
     /** Returns the topmost clickable `<a>` region containing `(x, y)` in CSS layout coordinates, or null. */
-    public fun hitTest(x: Float, y: Float): SvgLinkRegion? = linkRegions.lastOrNull { it.contains(x, y) }
+    public fun hitTest(x: Float, y: Float): SvgLinkRegion? = SvgLinkRegion.hitTest(linkRegions, x, y)
 }
 
 /** Positive layout dimensions in CSS pixels. */
@@ -99,13 +108,37 @@ public enum class SvgFailureReason {
     RenderError,
 }
 
-/** Outcome of parsing or rasterizing an SVG document. */
+/** Exception thrown by [SvgResult.getOrThrow] when an SVG operation fails. */
+public class SvgException(
+    public val reason: SvgFailureReason,
+    message: String? = null,
+) : IllegalStateException(
+    if (message.isNullOrEmpty()) "SVG operation failed ($reason)" else "SVG operation failed ($reason): $message",
+)
+
+/** Outcome of parsing, measuring, rasterizing, or drawing an SVG document. */
 public sealed interface SvgResult<out T> {
+    /** True when this result is [Success]. */
+    public val isSuccess: Boolean
+
+    /** True when this result is [Failure]. */
+    public val isFailure: Boolean
+
     /** Returns the value for [Success], or null for [Failure]. */
     public fun getOrNull(): T?
 
+    /** Returns this instance as [Failure], or null for [Success]. */
+    public fun failureOrNull(): Failure?
+
+    /** Returns the value for [Success], or throws [SvgException] for [Failure]. */
+    public fun getOrThrow(): T
+
     public class Success<out T>(public val value: T) : SvgResult<T> {
+        override val isSuccess: Boolean get() = true
+        override val isFailure: Boolean get() = false
         override fun getOrNull(): T = value
+        override fun failureOrNull(): Failure? = null
+        override fun getOrThrow(): T = value
 
         override fun equals(other: Any?): Boolean =
             this === other || other is Success<*> && value == other.value
@@ -119,7 +152,11 @@ public sealed interface SvgResult<out T> {
         public val reason: SvgFailureReason,
         public val message: String? = null,
     ) : SvgResult<Nothing> {
+        override val isSuccess: Boolean get() = false
+        override val isFailure: Boolean get() = true
         override fun getOrNull(): Nothing? = null
+        override fun failureOrNull(): Failure = this
+        override fun getOrThrow(): Nothing = throw SvgException(reason, message)
 
         override fun equals(other: Any?): Boolean =
             this === other || other is Failure && reason == other.reason && message == other.message
@@ -128,6 +165,52 @@ public sealed interface SvgResult<out T> {
 
         override fun toString(): String = "Failure(reason=$reason, message=$message)"
     }
+}
+
+/** Transforms the encapsulated value of [SvgResult.Success] while preserving [SvgResult.Failure]. */
+public inline fun <T, R> SvgResult<T>.map(transform: (T) -> R): SvgResult<R> = when (this) {
+    is SvgResult.Success -> SvgResult.Success(transform(value))
+    is SvgResult.Failure -> this
+}
+
+/** Performs [action] on the encapsulated value when this result is [SvgResult.Success], returning the receiver. */
+public inline fun <T> SvgResult<T>.onSuccess(action: (T) -> Unit): SvgResult<T> = when (this) {
+    is SvgResult.Success -> {
+        action(value)
+        this
+    }
+    is SvgResult.Failure -> this
+}
+
+/** Performs [action] on the failure details when this result is [SvgResult.Failure], returning the receiver. */
+public inline fun <T> SvgResult<T>.onFailure(action: (SvgResult.Failure) -> Unit): SvgResult<T> = when (this) {
+    is SvgResult.Success -> this
+    is SvgResult.Failure -> {
+        action(this)
+        this
+    }
+}
+
+/** Returns the encapsulated value if [SvgResult.Success], or the result of [onFailure] if [SvgResult.Failure]. */
+public inline fun <T> SvgResult<T>.getOrElse(onFailure: (SvgResult.Failure) -> T): T = when (this) {
+    is SvgResult.Success -> value
+    is SvgResult.Failure -> onFailure(this)
+}
+
+/** Caching policy for GPU/native display lists recorded by [ParsedSvgDocument.drawResult] and [ParsedSvgDocument.draw]. */
+public enum class SvgDisplayListCachePolicy {
+    /** Reuses and stores recorded display lists automatically when no external resource callbacks are invoked. */
+    Auto,
+
+    /**
+     * Reuses and stores recorded display lists even when external resource callbacks are invoked.
+     * Cache entries are keyed by [SvgRenderOptions] equality (including callback references); call
+     * [ParsedSvgDocument.clearCache] if external resources change behind the same callback instance.
+     */
+    Always,
+
+    /** Bypasses display-list cache lookup and storage for this draw call. */
+    Disabled,
 }
 
 /**
@@ -225,6 +308,7 @@ public class SvgRenderOptions private constructor(
     public val preserveAspectRatio: String?,
     public val targetId: String?,
     public val softwareFiltering: Boolean,
+    public val displayListCachePolicy: SvgDisplayListCachePolicy,
 ) {
     /** Creates a mutable [Builder] pre-populated with this instance's values. */
     public fun newBuilder(): Builder = Builder(this)
@@ -246,7 +330,8 @@ public class SvgRenderOptions private constructor(
             viewBox == other.viewBox &&
             preserveAspectRatio == other.preserveAspectRatio &&
             targetId == other.targetId &&
-            softwareFiltering == other.softwareFiltering
+            softwareFiltering == other.softwareFiltering &&
+            displayListCachePolicy == other.displayListCachePolicy
 
     override fun hashCode(): Int {
         var result = viewport.hashCode()
@@ -265,6 +350,7 @@ public class SvgRenderOptions private constructor(
         result = 31 * result + (preserveAspectRatio?.hashCode() ?: 0)
         result = 31 * result + (targetId?.hashCode() ?: 0)
         result = 31 * result + softwareFiltering.hashCode()
+        result = 31 * result + displayListCachePolicy.hashCode()
         return result
     }
 
@@ -272,7 +358,8 @@ public class SvgRenderOptions private constructor(
         "SvgRenderOptions(viewport=$viewport, maxLayoutSide=$maxLayoutSide, maxRasterSide=$maxRasterSide, " +
             "maxRasterScale=$maxRasterScale, darkMode=$darkMode, fragment=$fragment, " +
             "defaultFontFamily=$defaultFontFamily, renderDpi=$renderDpi, viewBox=$viewBox, " +
-            "preserveAspectRatio=$preserveAspectRatio, targetId=$targetId, softwareFiltering=$softwareFiltering)"
+            "preserveAspectRatio=$preserveAspectRatio, targetId=$targetId, " +
+            "softwareFiltering=$softwareFiltering, displayListCachePolicy=$displayListCachePolicy)"
 
     public class Builder() {
         /** Explicit CSS layout viewport. Percentages and media queries use this viewport when set. */
@@ -323,6 +410,9 @@ public class SvgRenderOptions private constructor(
         /** Forces deterministic CPU software filtering instead of GPU or native filter pipelines. */
         public var softwareFiltering: Boolean = false
 
+        /** Controls GPU/native display-list caching during [ParsedSvgDocument.drawResult] and [ParsedSvgDocument.draw]. */
+        public var displayListCachePolicy: SvgDisplayListCachePolicy = SvgDisplayListCachePolicy.Auto
+
         internal constructor(source: SvgRenderOptions) : this() {
             viewport = source.viewport
             maxLayoutSide = source.maxLayoutSide
@@ -340,6 +430,7 @@ public class SvgRenderOptions private constructor(
             preserveAspectRatio = source.preserveAspectRatio
             targetId = source.targetId
             softwareFiltering = source.softwareFiltering
+            displayListCachePolicy = source.displayListCachePolicy
         }
 
         public fun build(): SvgRenderOptions {
@@ -368,6 +459,7 @@ public class SvgRenderOptions private constructor(
                 preserveAspectRatio = preserveAspectRatio,
                 targetId = targetId,
                 softwareFiltering = softwareFiltering,
+                displayListCachePolicy = displayListCachePolicy,
             )
         }
     }
@@ -415,12 +507,24 @@ public class ParsedSvgDocument internal constructor(
     /** IDs of all `<view>` elements declared in this SVG document. */
     public val viewIds: Set<String> get() = metrics.viewIds
 
+    /** IDs of all elements indexed in the root SVG document, in document order. */
+    public val elementIds: Set<String> get() = metrics.elementIds
+
+    /** Returns true when the root SVG document contains an element with [id]. */
+    public fun hasElement(id: String): Boolean = id in document.ids
+
     /**
-     * Renders a new bitmap using [options], returning a detailed [SvgResult].
-     * Resource callbacks, budgets, and styling state are scoped to this call.
-     * In [SvgInput.Readme] mode, external resource callbacks and additional CSS are ignored.
+     * Releases all cached GPU/native display lists (`Skia Picture` / Android `RenderNode`) held by this document.
+     * Subsequent [drawResult] or [draw] calls will re-record on demand.
      */
-    public fun renderResult(options: SvgRenderOptions = SvgRenderOptions.Default): SvgResult<SvgImageRaster> {
+    public fun clearCache() {
+        displayListCache.clear()
+    }
+
+    private inline fun <T> withScopedResources(
+        options: SvgRenderOptions,
+        block: (viewport: SvgViewport?, fonts: SvgFontResources?) -> SvgResult<T>,
+    ): SvgResult<T> {
         val size = options.viewport
         val viewport = if (size == null) null else {
             if (size.width > options.maxLayoutSide || size.height > options.maxLayoutSide) {
@@ -435,6 +539,90 @@ public class ParsedSvgDocument internal constructor(
             options.fontResolver?.let { SvgFontResources(it, parseOptions.maxBytes) }
         } else null
         return try {
+            block(viewport, fonts)
+        } finally {
+            fonts?.close()
+        }
+    }
+
+    /**
+     * Computes the final CSS pixel layout dimensions for [options] without allocating a bitmap or drawing.
+     * Takes `viewport`, `fragment`, `viewBox`, `preserveAspectRatio`, `targetId`, `renderDpi`, and stylesheets into account.
+     */
+    public fun measureLayoutSizeResult(options: SvgRenderOptions = SvgRenderOptions.Default): SvgResult<SvgSize> =
+        withScopedResources(options) { viewport, fonts ->
+            measureSvgLayoutSizeResult(
+                document = document,
+                maxBytes = parseOptions.maxBytes,
+                maxSide = options.maxLayoutSide,
+                rasterSide = options.maxRasterSide,
+                input = parseOptions.input,
+                fragment = options.fragment,
+                documentViewport = viewport,
+                imageResolver = options.imageResolver,
+                darkMode = options.darkMode,
+                fonts = fonts,
+                styleSheetLoader = options.styleSheetLoader?.let { loader -> loader::load },
+                additionalCss = options.additionalCss,
+                defaultFontFamily = options.defaultFontFamily,
+                renderDpi = options.renderDpi,
+                viewBoxOverride = options.viewBox,
+                preserveAspectRatioOverride = options.preserveAspectRatio,
+                targetId = options.targetId,
+                softwareFiltering = options.softwareFiltering,
+            )
+        }
+
+    /** Convenience overload of [measureLayoutSizeResult] returning the measured [SvgSize] or null on failure. */
+    public fun measureLayoutSize(options: SvgRenderOptions = SvgRenderOptions.Default): SvgSize? =
+        measureLayoutSizeResult(options).getOrNull()
+
+    /**
+     * Computes the rendered bounding box of the element identified by [id] in CSS layout coordinates
+     * (`0..layoutWidth`, `0..layoutHeight`) without allocating a bitmap or drawing.
+     * Returns [SvgResult.Success] with `null` when [id] is absent or has no rendered geometry
+     * (for example, inside `<defs>`, `display="none"`, an inactive `<switch>` branch, or empty geometry).
+     */
+    public fun measureElementBoundsResult(
+        id: String,
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+    ): SvgResult<SvgRect?> = withScopedResources(options) { viewport, fonts ->
+        measureSvgElementBoundsResult(
+            document = document,
+            id = id,
+            maxBytes = parseOptions.maxBytes,
+            maxSide = options.maxLayoutSide,
+            rasterSide = options.maxRasterSide,
+            input = parseOptions.input,
+            fragment = options.fragment,
+            documentViewport = viewport,
+            imageResolver = options.imageResolver,
+            darkMode = options.darkMode,
+            fonts = fonts,
+            styleSheetLoader = options.styleSheetLoader?.let { loader -> loader::load },
+            additionalCss = options.additionalCss,
+            defaultFontFamily = options.defaultFontFamily,
+            renderDpi = options.renderDpi,
+            viewBoxOverride = options.viewBox,
+            preserveAspectRatioOverride = options.preserveAspectRatio,
+            targetId = options.targetId,
+            softwareFiltering = options.softwareFiltering,
+        )
+    }
+
+    /** Convenience overload of [measureElementBoundsResult] returning the measured [SvgRect] or null when absent or on failure. */
+    public fun measureElementBounds(
+        id: String,
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+    ): SvgRect? = measureElementBoundsResult(id, options).getOrNull()
+
+    /**
+     * Renders a new bitmap using [options], returning a detailed [SvgResult].
+     * Resource callbacks, budgets, and styling state are scoped to this call.
+     * In [SvgInput.Readme] mode, external resource callbacks and additional CSS are ignored.
+     */
+    public fun renderResult(options: SvgRenderOptions = SvgRenderOptions.Default): SvgResult<SvgImageRaster> =
+        withScopedResources(options) { viewport, fonts ->
             renderSvgRasterResult(
                 document = document,
                 maxBytes = parseOptions.maxBytes,
@@ -456,10 +644,7 @@ public class ParsedSvgDocument internal constructor(
                 targetId = options.targetId,
                 softwareFiltering = options.softwareFiltering,
             )
-        } finally {
-            fonts?.close()
         }
-    }
 
     /** Convenience overload of [renderResult] returning the rendered [SvgImageRaster] or null on failure. */
     public fun render(options: SvgRenderOptions = SvgRenderOptions.Default): SvgImageRaster? =
@@ -487,8 +672,10 @@ public class ParsedSvgDocument internal constructor(
             }
             SvgViewport(explicitViewport.width.toFloat(), explicitViewport.height.toFloat(), dpi = options.renderDpi)
         }
-        val cacheKey = DisplayListCacheKey(options, size.width.toBits(), size.height.toBits())
-        if (size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
+        val cachePolicy = options.displayListCachePolicy
+        val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled
+        val cacheKey = if (useCache) DisplayListCacheKey(options, size.width.toBits(), size.height.toBits()) else null
+        if (cacheKey != null && size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
             displayListCache.tryReplay(cacheKey, canvas, size.width, size.height)?.let { links ->
                 return SvgResult.Success(links)
             }
@@ -538,14 +725,27 @@ public class ParsedSvgDocument internal constructor(
                 preserveAspectRatioOverride = options.preserveAspectRatio,
                 targetId = options.targetId,
                 softwareFiltering = options.softwareFiltering,
-                cache = displayListCache,
+                cache = if (useCache) displayListCache else null,
                 cacheKey = cacheKey,
-                canCache = { !usedExternalCallbacks },
+                canCache = {
+                    when (cachePolicy) {
+                        SvgDisplayListCachePolicy.Auto -> !usedExternalCallbacks
+                        SvgDisplayListCachePolicy.Always -> true
+                        SvgDisplayListCachePolicy.Disabled -> false
+                    }
+                },
             )
         } finally {
             fonts?.close()
         }
     }
+
+    /** Convenience overload of [drawResult] returning clickable `<a>` link regions or null on failure. */
+    public fun draw(
+        canvas: ComposeCanvas,
+        size: Size,
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+    ): List<SvgLinkRegion>? = drawResult(canvas, size, options).getOrNull()
 }
 
 /**

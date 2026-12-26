@@ -32,13 +32,13 @@ when (val result = renderSvgImageResult(svgBytes)) {
 }
 ```
 
-Nullable overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`) are also available.
+Nullable overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`, `draw`, `measureLayoutSize`, `measureElementBounds`) and `SvgResult` helpers (`getOrThrow`, `map`, `onSuccess`, `onFailure`, `getOrElse`) are also available.
 
 ### Parse once, reuse across renders or draw directly on GPU
 
 ```kotlin
 val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
-// Geometry & metadata: doc.intrinsicWidth, doc.intrinsicHeight, doc.viewBox, doc.title, doc.viewIds
+// Geometry & inspection: doc.intrinsicWidth, doc.intrinsicHeight, doc.viewBox, doc.title, doc.viewIds, doc.elementIds, doc.measureLayoutSize(), doc.measureElementBounds("hero")
 
 // 1) Rasterize to ImageBitmap (isolated caches & budgets per call; call off UI thread for heavy SVGs)
 val dark = doc.renderResult(SvgRenderOptions {
@@ -53,7 +53,7 @@ Canvas(modifier = Modifier.size(240.dp)) {
 }
 ```
 
-Set `SvgRenderOptions { softwareFiltering = true }` to force deterministic CPU software filtering.
+Set `SvgRenderOptions { softwareFiltering = true }` to force deterministic CPU software filtering, configure `displayListCachePolicy` (`Auto` / `Always` / `Disabled`), and call `doc.clearCache()` to release cached GPU display lists explicitly.
 
 ### External resources
 

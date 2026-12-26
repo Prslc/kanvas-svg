@@ -129,7 +129,7 @@ class SvgAndroidGpuFilterDeviceTest {
                   <feComposite in="SourceGraphic" in2="s" operator="arithmetic" k1="0" k2="0.5" k3="0.5" k4="0"/>
                 </filter>
               </defs>
-              <a href="#btn">
+              <a id="btn" href="#btn">
                 <rect x="16" y="16" width="96" height="96" fill="#d04020" filter="url(#twoArith)"/>
               </a>
             </svg>
@@ -159,12 +159,23 @@ class SvgAndroidGpuFilterDeviceTest {
 
             // Second frame on the same window HardwareRenderer must hit cached RenderNode display list.
             secondBitmap = renderFrame(renderer, reader, 128, 128) { composeCanvas ->
-                val outcome = document.drawResult(composeCanvas, Size(128f, 128f), options)
-                assertTrue("Second direct draw failed: $outcome", outcome is SvgResult.Success)
-                assertEquals(1, (outcome as SvgResult.Success).value.size)
+                val links = document.draw(composeCanvas, Size(128f, 128f), options)
+                assertTrue("Second direct draw failed", links != null)
+                assertEquals("#btn", SvgLinkRegion.hitTest(links!!, 64f, 64f)?.href)
             }
             assertEquals(1, document.displayListCacheHits)
             assertEquals("Cached RenderNode replay must not re-run filter executor", 1, androidTier2FilterExecutions - t2Before)
+
+            // clearCache() must discard the cached RenderNode so the next draw re-records and executes Tier 2 again.
+            document.clearCache()
+            val thirdBitmap = renderFrame(renderer, reader, 128, 128) { composeCanvas ->
+                assertTrue(document.drawResult(composeCanvas, Size(128f, 128f), options).isSuccess)
+            }
+            thirdBitmap.recycle()
+            assertEquals(1, document.displayListCacheHits)
+            assertEquals("Post-clearCache draw should re-run Tier 2 filter executor", 2, androidTier2FilterExecutions - t2Before)
+            assertEquals(SvgSize(128, 128), document.measureLayoutSize(options))
+            assertEquals(SvgRect(16f, 16f, 96f, 96f), document.measureElementBounds("btn", options))
         } finally {
             renderer.destroy()
             reader.close()

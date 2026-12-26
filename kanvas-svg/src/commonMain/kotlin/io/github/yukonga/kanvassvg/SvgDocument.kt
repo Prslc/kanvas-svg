@@ -196,7 +196,7 @@ private fun parseSvg(
 ): SvgDocument {
     val readme = input == SvgInput.Readme
     val allowed = if (readme) readmeElements else staticElements
-    val ids = HashMap<String, SvgNode>()
+    val ids = LinkedHashMap<String, SvgNode>()
     val references = ArrayList<Triple<SvgNode, String, String>>()
     var count = 0
     val textIds = if (readme) null else HashMap<String, SvgDocument.TextSpan>()
