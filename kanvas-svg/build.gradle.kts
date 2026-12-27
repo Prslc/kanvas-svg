@@ -41,6 +41,7 @@ kotlin {
 
     sourceSets {
         commonMain.dependencies {
+            api(libs.compose.ui)
             api(libs.compose.graphics)
             implementation(libs.compose.runtime)
             implementation(libs.imagekodec)

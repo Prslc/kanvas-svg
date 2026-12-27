@@ -960,6 +960,37 @@ class SvgRendererTest {
         }
     }
 
+    @Test
+    fun cssKeyframesAndControllerInteractionRenderOnAndroid() {
+        val doc = checkNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="60" height="20">
+                <style>
+                    @keyframes slide {
+                        from { transform: translateX(0px); }
+                        to { transform: translateX(40px); }
+                    }
+                    #mover { animation: slide 1s linear forwards; fill: #ff0000; transition: fill 1s linear; }
+                    #mover:hover { fill: #0000ff; }
+                </style>
+                <rect id="mover" x="0" y="0" width="20" height="20"/>
+            </svg>
+        """.trimIndent()))
+        assertTrue(doc.isAnimated)
+        assertTrue(doc.isInteractive)
+        val controller = SvgAnimationController(doc)
+        controller.advance(0L)
+        controller.pointerMove(10f, 10f)
+        controller.advance(1_000_000_000L)
+        val bitmap = checkNotNull(doc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+            .bitmap.asAndroidBitmap()
+        try {
+            assertEquals(Color.BLUE, bitmap.getPixel(50, 10))
+            assertEquals(Color.TRANSPARENT, bitmap.getPixel(10, 10))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
     private fun render(body: String, input: SvgInput = SvgInput.Default, assertions: (Bitmap) -> Unit) {
         val bitmap = checkNotNull(decode(body, input)).bitmap.asAndroidBitmap()
         try {

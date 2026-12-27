@@ -64,6 +64,8 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
@@ -76,7 +78,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.github.yukonga.kanvassvg.SvgAnimationController
 import io.github.yukonga.kanvassvg.SvgResult
+import io.github.yukonga.kanvassvg.rememberSvgAnimationController
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Slider
+import top.yukonga.miuix.kmp.basic.TextButton
 import io.github.yukonga.kanvassvg.example.PlaygroundRenderConfig
 import io.github.yukonga.kanvassvg.example.PlaygroundRenderSnapshot
 import io.github.yukonga.kanvassvg.example.PreviewBackground
@@ -461,6 +470,31 @@ private fun SamplePickerSheet(
     }
 }
 
+private class StageSvgBounds {
+    var left: Float = 0f
+    var top: Float = 0f
+    var drawnWidth: Float = 0f
+    var drawnHeight: Float = 0f
+    var layoutWidth: Float = 1f
+    var layoutHeight: Float = 1f
+    var valid: Boolean = false
+
+    fun mapToSvg(pos: Offset, scale: Float, pan: Offset): Offset? {
+        if (!valid || drawnWidth <= 0f || drawnHeight <= 0f || scale <= 0f) return null
+        val centerX = left + pan.x + drawnWidth / 2f
+        val centerY = top + pan.y + drawnHeight / 2f
+        val unscaledX = (pos.x - centerX) / scale + drawnWidth / 2f
+        val unscaledY = (pos.y - centerY) / scale + drawnHeight / 2f
+        return Offset(
+            x = unscaledX / drawnWidth * layoutWidth,
+            y = unscaledY / drawnHeight * layoutHeight,
+        )
+    }
+}
+
+private val SpeedOptions = listOf(0.5f, 1f, 2f)
+private val SpeedLabels = listOf("0.5×", "1×", "2×")
+
 @Composable
 private fun SvgHeroStageSection(
     sampleKey: String,
@@ -485,15 +519,39 @@ private fun SvgHeroStageSection(
     var interactiveScale by remember { mutableFloatStateOf(1f) }
     var panOffset by remember { mutableStateOf(Offset.Zero) }
     val currentZoomMode by rememberUpdatedState(zoomMode)
+    val doc = snapshot?.document
+    val renderOptions = snapshot?.renderOptions
+    val isDynamic = doc != null && (doc.isAnimated || doc.isInteractive)
+    val controller = doc?.let { parsed ->
+        rememberSvgAnimationController(
+            document = parsed,
+            autoPlay = parsed.isAnimated,
+            loop = parsed.isAnimated && parsed.animationDurationMillis != null && !parsed.isInteractive,
+        )
+    }
+    val stageBounds = remember { StageSvgBounds() }
     val effectiveFailure = snapshot?.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
+    var dynamicRaster by remember(snapshot) { mutableStateOf(snapshot?.raster) }
+    if (snapshot?.renderMode == RenderMode.Raster && isDynamic && renderOptions != null && controller != null) {
+        val revision = controller.revision
+        LaunchedEffect(doc, renderOptions, revision) {
+            val frameOptions = controller.renderOptions(renderOptions)
+            val updated = withContext(Dispatchers.Default) {
+                doc.render(frameOptions)
+            }
+            if (updated != null) dynamicRaster = updated
+        }
+    }
+    val activeRaster = if (isDynamic) dynamicRaster else snapshot?.raster
     val hasContent = snapshot != null && effectiveFailure == null && (
-        (snapshot.renderMode == RenderMode.Raster && snapshot.raster != null) ||
-            (snapshot.renderMode == RenderMode.GpuDirect && snapshot.document != null && snapshot.renderOptions != null)
+        (snapshot.renderMode == RenderMode.Raster && activeRaster != null) ||
+            (snapshot.renderMode == RenderMode.GpuDirect && doc != null && renderOptions != null)
         )
     val currentHasContent by rememberUpdatedState(hasContent)
     val currentOnDirectDrawMetrics by rememberUpdatedState(onDirectDrawMetrics)
     val stageTouchGuard = LocalStageTouchGuard.current
-    val recordedDisplayListKeys = remember(snapshot?.document) { LinkedHashSet<Any>() }
+    val recordedDisplayListKeys = remember(doc) { LinkedHashSet<Any>() }
+    val localDensity = LocalDensity.current
 
     LaunchedEffect(sampleKey, zoomMode) {
         interactiveScale = 1f
@@ -521,6 +579,35 @@ private fun SvgHeroStageSection(
                 .squircleClip(16.dp)
                 .squircleBorder(1.dp, stageBorderColor, 16.dp)
                 .onGloballyPositioned { stageTouchGuard?.stageCoordinates = it }
+                .pointerInput(controller, renderOptions, doc?.isInteractive) {
+                    if (controller == null || renderOptions == null || !controller.document.isInteractive) return@pointerInput
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            val change = event.changes.firstOrNull() ?: continue
+                            val mapped = stageBounds.mapToSvg(change.position, interactiveScale, panOffset)
+                            when (event.type) {
+                                PointerEventType.Enter, PointerEventType.Move -> {
+                                    if (mapped != null) controller.pointerMove(mapped.x, mapped.y, renderOptions)
+                                    else controller.pointerExit(renderOptions)
+                                }
+
+                                PointerEventType.Press -> {
+                                    if (mapped != null) controller.pointerDown(mapped.x, mapped.y, renderOptions)
+                                }
+
+                                PointerEventType.Release -> {
+                                    if (mapped != null) controller.pointerUp(mapped.x, mapped.y, renderOptions)
+                                    if (change.type == PointerType.Touch) controller.pointerExit(renderOptions)
+                                }
+
+                                PointerEventType.Exit -> {
+                                    controller.pointerExit(renderOptions)
+                                }
+                            }
+                        }
+                    }
+                }
                 .pointerInput(Unit) {
                     val touchSlop = viewConfiguration.touchSlop
                     val doubleTapTimeout = viewConfiguration.doubleTapTimeoutMillis
@@ -601,11 +688,12 @@ private fun SvgHeroStageSection(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            val raster = snapshot?.raster
-            val directDoc = snapshot?.document
-            val directOptions = snapshot?.renderOptions
+            val raster = activeRaster
+            val directDoc = doc
+            val directOptions = renderOptions
             when {
                 effectiveFailure != null -> {
+                    stageBounds.valid = false
                     StageFailureBox(
                         failure = effectiveFailure,
                         modifier = Modifier.padding(16.dp),
@@ -622,6 +710,9 @@ private fun SvgHeroStageSection(
                     }
                     val drawMetricsRecorded = remember(snapshot, zoomMode) { booleanArrayOf(false) }
                     Canvas(modifier = Modifier.fillMaxSize()) {
+                        // Subscribe draw phase to animation ticks without recomposing PreviewScreen.
+                        @Suppress("UNUSED_EXPRESSION")
+                        controller?.revision
                         val paddingPx = 16.dp.toPx()
                         val (baseW, baseH) = if (zoomScale == null) {
                             val availW = (size.width - paddingPx * 2f).coerceAtLeast(1f)
@@ -631,8 +722,22 @@ private fun SvgHeroStageSection(
                         } else {
                             (layoutW * zoomScale * density) to (layoutH * zoomScale * density)
                         }
-                        val left = (size.width - baseW) / 2f + panOffset.x
-                        val top = (size.height - baseH) / 2f + panOffset.y
+                        val baseLeft = (size.width - baseW) / 2f
+                        val baseTop = (size.height - baseH) / 2f
+                        stageBounds.left = baseLeft
+                        stageBounds.top = baseTop
+                        stageBounds.drawnWidth = baseW
+                        stageBounds.drawnHeight = baseH
+                        stageBounds.layoutWidth = layoutW
+                        stageBounds.layoutHeight = layoutH
+                        stageBounds.valid = true
+                        val left = baseLeft + panOffset.x
+                        val top = baseTop + panOffset.y
+                        val frameOptions = if (isDynamic && controller != null) {
+                            controller.renderOptions(directOptions)
+                        } else {
+                            directOptions
+                        }
                         val mark = TimeSource.Monotonic.markNow()
                         var outcome: SvgResult<*> = SvgResult.Success(Unit)
                         withTransform({
@@ -643,13 +748,13 @@ private fun SvgHeroStageSection(
                                 pivot = Offset(baseW / 2f, baseH / 2f),
                             )
                         }) {
-                            outcome = directDoc.drawResult(drawContext.canvas, Size(baseW, baseH), directOptions)
+                            outcome = directDoc.drawResult(drawContext.canvas, Size(baseW, baseH), frameOptions)
                         }
                         val elapsedMs = mark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
                         val drawFailure = outcome as? SvgResult.Failure
-                        val displayKey = Triple(directOptions, baseW.toBits(), baseH.toBits())
+                        val displayKey = Triple(frameOptions, baseW.toBits(), baseH.toBits())
                         val wasPreviouslyRecorded = displayKey in recordedDisplayListKeys
-                        if (drawFailure == null) {
+                        if (drawFailure == null && !isDynamic) {
                             recordedDisplayListKeys.remove(displayKey)
                             recordedDisplayListKeys.add(displayKey)
                             while (recordedDisplayListKeys.size > 4) {
@@ -658,7 +763,7 @@ private fun SvgHeroStageSection(
                         }
                         if (!drawMetricsRecorded[0] || drawFailure != null) {
                             drawMetricsRecorded[0] = true
-                            val replayed = wasPreviouslyRecorded && elapsedMs < 1.0
+                            val replayed = !isDynamic && wasPreviouslyRecorded && elapsedMs < 1.0
                             currentOnDirectDrawMetrics(elapsedMs, replayed, drawFailure)
                         }
                     }
@@ -676,6 +781,28 @@ private fun SvgHeroStageSection(
                         scaleX = interactiveScale
                         scaleY = interactiveScale
                     }
+                    val updateRasterBounds = Modifier.onGloballyPositioned { coords ->
+                        val layoutW = raster.width.coerceAtLeast(1).toFloat()
+                        val layoutH = raster.height.coerceAtLeast(1).toFloat()
+                        val stageW = coords.size.width.toFloat()
+                        val stageH = coords.size.height.toFloat()
+                        val padPx = with(localDensity) { 16.dp.toPx() }
+                        val (baseW, baseH) = if (scaleFactor == null) {
+                            val availW = (stageW - padPx * 2f).coerceAtLeast(1f)
+                            val availH = (stageH - padPx * 2f).coerceAtLeast(1f)
+                            val fit = minOf(availW / layoutW, availH / layoutH)
+                            (layoutW * fit) to (layoutH * fit)
+                        } else {
+                            with(localDensity) { (layoutW * scaleFactor).dp.toPx() to (layoutH * scaleFactor).dp.toPx() }
+                        }
+                        stageBounds.left = (stageW - baseW) / 2f
+                        stageBounds.top = (stageH - baseH) / 2f
+                        stageBounds.drawnWidth = baseW
+                        stageBounds.drawnHeight = baseH
+                        stageBounds.layoutWidth = layoutW
+                        stageBounds.layoutHeight = layoutH
+                        stageBounds.valid = true
+                    }
                     if (scaleFactor == null) {
                         Image(
                             bitmap = raster.bitmap,
@@ -683,21 +810,29 @@ private fun SvgHeroStageSection(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
+                                .then(updateRasterBounds)
                                 .padding(16.dp)
                                 .then(transformModifier),
                         )
                     } else {
-                        Image(
-                            bitmap = raster.bitmap,
-                            contentDescription = "Rendered SVG preview",
-                            contentScale = ContentScale.FillBounds,
+                        Box(
                             modifier = Modifier
-                                .requiredSize(
-                                    width = (raster.width * scaleFactor).dp,
-                                    height = (raster.height * scaleFactor).dp,
-                                )
-                                .then(transformModifier),
-                        )
+                                .fillMaxSize()
+                                .then(updateRasterBounds),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = raster.bitmap,
+                                contentDescription = "Rendered SVG preview",
+                                contentScale = ContentScale.FillBounds,
+                                modifier = Modifier
+                                    .requiredSize(
+                                        width = (raster.width * scaleFactor).dp,
+                                        height = (raster.height * scaleFactor).dp,
+                                    )
+                                    .then(transformModifier),
+                            )
+                        }
                     }
                 }
 
@@ -746,6 +881,15 @@ private fun SvgHeroStageSection(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(10.dp),
+            )
+        }
+
+        if (isDynamic && controller != null) {
+            AnimationPlaybackCard(
+                controller = controller,
+                isAnimated = doc.isAnimated,
+                isInteractive = doc.isInteractive,
+                durationMillis = doc.animationDurationMillis,
             )
         }
 
@@ -836,6 +980,129 @@ private fun StageResetPill(
                 color = MiuixTheme.colorScheme.onSurfaceContainer,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+@Composable
+private fun AnimationPlaybackCard(
+    controller: SvgAnimationController,
+    isAnimated: Boolean,
+    isInteractive: Boolean,
+    durationMillis: Long?,
+    modifier: Modifier = Modifier,
+) {
+    val finiteDuration = durationMillis?.takeIf { it > 0L }
+    val hasTimeline = isAnimated && (durationMillis == null || durationMillis > 0L)
+    val sliderMax = (finiteDuration ?: 6_000L).toFloat()
+    val currentTime = controller.currentTimeMillis
+    val sliderValue = if (finiteDuration != null) {
+        currentTime.coerceIn(0L, finiteDuration).toFloat()
+    } else {
+        (currentTime % 6_000L).toFloat()
+    }
+    val timeText = if (finiteDuration != null) {
+        "${formatOneDecimal(currentTime / 1000.0)}s / ${formatOneDecimal(finiteDuration / 1000.0)}s"
+    } else {
+        "${formatOneDecimal(currentTime / 1000.0)}s · ∞"
+    }
+    val speedIndex = SpeedOptions.indexOfFirst { abs(it - controller.speed) < 0.05f }.coerceAtLeast(1)
+
+    Card(
+        modifier = modifier.fillMaxWidth(),
+        insideMargin = StageControlsPadding,
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = if (hasTimeline) "Timeline" else "Interaction",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = MiuixTheme.colorScheme.onSurface,
+                    )
+                    if (isInteractive) {
+                        BadgeLabel("Interactive")
+                    }
+                }
+                if (hasTimeline) {
+                    Text(
+                        text = timeText,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                    )
+                }
+            }
+
+            if (hasTimeline) {
+                Slider(
+                    value = sliderValue,
+                    onValueChange = { controller.seekTo(it.toLong()) },
+                    valueRange = 0f..sliderMax,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(
+                        text = if (controller.isPlaying) "Pause" else "Play",
+                        onClick = { if (controller.isPlaying) controller.pause() else controller.play() },
+                        colors = if (controller.isPlaying) {
+                            ButtonDefaults.textButtonColors()
+                        } else {
+                            ButtonDefaults.textButtonColorsPrimary()
+                        },
+                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+                    )
+                    TextButton(
+                        text = "0s",
+                        onClick = { controller.seekTo(0L) },
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                    if (finiteDuration != null) {
+                        TextButton(
+                            text = if (controller.loop) "Loop On" else "Loop Off",
+                            onClick = { controller.loop = !controller.loop },
+                            colors = if (controller.loop) {
+                                ButtonDefaults.textButtonColorsPrimary()
+                            } else {
+                                ButtonDefaults.textButtonColors()
+                            },
+                            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                    TabRowWithContour(
+                        tabs = SpeedLabels,
+                        selectedTabIndex = speedIndex,
+                        onTabSelected = { controller.speed = SpeedOptions[it] },
+                        colors = TabRowDefaults.tabRowColors(),
+                        height = 36.dp,
+                        minWidth = 40.dp,
+                        cornerRadius = 8.dp,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            if (isInteractive) {
+                Text(
+                    text = "Hover or tap interactive elements on the stage above to trigger CSS transitions and SMIL events.",
+                    fontSize = 12.sp,
+                    color = MiuixTheme.colorScheme.onSurfaceVariantSummary,
+                )
+            }
         }
     }
 }
@@ -1294,6 +1561,23 @@ private fun TelemetrySection(
                 InfoRow(label = "viewBox", value = viewBoxText)
                 if (snapshot != null) {
                     InfoRow(label = "Size", value = "${snapshot.sourceBytesCount} B")
+                }
+                val parsedDoc = snapshot?.document
+                if (parsedDoc != null && (parsedDoc.isAnimated || parsedDoc.isInteractive)) {
+                    val dynamicSummary = buildString {
+                        if (parsedDoc.isAnimated) {
+                            val dur = parsedDoc.animationDurationMillis
+                            if (dur == null) append("Looping")
+                            else if (dur > 0L) append("${formatOneDecimal(dur / 1000.0)} s")
+                        }
+                        if (parsedDoc.isInteractive) {
+                            if (isNotEmpty()) append(" · ")
+                            append("Interactive")
+                        }
+                    }
+                    if (dynamicSummary.isNotEmpty()) {
+                        InfoRow(label = "Dynamic", value = dynamicSummary)
+                    }
                 }
             }
         }

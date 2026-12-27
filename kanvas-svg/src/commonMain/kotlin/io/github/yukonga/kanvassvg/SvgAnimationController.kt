@@ -1,5 +1,12 @@
 package io.github.yukonga.kanvassvg
 
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+
 /**
  * Drives the declarative timeline and pointer interaction of one [ParsedSvgDocument].
  *
@@ -8,33 +15,54 @@ package io.github.yukonga.kanvassvg
  * two clocks: the document timeline (SMIL and CSS animations, controlled by [play], [pause], [seekTo], and [speed])
  * and an interaction clock that always advances, so CSS transitions finish while the timeline is paused.
  *
+ * Public timeline properties ([currentTimeMillis], [isPlaying], [speed], [loop], [revision]) are backed by
+ * Compose snapshot state so UI controls and [AnimatedSvgPainter] observe updates without polling.
+ *
  * Not thread-safe; use it from one thread, such as the Compose UI thread.
  */
+@Stable
 public class SvgAnimationController(
     public val document: ParsedSvgDocument,
     autoPlay: Boolean = true,
 ) {
     /** Current document timeline position in milliseconds. */
-    public var currentTimeMillis: Long = 0L
+    public var currentTimeMillis: Long by mutableLongStateOf(0L)
         private set
 
     /** True while [advance] moves the document timeline forward. */
-    public var isPlaying: Boolean = autoPlay
+    public var isPlaying: Boolean by mutableStateOf(autoPlay)
         private set
+
+    private var speedState: Float by mutableFloatStateOf(1f)
 
     /** Timeline speed multiplier. Zero freezes the timeline without pausing; must be finite and non-negative. */
-    public var speed: Float = 1f
+    public var speed: Float
+        get() = speedState
         set(value) {
             require(value.isFinite() && value >= 0f) { "speed must be finite and non-negative: $value" }
-            field = value
+            if (speedState != value) {
+                speedState = value
+                changed(stateChanged = false)
+            }
         }
 
+    private var loopState: Boolean by mutableStateOf(false)
+
     /** Restarts a finite timeline from zero after it reaches [document]'s end. */
-    public var loop: Boolean = false
+    public var loop: Boolean
+        get() = loopState
+        set(value) {
+            if (loopState != value) {
+                loopState = value
+                changed(stateChanged = false)
+            }
+        }
 
     /** Increases whenever rendering may change, so UI layers can invalidate a frame. */
-    public var revision: Long = 0L
+    public var revision: Long by mutableLongStateOf(0L)
         private set
+
+    internal var frameDriverAttached: Boolean = false
 
     private var userPaused: Boolean = !autoPlay
     private var lastFrameNanos: Long? = null
@@ -66,7 +94,12 @@ public class SvgAnimationController(
      * or a running CSS transition. When false, the UI can stop requesting frames until the next input.
      */
     public val needsFrames: Boolean
-        get() = transitions.any { it.endMillis() > wallMillis } || isPlaying && speed > 0f && timelineActive()
+        get() {
+            // Subscribe Compose snapshot observers (e.g. derivedStateOf) to transition and event changes.
+            @Suppress("UNUSED_EXPRESSION")
+            revision
+            return transitions.any { it.endMillis() > wallMillis } || isPlaying && speed > 0f && timelineActive()
+        }
 
     /** Starts or resumes the document timeline. */
     public fun play() {

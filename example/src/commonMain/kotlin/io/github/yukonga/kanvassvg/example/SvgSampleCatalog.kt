@@ -270,6 +270,184 @@ internal object SvgSampleCatalog {
             """.trimIndent(),
         ),
         SvgSample(
+            id = "smil-motion",
+            title = "SMIL & Motion Path",
+            category = "Animation",
+            description = "Declarative SMIL <animateMotion>, <mpath>, <animateTransform>, and <animate> — works in both Default and Readme modes.",
+            svg = """
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
+                  <defs>
+                    <linearGradient id="spaceBg" x1="0%" y1="0%" x2="100%" y2="100%">
+                      <stop offset="0%" stop-color="#090d1f"/>
+                      <stop offset="100%" stop-color="#1e1b4b"/>
+                    </linearGradient>
+                    <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
+                      <stop offset="0%" stop-color="#fef08a"/>
+                      <stop offset="55%" stop-color="#f97316"/>
+                      <stop offset="100%" stop-color="#ec4899" stop-opacity="0"/>
+                    </radialGradient>
+                    <path id="orbitTrack" d="M 64 110 C 64 42, 168 42, 180 110 C 192 178, 296 178, 296 110 C 296 42, 192 42, 180 110 C 168 178, 64 178, 64 110 Z"/>
+                  </defs>
+                  <rect width="360" height="220" rx="18" fill="url(#spaceBg)"/>
+                  <use href="#orbitTrack" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="2" stroke-dasharray="6 6">
+                    <animate attributeName="stroke-dashoffset" from="0" to="-48" dur="4s" repeatCount="indefinite"/>
+                  </use>
+                  <circle cx="180" cy="110" r="30" fill="url(#coreGlow)">
+                    <animate attributeName="r" values="24;34;24" dur="2s" repeatCount="indefinite"/>
+                    <animate attributeName="opacity" values="0.75;1;0.75" dur="2s" repeatCount="indefinite"/>
+                  </circle>
+                  <g transform="translate(180 110)">
+                    <circle r="18" fill="none" stroke="#a5b4fc" stroke-width="2" stroke-dasharray="16 12">
+                      <animateTransform attributeName="transform" type="rotate" from="0" to="360" dur="4s" repeatCount="indefinite"/>
+                    </circle>
+                  </g>
+                  <g>
+                    <polygon points="10,0 -8,-6 -4,0 -8,6" fill="#38bdf8" stroke="#e0f2fe" stroke-width="1"/>
+                    <animateMotion dur="4s" repeatCount="indefinite" rotate="auto">
+                      <mpath href="#orbitTrack"/>
+                    </animateMotion>
+                  </g>
+                  <circle r="5" fill="#f472b6">
+                    <animateMotion dur="4s" begin="-2s" repeatCount="indefinite">
+                      <mpath href="#orbitTrack"/>
+                    </animateMotion>
+                  </circle>
+                  <text x="180" y="200" text-anchor="middle" fill="#cbd5e1" font-family="sans-serif" font-size="12">
+                    SMIL animateMotion + mpath • Safe in Readme mode
+                  </text>
+                </svg>
+            """.trimIndent(),
+        ),
+        SvgSample(
+            id = "css-keyframes",
+            title = "CSS Keyframes & Motion",
+            category = "Animation",
+            description = "CSS @keyframes, cubic-bezier easing, CSS Motion Path 1 (offset-path / offset-distance), and theme variables.",
+            suggestedCssPresets = listOf(
+                CssPreset("Emerald Accent", ":root { --accent: #10b981; --accent2: #34d399; }"),
+                CssPreset("Amber Accent", ":root { --accent: #f59e0b; --accent2: #fb7185; }"),
+            ),
+            svg = """
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
+                  <style>
+                    :root {
+                      --bg: #f8fafc;
+                      --track: #cbd5e1;
+                      --ink: #0f172a;
+                      --accent: #6366f1;
+                      --accent2: #ec4899;
+                    }
+                    @media (prefers-color-scheme: dark) {
+                      :root {
+                        --bg: #0f172a;
+                        --track: #334155;
+                        --ink: #f8fafc;
+                        --accent: #38bdf8;
+                        --accent2: #f472b6;
+                      }
+                    }
+                    @keyframes travel {
+                      0% { offset-distance: 0%; transform: scale(0.9); }
+                      50% { offset-distance: 50%; transform: scale(1.25); }
+                      100% { offset-distance: 100%; transform: scale(0.9); }
+                    }
+                    @keyframes barPulse {
+                      0% { transform: scaleY(0.35); fill: var(--accent); }
+                      50% { transform: scaleY(1); fill: var(--accent2); }
+                      100% { transform: scaleY(0.35); fill: var(--accent); }
+                    }
+                    .stage { fill: var(--bg); }
+                    .label { fill: var(--ink); font-family: sans-serif; font-size: 13px; font-weight: 600; }
+                    .runner {
+                      offset-path: path("M 46 86 Q 180 20 314 86");
+                      offset-rotate: auto;
+                      animation: travel 3s cubic-bezier(0.45, 0, 0.55, 1) infinite alternate;
+                    }
+                    .bar {
+                      transform-box: fill-box;
+                      transform-origin: center bottom;
+                      animation: barPulse 1.8s ease-in-out infinite;
+                    }
+                    .b2 { animation-delay: -0.3s; }
+                    .b3 { animation-delay: -0.6s; }
+                    .b4 { animation-delay: -0.9s; }
+                    .b5 { animation-delay: -1.2s; }
+                  </style>
+                  <rect class="stage" width="360" height="220" rx="18"/>
+                  <path d="M 46 86 Q 180 20 314 86" fill="none" stroke="var(--track)" stroke-width="3" stroke-dasharray="5 5"/>
+                  <g class="runner">
+                    <rect x="-12" y="-7" width="24" height="14" rx="7" fill="var(--accent)"/>
+                    <circle cx="5" cy="0" r="3" fill="#ffffff"/>
+                  </g>
+                  <g transform="translate(106 116)">
+                    <rect class="bar" x="0" y="0" width="18" height="58" rx="6"/>
+                    <rect class="bar b2" x="32" y="0" width="18" height="58" rx="6"/>
+                    <rect class="bar b3" x="64" y="0" width="18" height="58" rx="6"/>
+                    <rect class="bar b4" x="96" y="0" width="18" height="58" rx="6"/>
+                    <rect class="bar b5" x="128" y="0" width="18" height="58" rx="6"/>
+                  </g>
+                  <text class="label" x="180" y="200" text-anchor="middle">CSS @keyframes + Motion Path 1</text>
+                </svg>
+            """.trimIndent(),
+        ),
+        SvgSample(
+            id = "interactive-controls",
+            title = "Hover, Transition & Click",
+            category = "Interactive",
+            description = "Exact pointer-events hit-testing driving :hover/:active CSS transitions and SMIL click events.",
+            svg = """
+                <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
+                  <style>
+                    .card-bg { fill: #0f172a; }
+                    .btn {
+                      fill: #2563eb;
+                      stroke: #60a5fa;
+                      stroke-width: 2;
+                      transform-box: fill-box;
+                      transform-origin: center;
+                      transition: fill 0.25s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+                    }
+                    .btn:hover { fill: #38bdf8; transform: scale(1.06); }
+                    .btn:active { fill: #0284c7; transform: scale(0.95); }
+                    .btn-alt {
+                      fill: #7c3aed;
+                      stroke: #c4b5fd;
+                      stroke-width: 2;
+                      transform-box: fill-box;
+                      transform-origin: center;
+                      transition: fill 0.25s ease, transform 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+                    }
+                    .btn-alt:hover { fill: #a855f7; transform: scale(1.06); }
+                    .btn-alt:active { fill: #6d28d9; transform: scale(0.95); }
+                    .btn-label { fill: #ffffff; font-family: sans-serif; font-size: 13px; font-weight: 700; pointer-events: none; }
+                    .hint { fill: #94a3b8; font-family: sans-serif; font-size: 12px; pointer-events: none; }
+                  </style>
+                  <rect class="card-bg" width="360" height="220" rx="18"/>
+                  <circle cx="180" cy="78" r="16" fill="none" stroke="#38bdf8" stroke-width="3" opacity="0">
+                    <animate attributeName="r" from="16" to="66" begin="pulseBtn.click" dur="0.9s" fill="remove"/>
+                    <animate attributeName="opacity" from="0.95" to="0" begin="pulseBtn.click" dur="0.9s" fill="remove"/>
+                  </circle>
+                  <circle cx="180" cy="78" r="16" fill="none" stroke="#c084fc" stroke-width="3" opacity="0">
+                    <animate attributeName="r" from="16" to="66" begin="pingBtn.click" dur="0.9s" fill="remove"/>
+                    <animate attributeName="opacity" from="0.95" to="0" begin="pingBtn.click" dur="0.9s" fill="remove"/>
+                  </circle>
+                  <circle cx="180" cy="78" r="18" fill="#1e293b" stroke="#38bdf8" stroke-width="2">
+                    <animate attributeName="fill" values="#38bdf8;#1e293b" begin="pulseBtn.click" dur="0.6s"/>
+                    <animate attributeName="fill" values="#c084fc;#1e293b" begin="pingBtn.click" dur="0.6s"/>
+                  </circle>
+                  <g id="pulseBtn">
+                    <rect class="btn" x="42" y="132" width="124" height="42" rx="12"/>
+                    <text class="btn-label" x="104" y="158" text-anchor="middle">Pulse Cyan</text>
+                  </g>
+                  <g id="pingBtn">
+                    <rect class="btn-alt" x="194" y="132" width="124" height="42" rx="12"/>
+                    <text class="btn-label" x="256" y="158" text-anchor="middle">Ping Violet</text>
+                  </g>
+                  <text class="hint" x="180" y="200" text-anchor="middle">Hover buttons for CSS transition • Click for SMIL ripple</text>
+                </svg>
+            """.trimIndent(),
+        ),
+        SvgSample(
             id = "readme-restricted",
             title = "Default vs Readme",
             category = "Modes",

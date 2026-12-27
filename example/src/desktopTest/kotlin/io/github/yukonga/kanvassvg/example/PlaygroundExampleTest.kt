@@ -4,8 +4,10 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.graphics.asComposeImageBitmap
+import io.github.yukonga.kanvassvg.SvgAnimationController
 import io.github.yukonga.kanvassvg.SvgFailureReason
 import io.github.yukonga.kanvassvg.SvgInput
+import io.github.yukonga.kanvassvg.SvgRenderOptions
 import io.github.yukonga.kanvassvg.SvgResult
 import io.github.yukonga.kanvassvg.SvgSize
 import org.jetbrains.skia.Bitmap as SkBitmap
@@ -242,6 +244,58 @@ class PlaygroundExampleTest {
         assertFalse(clamped.reusedParsedDocument)
         val raster = assertNotNull(clamped.raster)
         assertTrue(maxOf(raster.bitmap.width, raster.bitmap.height) <= 128)
+    }
+
+    @Test
+    fun dynamicSamplesAnimateAndRespondToPointerInteraction() {
+        // SMIL sample works in both Default and Readme modes and animates over time.
+        val smilSample = SvgSampleCatalog.samples.first { it.id == "smil-motion" }
+        for (mode in listOf(SvgInput.Default, SvgInput.Readme)) {
+            val snap = evaluatePlaygroundRender(
+                PlaygroundSource.Text(smilSample.title, smilSample.svg),
+                PlaygroundRenderConfig(inputMode = mode),
+            )
+            assertNull(snap.failure, "smil-motion failed in $mode: ${snap.failure}")
+            val doc = assertNotNull(snap.document)
+            assertTrue(doc.isAnimated, "smil-motion should be animated in $mode")
+            val frame0 = assertNotNull(doc.render(SvgRenderOptions { sampleTimeMillis = 0L; maxRasterScale = 1f }))
+            val frame1 = assertNotNull(doc.render(SvgRenderOptions { sampleTimeMillis = 1_000L; maxRasterScale = 1f }))
+            assertFalse(
+                readAllPixels(frame0.bitmap).contentEquals(readAllPixels(frame1.bitmap)),
+                "smil-motion pixels should advance over time in $mode",
+            )
+        }
+
+        // CSS @keyframes + Motion Path sample animates over time.
+        val cssSample = SvgSampleCatalog.samples.first { it.id == "css-keyframes" }
+        val cssDoc = assertNotNull(
+            evaluatePlaygroundRender(PlaygroundSource.Text(cssSample.title, cssSample.svg), PlaygroundRenderConfig()).document,
+        )
+        assertTrue(cssDoc.isAnimated)
+        val css0 = assertNotNull(cssDoc.render(SvgRenderOptions { sampleTimeMillis = 0L; maxRasterScale = 1f }))
+        val css1 = assertNotNull(cssDoc.render(SvgRenderOptions { sampleTimeMillis = 900L; maxRasterScale = 1f }))
+        assertFalse(readAllPixels(css0.bitmap).contentEquals(readAllPixels(css1.bitmap)))
+
+        // Interactive sample responds to hover and SMIL click events.
+        val interactiveSample = SvgSampleCatalog.samples.first { it.id == "interactive-controls" }
+        val interactiveDoc = assertNotNull(
+            evaluatePlaygroundRender(PlaygroundSource.Text(interactiveSample.title, interactiveSample.svg), PlaygroundRenderConfig()).document,
+        )
+        assertTrue(interactiveDoc.isInteractive)
+        val controller = SvgAnimationController(interactiveDoc)
+        val idle = assertNotNull(interactiveDoc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+        controller.advance(0L)
+        controller.pointerMove(104f, 152f)
+        controller.advance(300_000_000L)
+        val hovered = assertNotNull(interactiveDoc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+        assertFalse(readAllPixels(idle.bitmap).contentEquals(readAllPixels(hovered.bitmap)), "Hover transition should change button visuals")
+
+        controller.pointerDown(104f, 152f)
+        controller.pointerUp(104f, 152f)
+        assertTrue(controller.needsFrames, "Clicking Pulse Cyan should schedule SMIL ripple")
+        controller.advance(500_000_000L)
+        val clicked = assertNotNull(interactiveDoc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+        assertFalse(readAllPixels(hovered.bitmap).contentEquals(readAllPixels(clicked.bitmap)), "Click ripple should change pixels")
     }
 
     private fun readAllPixels(bitmap: ImageBitmap): IntArray {

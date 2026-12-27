@@ -24,7 +24,7 @@ public class SvgPainter(
     private var currentAlpha: Float = DefaultAlpha
     private var currentColorFilter: ColorFilter? = null
 
-    override val intrinsicSize: Size by lazy { computeIntrinsicSize() }
+    override val intrinsicSize: Size by lazy { computeSvgPainterIntrinsicSize(document, options) }
 
     /** Clickable `<a>` regions recorded during the most recent draw pass, in the painter's drawn coordinate space. */
     public val linkRegions: List<SvgLinkRegion>
@@ -68,32 +68,33 @@ public class SvgPainter(
         }
     }
 
-    private fun computeIntrinsicSize(): Size {
-        val needsFullMeasure = options.viewport != null ||
-            options.darkMode ||
-            options.fragment != null ||
-            options.viewBox != null ||
-            options.renderDpi != SvgRenderOptions.DEFAULT_RENDER_DPI ||
-            options.additionalCss != null ||
-            options.styleSheetLoader != null ||
-            options.targetId != null
-        val measured = if (needsFullMeasure) {
-            document.measureLayoutSize(options)?.let { Size(it.width.toFloat(), it.height.toFloat()) }
-        } else {
-            val w = document.intrinsicWidth
-            val h = document.intrinsicHeight
-            val limit = options.maxLayoutSide.toFloat()
-            if (w.isFinite() && h.isFinite() && w > 0f && h > 0f && w <= limit && h <= limit) Size(w, h) else null
-        }
-        return measured ?: Size.Unspecified
-    }
-
     override fun equals(other: Any?): Boolean =
         this === other || other is SvgPainter && document === other.document && options == other.options
 
     override fun hashCode(): Int = 31 * document.hashCode() + options.hashCode()
 
     override fun toString(): String = "SvgPainter(document=$document, options=$options)"
+}
+
+internal fun computeSvgPainterIntrinsicSize(document: ParsedSvgDocument, options: SvgRenderOptions): Size {
+    val needsFullMeasure = options.viewport != null ||
+        options.darkMode ||
+        options.fragment != null ||
+        options.viewBox != null ||
+        options.renderDpi != SvgRenderOptions.DEFAULT_RENDER_DPI ||
+        options.additionalCss != null ||
+        options.styleSheetLoader != null ||
+        options.targetId != null ||
+        options.cssVariables.isNotEmpty()
+    val measured = if (needsFullMeasure) {
+        document.measureLayoutSize(options)?.let { Size(it.width.toFloat(), it.height.toFloat()) }
+    } else {
+        val w = document.intrinsicWidth
+        val h = document.intrinsicHeight
+        val limit = options.maxLayoutSide.toFloat()
+        if (w.isFinite() && h.isFinite() && w > 0f && h > 0f && w <= limit && h <= limit) Size(w, h) else null
+    }
+    return measured ?: Size.Unspecified
 }
 
 /**
