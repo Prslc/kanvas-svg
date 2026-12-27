@@ -291,7 +291,7 @@ internal fun hitTestSvgResult(
     options.cssVariables, options.interactionState,
 ) { renderer, viewport, _, _ ->
     if (!x.isFinite() || !y.isFinite()) return@withMeasuredRenderer null
-    renderer.hitTest(viewport, x, y)?.let(SvgHitResult::of)
+    renderer.hitTest(viewport, x, y)
 }
 
 internal fun renderSvgRasterResult(
@@ -764,11 +764,13 @@ private class SvgRenderer(
         return measureElementInTree(document.root, target, Matrix(), rootViewport, inherited = null, viewportOverride = rootViewportRect)
     }
 
-    /** Returns the topmost hit element chain (innermost first) at layout point ([x], [y]), per SVG 2 §15.6. */
-    fun hitTest(viewport: SvgViewport, x: Float, y: Float): List<SvgNode>? {
+    /** Returns the topmost hit element at layout point ([x], [y]), per SVG 2 §15.6. */
+    fun hitTest(viewport: SvgViewport, x: Float, y: Float): SvgHitResult? {
         val rootViewport = prepareLayoutQuery(viewport)
-        var hit: List<SvgNode>? = null
-        hitTestTree(document.root, Matrix(), rootViewport, null, rootViewportRect, false, emptyList(), x, y, false) { hit = it }
+        var hit: SvgHitResult? = null
+        hitTestTree(document.root, Matrix(), rootViewport, null, rootViewportRect, false, emptyList(), null, x, y, false) { chain, href ->
+            hit = SvgHitResult.of(chain, href)
+        }
         return hit
     }
 
@@ -823,7 +825,8 @@ private class SvgRenderer(
 
     private fun hitTestTree(
         node: SvgNode, matrix: Matrix, viewport: SvgViewport, inherited: SvgStyle?, viewportOverride: RectF?,
-        useRoot: Boolean, chain: List<SvgNode>, x: Float, y: Float, retarget: Boolean, onHit: (List<SvgNode>) -> Unit,
+        useRoot: Boolean, chain: List<SvgNode>, inheritedHref: String?, x: Float, y: Float, retarget: Boolean,
+        onHit: (List<SvgNode>, String?) -> Unit,
     ) {
         if (node.name in nonDrawing && viewportOverride == null) return
         if (!passesFontConditions(node)) return
@@ -837,21 +840,35 @@ private class SvgRenderer(
             val shape = svgShape(node, viewport, value = style::get)
             val text = if (node.name in textBlocks) text(node, style, viewport) else null
             val nodeMatrix = elementMatrix(node, style, matrix, viewport, shape, text, elementViewport)
-            // Events inside a <use> instance retarget to the <use> element (SVG 2 §5.6.3).
+            // Events inside a <use> instance retarget to the <use> element (SVG 2 §5.6.3),
+            // while preserving any innermost `<a>` href inside the <use> target.
             val here = if (retarget) chain else listOf(node) + chain
+            val linkHref = if (node.name == "a") nodeAttr(node, "href")?.takeIf(String::isNotEmpty) ?: inheritedHref else inheritedHref
             val pointerEvents = style["pointer-events"]?.lowercase() ?: "visiblepainted"
             if (pointerEvents != "none" &&
                 hitsElement(node, style, viewport, nodeMatrix, shape, text, elementViewport, pointerEvents, x, y)
-            ) onHit(here)
+            ) {
+                val effectiveHref = if (text != null && linkHref == null) findInnerTextLinkHref(node) else linkHref
+                onHit(here, effectiveHref)
+            }
             fun children(parent: SvgNode, childMatrix: Matrix, childViewport: SvgViewport) {
                 for (child in hitTestOrder(parent, style)) {
-                    hitTestTree(child, childMatrix, childViewport, style, null, false, here, x, y, retarget, onHit)
+                    hitTestTree(child, childMatrix, childViewport, style, null, false, here, linkHref, x, y, retarget, onHit)
                 }
             }
             when (node.name) {
                 "svg", "symbol" -> {
                     val rect = viewportOverride ?: viewport(node, style, viewport)
                     if (rect.isEmpty) return@visit
+                    // Honor viewport overflow clipping (including root viewport bounds when overflow != visible).
+                    if (style["overflow"] != "visible") {
+                        val clip = viewportClip(rect, style, viewport)
+                        val inv = Matrix()
+                        if (!nodeMatrix.invert(inv)) return@visit
+                        val pt = floatArrayOf(x, y)
+                        inv.mapPoints(pt)
+                        if (pt[0] < clip.left || pt[0] > clip.right || pt[1] < clip.top || pt[1] > clip.bottom) return@visit
+                    }
                     val box = viewBox(node, viewportOverride)
                     val inner = Matrix(nodeMatrix).apply {
                         preConcat(viewportMatrix(rect, box, viewportAspectRatio(node, viewportOverride)))
@@ -860,16 +877,26 @@ private class SvgRenderer(
                     children(node, inner, innerViewport(rect, box, viewport))
                 }
                 "switch" -> switchChild(node)?.let {
-                    hitTestTree(it, nodeMatrix, viewport, style, null, false, here, x, y, retarget, onHit)
+                    hitTestTree(it, nodeMatrix, viewport, style, null, false, here, linkHref, x, y, retarget, onHit)
                 }
                 "a", "g" -> children(node, nodeMatrix, viewport)
                 "use" -> {
                     val target = uri(node) ?: return@visit
                     val targetViewport = useViewport(node, style, target, viewport)
-                    hitTestTree(target, nodeMatrix, viewport, style, targetViewport, true, here, x, y, true, onHit)
+                    hitTestTree(target, nodeMatrix, viewport, style, targetViewport, true, here, linkHref, x, y, true, onHit)
                 }
             }
         }
+    }
+
+    private fun findInnerTextLinkHref(node: SvgNode): String? {
+        for (child in node.children) {
+            if (child.name == "a") {
+                nodeAttr(child, "href")?.takeIf(String::isNotEmpty)?.let { return it }
+            }
+            if (child.name != "#text") findInnerTextLinkHref(child)?.let { return it }
+        }
+        return null
     }
 
     private fun hitTestOrder(node: SvgNode, style: SvgStyle): List<SvgNode> {
@@ -885,10 +912,10 @@ private class SvgRenderer(
         node: SvgNode, style: SvgStyle, viewport: SvgViewport, matrix: Matrix,
         shape: SvgGeometry?, text: List<SvgTextRun>?, elementViewport: RectF?, pointerEvents: String, x: Float, y: Float,
     ): Boolean {
-        val visible = (style["visibility"] ?: "visible") == "visible"
+        val visible = (style["visibility"] ?: "visible").equals("visible", ignoreCase = true)
         if ((pointerEvents == "auto" || pointerEvents.startsWith("visible")) && !visible) return false
-        val fillPainted = style["fill"] != "none"
-        val strokePainted = style["stroke"] != "none"
+        val fillPainted = !style["fill"].equals("none", ignoreCase = true)
+        val strokePainted = !style["stroke"].equals("none", ignoreCase = true)
         val (testFill, testStroke) = when (pointerEvents) {
             "visiblefill", "fill" -> true to false
             "visiblestroke", "stroke" -> false to true
@@ -921,11 +948,21 @@ private class SvgRenderer(
                 if (width <= 0f) return false
                 val paint = Paint()
                 configureStrokeGeometry(paint, style, width)
-                val outline = Path()
-                shape.path.strokeOutline(paint).transform(matrix, outline)
-                outline.contains(x, y)
+                if (style["vector-effect"] == "non-scaling-stroke") {
+                    val transformed = Path()
+                    shape.path.transform(matrix, transformed)
+                    transformed.strokeOutline(paint).contains(x, y)
+                } else {
+                    val outline = Path()
+                    shape.path.strokeOutline(paint).transform(matrix, outline)
+                    outline.contains(x, y)
+                }
             }
-            text != null -> (testFill || testStroke) && rectHit(textBounds(text, viewport))
+            text != null -> {
+                val anyTextPainted = testFill || testStroke ||
+                    text.any { !it.style["fill"].equals("none", true) || !it.style["stroke"].equals("none", true) }
+                anyTextPainted && rectHit(textBounds(text, viewport))
+            }
             node.name == "image" -> rectHit(imageRect(node, style, viewport))
             node.name == "foreignObject" -> rectHit(elementViewport)
             else -> false
@@ -3715,7 +3752,7 @@ private inline fun Canvas.saved(block: () -> Unit) {
     }
 }
 
-private fun Path.svgBounds(): RectF = RectF().also { svgBounds(it) }
+internal fun Path.svgBounds(): RectF = RectF().also { svgBounds(it) }
 
 private fun Path.svgBounds(result: RectF) = computeBounds(result, true)
 

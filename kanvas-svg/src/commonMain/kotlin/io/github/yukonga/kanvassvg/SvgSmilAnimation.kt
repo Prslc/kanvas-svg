@@ -330,18 +330,20 @@ private fun parseSmilAnimationNode(
         }
     }
 
-    val minSeconds = node["min"]?.trim()?.let { raw ->
+    var minSeconds = node["min"]?.trim()?.let { raw ->
         if (raw.equals("media", true)) 0.0
         else parseSmilClockSeconds(raw)?.takeIf { it >= 0.0 && it.isFinite() } ?: 0.0
     } ?: 0.0
 
     val rawMax = node["max"]?.trim()
-    val maxSeconds: Double? = when {
+    var maxSeconds: Double? = when {
         rawMax.isNullOrEmpty() || rawMax.equals("indefinite", true) || rawMax.equals("media", true) -> null
-        else -> {
-            val parsed = parseSmilClockSeconds(rawMax)
-            if (parsed != null && parsed > 0.0 && parsed.isFinite() && parsed >= minSeconds) parsed else null
-        }
+        else -> parseSmilClockSeconds(rawMax)?.takeIf { it > 0.0 && it.isFinite() }
+    }
+    // SMIL 3.0 §5.4.3: if max < min, both min and max are ignored.
+    if (maxSeconds != null && maxSeconds < minSeconds) {
+        minSeconds = 0.0
+        maxSeconds = null
     }
 
     val repeatCount: SmilRepeatCount? = node["repeatCount"]?.trim()?.takeIf(String::isNotEmpty)?.let { raw ->
@@ -693,11 +695,14 @@ private class SmilInterval(
     val begin: Double,
     val end: Double, // Double.POSITIVE_INFINITY if indefinite active duration
     val simpleDur: Double, // Double.POSITIVE_INFINITY if dur="indefinite"
+    val naturalActiveDur: Double = end - begin, // duration before `min` extension (SMIL 3.0 §5.4.3)
 ) {
     override fun equals(other: Any?): Boolean =
-        other is SmilInterval && begin == other.begin && end == other.end && simpleDur == other.simpleDur
+        other is SmilInterval && begin == other.begin && end == other.end &&
+            simpleDur == other.simpleDur && naturalActiveDur == other.naturalActiveDur
 
-    override fun hashCode(): Int = (begin.hashCode() * 31 + end.hashCode()) * 31 + simpleDur.hashCode()
+    override fun hashCode(): Int =
+        ((begin.hashCode() * 31 + end.hashCode()) * 31 + simpleDur.hashCode()) * 31 + naturalActiveDur.hashCode()
 }
 
 private fun computePlanFiniteDurationMillis(specs: List<SmilAnimationSpec>): Long? {
@@ -839,8 +844,9 @@ private fun buildIntervalsForSpec(
                 activeEnd = minOf(activeEnd, matchingEnd)
             }
         }
-        var activeDur = activeEnd - b
-        if (!activeDur.isFinite() && activeDur.isNaN()) continue
+        val unextendedActiveDur = activeEnd - b
+        if (unextendedActiveDur.isNaN()) continue
+        var activeDur = unextendedActiveDur
         if (activeDur < spec.minSeconds) activeDur = spec.minSeconds
         if (spec.maxSeconds != null && activeDur > spec.maxSeconds) activeDur = spec.maxSeconds
         activeEnd = if (activeDur.isFinite()) b + activeDur else Double.POSITIVE_INFINITY
@@ -849,11 +855,11 @@ private fun buildIntervalsForSpec(
         if (spec.restart == SmilRestartMode.Always && result.isNotEmpty()) {
             val last = result.last()
             if (b >= last.begin && b < last.end) {
-                result[result.lastIndex] = SmilInterval(last.begin, b, last.simpleDur)
+                result[result.lastIndex] = SmilInterval(last.begin, b, last.simpleDur, minOf(last.naturalActiveDur, b - last.begin))
             }
         }
 
-        result.add(SmilInterval(b, activeEnd, simpleDur))
+        result.add(SmilInterval(b, activeEnd, simpleDur, minOf(unextendedActiveDur, activeDur)))
         previousIntervalEnd = activeEnd
         hasStartedOnce = true
     }
@@ -926,7 +932,7 @@ private fun collectInstanceTimes(
 private class ActiveSampleState(
     val spec: SmilAnimationSpec,
     val activationTime: Double,
-    val repeatIteration: Int, // 0-based current simple duration iteration k
+    val repeatIteration: Long, // 0-based current simple duration iteration k
     val simpleProgress: Double, // f in [0.0, 1.0]
     val isFrozenAtExactRepeatEnd: Boolean,
 )
@@ -971,26 +977,41 @@ internal fun evaluateSmilAnimations(
         val interval = chosen ?: continue
         val elapsed = (t - interval.begin).coerceAtLeast(0.0)
         val activeDur = interval.end - interval.begin
+        val sampleDur = minOf(activeDur, interval.naturalActiveDur).coerceAtLeast(0.0)
         val simpleDur = interval.simpleDur
+        // When `min` extends the active duration past `naturalActiveDur`, SMIL 3.0 §5.4.3 holds the end value.
+        val holdingPastNatural = isActiveNow && interval.naturalActiveDur.isFinite() && elapsed >= interval.naturalActiveDur
 
         val state = if (!simpleDur.isFinite() || simpleDur <= 0.0) {
-            ActiveSampleState(spec, interval.begin, repeatIteration = 0, simpleProgress = 0.0, isFrozenAtExactRepeatEnd = false)
-        } else if (isActiveNow) {
-            val k = floor(elapsed / simpleDur).toInt().coerceAtLeast(0)
-            val f = ((elapsed - k * simpleDur) / simpleDur).coerceIn(0.0, 1.0)
-            ActiveSampleState(spec, interval.begin, k, f, isFrozenAtExactRepeatEnd = false)
-        } else {
-            // Frozen at activeDur >= 0
-            val totalSimple = activeDur / simpleDur
-            val rounded = totalSimple.roundToLong()
-            if (activeDur > 0.0 && abs(totalSimple - rounded.toDouble()) <= 1e-7 && rounded >= 1L) {
-                // SMIL 3.0 §5.4.5: Freezing at an exact integer multiple k of simpleDur freezes at the end (f=1.0) of iteration k-1.
-                val k = (rounded - 1L).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-                ActiveSampleState(spec, interval.begin, k, 1.0, isFrozenAtExactRepeatEnd = true)
+            ActiveSampleState(spec, interval.begin, repeatIteration = 0L, simpleProgress = 0.0, isFrozenAtExactRepeatEnd = false)
+        } else if (isActiveNow && !holdingPastNatural) {
+            val ratio = elapsed / simpleDur
+            if (!ratio.isFinite()) {
+                ActiveSampleState(spec, interval.begin, repeatIteration = 0L, simpleProgress = 0.0, isFrozenAtExactRepeatEnd = false)
             } else {
-                val k = floor(totalSimple).toInt().coerceAtLeast(0)
-                val f = (totalSimple - k).coerceIn(0.0, 1.0)
+                val whole = floor(ratio)
+                val k = if (whole >= Long.MAX_VALUE.toDouble()) Long.MAX_VALUE else whole.toLong().coerceAtLeast(0L)
+                val f = (ratio - whole).coerceIn(0.0, 1.0)
                 ActiveSampleState(spec, interval.begin, k, f, isFrozenAtExactRepeatEnd = false)
+            }
+        } else {
+            // Frozen at sampleDur >= 0 (or held past naturalActiveDur by `min`)
+            val totalSimple = sampleDur / simpleDur
+            if (!totalSimple.isFinite()) {
+                ActiveSampleState(spec, interval.begin, repeatIteration = 0L, simpleProgress = 1.0, isFrozenAtExactRepeatEnd = true)
+            } else if (totalSimple >= 9e15) {
+                ActiveSampleState(spec, interval.begin, repeatIteration = Long.MAX_VALUE, simpleProgress = 1.0, isFrozenAtExactRepeatEnd = true)
+            } else {
+                val rounded = totalSimple.roundToLong()
+                if (sampleDur > 0.0 && abs(totalSimple - rounded.toDouble()) <= 1e-7 && rounded >= 1L) {
+                    // SMIL 3.0 §5.4.5: Freezing at an exact integer multiple k of simpleDur freezes at the end (f=1.0) of iteration k-1.
+                    ActiveSampleState(spec, interval.begin, (rounded - 1L).coerceAtLeast(0L), 1.0, isFrozenAtExactRepeatEnd = true)
+                } else {
+                    val whole = floor(totalSimple)
+                    val k = whole.toLong().coerceAtLeast(0L)
+                    val f = (totalSimple - whole).coerceIn(0.0, 1.0)
+                    ActiveSampleState(spec, interval.begin, k, f, isFrozenAtExactRepeatEnd = false)
+                }
             }
         }
         activeStates.add(state)
@@ -1057,8 +1078,8 @@ internal fun evaluateSmilAnimations(
                         if (existing != null && (spec.additiveSum || implicitBy)) {
                             existing.preConcat(mat)
                         } else if (!spec.additiveSum && !implicitBy) {
-                            // additive="replace" on <animateTransform> replaces the host's base XML `transform` AND earlier transforms!
-                            recordOverride(spec.target, "transform", "none", SmilAttributeType.Xml)
+                            // additive="replace" on <animateTransform> replaces the host's base XML & CSS `transform`!
+                            recordOverride(spec.target, "transform", "none", SmilAttributeType.Css)
                             transformOverrides[spec.target] = mat
                         } else {
                             transformOverrides[spec.target] = mat
@@ -1423,9 +1444,9 @@ private fun formatTypedAnimValue(v: TypedAnimValue): String = when (v) {
 private fun formatSmilFloat(value: Double): String {
     if (!value.isFinite()) return "0"
     val rounded = value.roundToLong()
-    if (abs(value - rounded.toDouble()) < 1e-6) return rounded.toString()
+    if (abs(value - rounded.toDouble()) < 1e-6 && abs(value) < 9e15) return rounded.toString()
     val f = value.toFloat()
-    return f.toString()
+    return if (f.isFinite()) f.toString() else "0"
 }
 
 private fun evaluateValueAnimation(
@@ -1438,11 +1459,13 @@ private fun evaluateValueAnimation(
 
     val keyframes: List<TypedAnimValue>
     var implicitByAdditive = false
+    var isToOnly = false
 
     if (spec.valuesList != null) {
         keyframes = spec.valuesList.map { parseTypedAnimValue(it, attrName) }
     } else if (spec.toValue != null) {
         val toTyped = parseTypedAnimValue(spec.toValue, attrName)
+        if (spec.fromValue == null) isToOnly = true
         val fromTyped = spec.fromValue?.let { parseTypedAnimValue(it, attrName) } ?: baseTyped
         keyframes = listOf(fromTyped, toTyped)
     } else if (spec.byValue != null) {
@@ -1485,11 +1508,12 @@ private fun evaluateValueAnimation(
         lerpTypedValue(keyframes[prog.segIndex], keyframes[prog.segIndex + 1], prog.localT)
     }
 
-    if (spec.accumulateSum && state.repeatIteration > 0) {
+    // SMIL 3.0 §12.6.2: `to`-only animations ignore both `accumulate` and `additive`.
+    if (!isToOnly && spec.accumulateSum && state.repeatIteration > 0L) {
         addTypedValue(sampled, keyframes.last(), state.repeatIteration.toDouble())?.let { sampled = it }
     }
 
-    if (spec.additiveSum || implicitByAdditive) {
+    if (!isToOnly && (spec.additiveSum || implicitByAdditive)) {
         addTypedValue(baseTyped, sampled)?.let { sampled = it }
     }
 
@@ -1762,6 +1786,7 @@ private fun sampleTransformArgs(state: ActiveSampleState): DoubleArray? {
 
 private fun evaluateAnimateTransformMatrix(state: ActiveSampleState): Matrix? {
     val args = sampleTransformArgs(state) ?: return null
+    if (args.any { !it.toFloat().isFinite() }) return null
     val m = Matrix()
     when (state.spec.transformType) {
         "translate" -> m.setTranslate(args[0].toFloat(), args[1].toFloat())
@@ -1769,10 +1794,12 @@ private fun evaluateAnimateTransformMatrix(state: ActiveSampleState): Matrix? {
         "rotate" -> m.preRotate(args[0].toFloat(), args[1].toFloat(), args[2].toFloat())
         "skewx" -> {
             val t = kotlin.math.tan((args[0] % 180.0) * (kotlin.math.PI / 180.0)).toFloat()
+            if (!t.isFinite()) return null
             m.preSkew(t, 0f)
         }
         "skewy" -> {
             val t = kotlin.math.tan((args[0] % 180.0) * (kotlin.math.PI / 180.0)).toFloat()
+            if (!t.isFinite()) return null
             m.preSkew(0f, t)
         }
         else -> return null
@@ -1862,18 +1889,25 @@ private fun evaluateAnimateMotion(
 
     val totalLength = resolvedPath.path.measuredLength()
     val kp = spec.keyPoints
-    val fraction: Double = if (kp != null && kp.size >= 2) {
-        val prog = computeSegmentProgress(
-            count = kp.size,
-            calcMode = if (spec.calcMode == SmilCalcMode.Paced) SmilCalcMode.Linear else spec.calcMode,
-            keyTimes = spec.keyTimes,
-            keySplines = spec.keySplines,
-            pacedFractions = null,
-            simpleProgress = state.simpleProgress,
-            isFrozenAtEnd = state.isFrozenAtExactRepeatEnd,
-        )
-        if (spec.calcMode == SmilCalcMode.Discrete) kp[prog.segIndex]
-        else kp[prog.segIndex] + (kp[prog.segIndex + 1] - kp[prog.segIndex]) * prog.localT
+    val fraction: Double = if (kp != null && kp.isNotEmpty()) {
+        if (kp.size == 1) {
+            kp[0]
+        } else {
+            val pacedFractions = if (spec.calcMode == SmilCalcMode.Paced && kp.size > 2) {
+                computePacedFractions(kp.size) { i -> abs(kp[i + 1] - kp[i]) }
+            } else null
+            val prog = computeSegmentProgress(
+                count = kp.size,
+                calcMode = spec.calcMode,
+                keyTimes = spec.keyTimes,
+                keySplines = spec.keySplines,
+                pacedFractions = pacedFractions,
+                simpleProgress = state.simpleProgress,
+                isFrozenAtEnd = state.isFrozenAtExactRepeatEnd,
+            )
+            if (spec.calcMode == SmilCalcMode.Discrete) kp[prog.segIndex]
+            else kp[prog.segIndex] + (kp[prog.segIndex + 1] - kp[prog.segIndex]) * prog.localT
+        }
     } else if (spec.keyTimes != null && spec.keyTimes.size >= 2 && spec.calcMode != SmilCalcMode.Paced) {
         val virtualCount = spec.keyTimes.size
         val segs = virtualCount - 1

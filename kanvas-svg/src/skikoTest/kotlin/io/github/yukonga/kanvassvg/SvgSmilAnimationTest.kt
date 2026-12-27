@@ -290,4 +290,42 @@ class SvgSmilAnimationTest {
         controller.pointerExit()
         assertEquals(Color.Red, pixel(), "mouseout must end the active <set> interval")
     }
+
+    @Test
+    fun smilClosedMotionFreezeMinMaxToAdditiveAndCssTransformOverride() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="100" height="80" viewBox="0 0 100 80">
+                <rect id="closed" x="0" y="-2" width="10" height="4" fill="#ff0000">
+                    <animateMotion path="M 20 20 H 40 V 40 H 20 Z" dur="1s" rotate="auto" fill="freeze"/>
+                </rect>
+                <rect id="toOnly" x="10" y="50" width="10" height="10" fill="#00ff00">
+                    <animate attributeName="x" to="30" dur="1s" additive="sum" fill="freeze"/>
+                </rect>
+                <rect id="minHold" x="50" y="10" width="10" height="10" fill="#0000ff">
+                    <animate attributeName="x" from="50" to="70" dur="0.5s" min="1s" fill="freeze"/>
+                </rect>
+                <rect id="cssOverride" x="50" y="50" width="10" height="10" fill="#ff00ff" style="transform: translate(30px, 0px)">
+                    <animateTransform attributeName="transform" type="translate" from="0 0" to="10 0" dur="1s" additive="replace" fill="freeze"/>
+                </rect>
+                <rect id="kp" x="0" y="0" width="6" height="6" fill="#00ffff">
+                    <animateMotion path="M 80 10 V 50" keyPoints="0.5" keyTimes="0" dur="1s" calcMode="paced" fill="freeze"/>
+                </rect>
+            </svg>
+        """.trimIndent()))
+        val end = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 1000L })).bitmap.toPixelMap()
+        // Closed path ends moving upward at (20, 20) with tangent -90deg (local +x -> -y): pixel (20, 15) is red, (25, 20) is clear.
+        assertEquals(Color.Red, end[20, 15], "closed animateMotion fill=freeze must keep final segment tangent without wrapping")
+        assertEquals(Color.Transparent, end[25, 20])
+        // to-only animation ignores additive="sum": ends at x=30, not 40.
+        assertEquals(Color.Green, end[35, 55])
+        assertEquals(Color.Transparent, end[45, 55])
+        // min > dur holds end value (x=70) at t=750ms instead of restarting.
+        val hold = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 750L })).bitmap.toPixelMap()
+        assertEquals(Color.Blue, hold[75, 15])
+        // animateTransform additive="replace" overrides CSS transform (50+10=60, not 50+30+10=90).
+        assertEquals(Color.Magenta, end[65, 55])
+        assertEquals(Color.Transparent, end[95, 55])
+        // Single-entry keyPoints="0.5" on vertical line y=10..50 sits at (80, 30).
+        assertEquals(Color.Cyan, end[83, 33])
+    }
 }

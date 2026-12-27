@@ -62,7 +62,16 @@ public class SvgAnimationController(
     public var revision: Long by mutableLongStateOf(0L)
         private set
 
-    internal var frameDriverAttached: Boolean = false
+    internal var frameDriverOwner: Any? by mutableStateOf(null)
+
+    private val listenedSmilEvents: Set<String> by lazy {
+        buildSet {
+            for (spec in document.svgDocument.smilPlan.specs) {
+                for (ts in spec.beginSpecs) if (ts is SmilTimeSpec.Event) add(ts.eventName)
+                for (ts in spec.endSpecs) if (ts is SmilTimeSpec.Event) add(ts.eventName)
+            }
+        }
+    }
 
     private var userPaused: Boolean = !autoPlay
     private var lastFrameNanos: Long? = null
@@ -71,9 +80,11 @@ public class SvgAnimationController(
     private var timelineRemainderMillis = 0.0
     private var hovered: List<SvgNode> = emptyList()
     private var active: List<SvgNode> = emptyList()
-    private var pressed: SvgNode? = null
+    private var pressedChain: List<SvgNode> = emptyList()
     private var events: List<SmilEventTrigger> = emptyList()
     private var transitions: List<CssTransitionRecord> = emptyList()
+    private var dynamicCssAnimated = false
+    private var dynamicCssDurationMillis: Long? = 0L
     private var snapshot: SvgInteractionState? = null
 
     /** The interaction snapshot to pass in [SvgRenderOptions.Builder.interactionState]. */
@@ -105,11 +116,18 @@ public class SvgAnimationController(
     public fun play() {
         userPaused = false
         if (isPlaying) return
-        if (!loop && timelineEnd()?.let { currentTimeMillis >= it } == true) currentTimeMillis = 0L
+        var stateChanged = false
+        if (!loop && timelineEnd()?.let { currentTimeMillis >= it } == true) {
+            currentTimeMillis = 0L
+            if (events.isNotEmpty()) {
+                events = emptyList()
+                stateChanged = true
+            }
+        }
         isPlaying = true
-        lastFrameNanos = null
+        if (transitions.isEmpty()) lastFrameNanos = null
         timelineRemainderMillis = 0.0
-        changed(stateChanged = false)
+        changed(stateChanged = stateChanged)
     }
 
     /** Pauses the document timeline. CSS transitions keep running on the interaction clock. */
@@ -117,7 +135,7 @@ public class SvgAnimationController(
         userPaused = true
         if (!isPlaying) return
         isPlaying = false
-        lastFrameNanos = null
+        if (transitions.isEmpty()) lastFrameNanos = null
         timelineRemainderMillis = 0.0
         changed(stateChanged = false)
     }
@@ -157,7 +175,7 @@ public class SvgAnimationController(
         if (previous == null || frameTimeNanos <= previous) return
         val deltaNanos = frameTimeNanos - previous
         val totalWallNanos = wallNanosRemainder + deltaNanos
-        wallMillis += totalWallNanos / 1_000_000L
+        wallMillis = addSaturatingMillis(wallMillis, totalWallNanos / 1_000_000L)
         wallNanosRemainder = totalWallNanos % 1_000_000L
         var stateChanged = false
         if (transitions.isNotEmpty()) {
@@ -168,35 +186,48 @@ public class SvgAnimationController(
                 transitions = transitions.filter { it.endMillis() > wallMillis }
             }
         }
-        if (isPlaying && speed > 0f) {
-            timelineRemainderMillis += (deltaNanos / 1_000_000.0) * speed
-            val stepMillis = timelineRemainderMillis.toLong()
-            if (stepMillis > 0L) {
-                timelineRemainderMillis -= stepMillis
-                var next = currentTimeMillis + stepMillis
-                val end = timelineEnd()
-                if (end != null && end > 0L && next >= end) {
-                    if (loop) {
-                        next %= end
-                        if (events.isNotEmpty()) {
-                            events = emptyList()
-                            stateChanged = true
-                        }
-                    } else {
-                        next = end
-                        isPlaying = false
-                        timelineRemainderMillis = 0.0
-                    }
+        if (isPlaying && speed > 0f && (document.isAnimated || dynamicCssAnimated)) {
+            val scaledDelta = (deltaNanos / 1_000_000.0) * speed.toDouble()
+            if (scaledDelta.isFinite() && scaledDelta > 0.0) {
+                timelineRemainderMillis += scaledDelta
+                val stepMillis = if (timelineRemainderMillis >= MAX_TIMELINE_MILLIS.toDouble()) {
+                    timelineRemainderMillis = 0.0
+                    MAX_TIMELINE_MILLIS
+                } else {
+                    val whole = timelineRemainderMillis.toLong()
+                    timelineRemainderMillis -= whole
+                    whole
                 }
-                currentTimeMillis = next
+                if (stepMillis > 0L) {
+                    var next = addSaturatingMillis(currentTimeMillis, stepMillis)
+                    val end = timelineEnd()
+                    if (end != null && end > 0L && next >= end) {
+                        if (loop) {
+                            next %= end
+                            if (events.isNotEmpty()) {
+                                events = emptyList()
+                                stateChanged = true
+                            }
+                        } else {
+                            next = end
+                            isPlaying = false
+                            timelineRemainderMillis = 0.0
+                        }
+                    }
+                    currentTimeMillis = next
+                }
             }
         }
         changed(stateChanged)
     }
 
+    private fun acceptsPointer(options: SvgRenderOptions): Boolean =
+        document.input == SvgInput.Default &&
+            (document.isInteractive || options.additionalCss != null || options.styleSheetLoader != null)
+
     /** Updates hover state for a pointer at ([x], [y]) in CSS layout coordinates of a render using [options]. */
     public fun pointerMove(x: Float, y: Float, options: SvgRenderOptions = SvgRenderOptions.Default) {
-        if (!document.isInteractive) return
+        if (!acceptsPointer(options)) return
         val chain = hitChain(x, y, options)
         if (chain.firstOrNull() === hovered.firstOrNull()) return
         updateState(options) {
@@ -208,7 +239,7 @@ public class SvgAnimationController(
 
     /** Presses the pointer at ([x], [y]), activating `:active` and SMIL `mousedown` timing. */
     public fun pointerDown(x: Float, y: Float, options: SvgRenderOptions = SvgRenderOptions.Default) {
-        if (!document.isInteractive) return
+        if (!acceptsPointer(options)) return
         val chain = hitChain(x, y, options)
         updateState(options) {
             if (chain.firstOrNull() !== hovered.firstOrNull()) {
@@ -217,31 +248,41 @@ public class SvgAnimationController(
                 emit("mouseover", chain)
             }
             active = chain
-            pressed = chain.firstOrNull()
+            pressedChain = chain
             emit("mousedown", chain)
         }
     }
 
-    /** Releases the pointer at ([x], [y]). A release on the pressed element also fires SMIL `click` timing. */
+    /** Releases the pointer at ([x], [y]). A release sharing an ancestor with the press target fires SMIL `click` timing. */
     public fun pointerUp(x: Float, y: Float, options: SvgRenderOptions = SvgRenderOptions.Default) {
-        if (!document.isInteractive) return
+        if (!acceptsPointer(options)) return
         val chain = hitChain(x, y, options)
         updateState(options) {
+            if (chain.firstOrNull() !== hovered.firstOrNull()) {
+                emit("mouseout", hovered)
+                hovered = chain
+                emit("mouseover", chain)
+            }
             emit("mouseup", chain)
-            if (pressed != null && chain.firstOrNull() === pressed) emit("click", chain)
+            if (pressedChain.isNotEmpty() && chain.isNotEmpty()) {
+                // DOM UI Events: click dispatches on the lowest common ancestor of mousedown and mouseup targets.
+                val pressedSet = pressedChain.toSet()
+                val lcaIndex = chain.indexOfFirst { it in pressedSet }
+                if (lcaIndex >= 0) emit("click", chain.subList(lcaIndex, chain.size))
+            }
             active = emptyList()
-            pressed = null
+            pressedChain = emptyList()
         }
     }
 
     /** Clears hover and press state when the pointer leaves the rendered area. */
     public fun pointerExit(options: SvgRenderOptions = SvgRenderOptions.Default) {
-        if (hovered.isEmpty() && active.isEmpty()) return
+        if (hovered.isEmpty() && active.isEmpty() && pressedChain.isEmpty()) return
         updateState(options) {
             emit("mouseout", hovered)
             hovered = emptyList()
             active = emptyList()
-            pressed = null
+            pressedChain = emptyList()
         }
     }
 
@@ -249,14 +290,14 @@ public class SvgAnimationController(
         document.hitTestResult(x, y, renderOptions(options)).getOrNull()?.chain.orEmpty()
 
     private fun emit(name: String, chain: List<SvgNode>) {
-        if (chain.isEmpty()) return
+        if (chain.isEmpty() || name !in listenedSmilEvents) return
         val time = currentTimeMillis / 1000.0
         // DOM events bubble, so each ancestor with an id is an event base (SMIL 3 §5.4.4).
         val added = chain.map { node -> SmilEventTrigger(node["id"] ?: node["xml:id"], node, name, time) }
         events = (events + added).takeLast(MAX_EVENT_TRIGGERS)
         if (!userPaused && !isPlaying && timelineActive()) {
             isPlaying = true
-            lastFrameNanos = null
+            if (transitions.isEmpty()) lastFrameNanos = null
             timelineRemainderMillis = 0.0
         }
     }
@@ -275,34 +316,49 @@ public class SvgAnimationController(
 
     private fun computeTransitions(before: SvgInteractionState, options: SvgRenderOptions): List<CssTransitionRecord> {
         if (document.input != SvgInput.Default) return transitions
-        val document = document.svgDocument
+        val svgDoc = document.svgDocument
         val layout = this.document.measureLayoutSize(options)
         val viewport = layout?.let { SvgViewport(it.width.toFloat(), it.height.toFloat(), dpi = options.renderDpi) }
         val styleSheets = if (options.styleSheetLoader != null || options.additionalCss != null) {
-            SvgStyleSheets(document.styleSheetLinks, options.styleSheetLoader?.let { loader -> loader::load },
+            SvgStyleSheets(svgDoc.styleSheetLinks, options.styleSheetLoader?.let { loader -> loader::load },
                 options.additionalCss, this.document.maxBytes)
         } else null
+        val defaultColor = options.currentColor.toCssColorString()
         val after = SvgInteractionState(hovered.toSet(), active.toSet(), events, emptyList(), wallMillis)
         val stripped = SvgInteractionState(before.hovered, before.active, before.events, emptyList(), wallMillis)
         fun styles(state: SvgInteractionState) = SvgStyles(
-            document.root, mediaViewport = viewport, darkMode = options.darkMode, styleSheets = styleSheets,
-            detachedSubtrees = document.detachedSubtrees, rootCssVariables = options.cssVariables,
+            svgDoc.root, mediaViewport = viewport, darkMode = options.darkMode, styleSheets = styleSheets,
+            defaultFontFamily = options.defaultFontFamily, defaultColor = defaultColor,
+            detachedSubtrees = svgDoc.detachedSubtrees, rootCssVariables = options.cssVariables,
             animationTimeMillis = currentTimeMillis, interaction = state,
         )
         val beforeStyles = styles(stripped)
         val afterStyles = styles(after)
-        return startCssTransitions(document.root, beforeStyles::resolve, afterStyles::resolve, transitions, wallMillis, viewport)
+        val (afterCssAnimated, afterCssDuration) = afterStyles.cssAnimationSummary()
+        dynamicCssAnimated = afterCssAnimated
+        dynamicCssDurationMillis = afterCssDuration
+        if (dynamicCssAnimated && !userPaused && !isPlaying && timelineActive()) {
+            isPlaying = true
+            if (transitions.isEmpty()) lastFrameNanos = null
+            timelineRemainderMillis = 0.0
+        }
+        return startCssTransitions(
+            svgDoc.root, beforeStyles::resolve, afterStyles::resolve, transitions, wallMillis, viewport, options.darkMode,
+        )
     }
 
     private fun timelineEnd(): Long? {
         val smil = smilActiveUntilMillis(document.svgDocument.smilPlan, events) ?: return null
-        if (!document.cssAnimated) return smil
-        val css = document.cssDurationMillis ?: return null
-        return maxOf(smil, css)
+        val cssActive = document.cssAnimated || dynamicCssAnimated
+        if (!cssActive) return smil
+        val docCss = if (document.cssAnimated) document.cssDurationMillis else 0L
+        val dynCss = if (dynamicCssAnimated) dynamicCssDurationMillis else 0L
+        if (docCss == null || dynCss == null) return null
+        return maxOf(smil, docCss, dynCss)
     }
 
     private fun timelineActive(): Boolean {
-        if (!document.isAnimated) return false
+        if (!document.isAnimated && !dynamicCssAnimated) return false
         val end = timelineEnd() ?: return true
         return loop && end > 0L || currentTimeMillis < end
     }
@@ -312,7 +368,14 @@ public class SvgAnimationController(
         revision++
     }
 
+    private fun addSaturatingMillis(base: Long, delta: Long): Long {
+        if (delta <= 0L) return base
+        val remaining = MAX_TIMELINE_MILLIS - base
+        return if (delta >= remaining) MAX_TIMELINE_MILLIS else base + delta
+    }
+
     private companion object {
         const val MAX_EVENT_TRIGGERS = 256
+        const val MAX_TIMELINE_MILLIS = Long.MAX_VALUE / 2L
     }
 }

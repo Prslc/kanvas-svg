@@ -91,18 +91,18 @@ internal sealed interface CssTimingFunction {
 
     class Steps(val steps: Int, val position: StepPosition) : CssTimingFunction {
         override fun evaluate(t: Double, beforeFlag: Boolean): Double {
-            var currentStep = floor(t * steps).toInt()
+            var currentStep = floor(t * steps.toDouble()).toLong()
             if (position == StepPosition.JumpStart || position == StepPosition.JumpBoth) {
-                currentStep += 1
+                currentStep += 1L
             }
-            if (beforeFlag && (t * steps) % 1.0 == 0.0) {
-                currentStep -= 1
+            if (beforeFlag && (t * steps.toDouble()) % 1.0 == 0.0) {
+                currentStep -= 1L
             }
-            if (t >= 0.0 && currentStep < 0) currentStep = 0
-            val connects = when (position) {
-                StepPosition.JumpNone -> steps - 1
-                StepPosition.JumpBoth -> steps + 1
-                StepPosition.JumpStart, StepPosition.JumpEnd -> steps
+            if (t >= 0.0 && currentStep < 0L) currentStep = 0L
+            val connects: Long = when (position) {
+                StepPosition.JumpNone -> steps.toLong() - 1L
+                StepPosition.JumpBoth -> steps.toLong() + 1L
+                StepPosition.JumpStart, StepPosition.JumpEnd -> steps.toLong()
             }
             if (t <= 1.0 && currentStep > connects) currentStep = connects
             return currentStep.toDouble() / connects.toDouble()
@@ -215,7 +215,8 @@ internal fun validCssKeyframeName(raw: String): String? {
     if (first == '\'' || first == '"') {
         cursor.take()
         val str = cursor.string(first) ?: return null
-        return if (cursor.ended && str.isNotEmpty() && str.lowercase() != "none") str else null
+        // CSS Animations 1 §3.2: <string> keyframe names have no forbidden values (including "none" and "").
+        return if (cursor.ended) str else null
     }
     val ident = cursor.ident() ?: return null
     if (!cursor.ended) return null
@@ -367,7 +368,8 @@ internal fun parseCssKeyframesRule(
 }
 
 private fun parseKeyframeSelectorOffsets(selectorRaw: String): List<Double>? {
-    val parts = splitTopLevelCommaList(selectorRaw) ?: return null
+    val cleaned = withoutCssComments(selectorRaw, separateTokens = true).trim()
+    val parts = splitTopLevelCommaList(cleaned) ?: return null
     val offsets = ArrayList<Double>(parts.size)
     for (part in parts) {
         val lower = part.trim().lowercase()
@@ -399,6 +401,9 @@ internal fun evaluateElementCssAnimations(
     sampleTimeMillis: Long,
     fontSize: Float,
     viewport: SvgViewport?,
+    currentColor: Int = Color.BLACK,
+    darkMode: Boolean = false,
+    substituteVars: ((String) -> String)? = null,
     chargeWork: (Int) -> Unit = {},
 ): Map<String, String> {
     if (keyframesRegistry.isEmpty()) return emptyMap()
@@ -534,6 +539,9 @@ internal fun evaluateElementCssAnimations(
                 baseValue = baseVal,
                 fontSize = fontSize,
                 viewport = viewport,
+                currentColor = currentColor,
+                darkMode = darkMode,
+                substituteVars = substituteVars,
                 chargeWork = chargeWork,
             )?.let { sampled ->
                 overrides[prop] = sampled
@@ -559,11 +567,15 @@ private fun sampleCssKeyframeProperty(
     baseValue: String,
     fontSize: Float,
     viewport: SvgViewport?,
+    currentColor: Int = Color.BLACK,
+    darkMode: Boolean = false,
+    substituteVars: ((String) -> String)? = null,
     chargeWork: (Int) -> Unit = {},
 ): String? {
     val propStops = ArrayList<ResolvedPropStop>(stops.size + 2)
     for (stop in stops) {
-        val v = stop.properties[prop] ?: continue
+        val raw = stop.properties[prop] ?: continue
+        val v = if (substituteVars != null && raw.contains("var(", ignoreCase = true)) substituteVars(raw) else raw
         propStops.add(ResolvedPropStop(stop.offset, v, stop.timingFunction ?: defaultTiming))
     }
     if (propStops.isEmpty()) return null
@@ -578,13 +590,13 @@ private fun sampleCssKeyframeProperty(
     val p = progress.coerceIn(0.0, 1.0)
     if (p <= 0.0) {
         val eased0 = propStops[0].timing.evaluate(0.0, beforeFlag)
-        return interpolateCssPropertyValue(prop, propStops[0].value, propStops[1].value, eased0, fontSize, viewport, chargeWork)
+        return interpolateCssPropertyValue(prop, propStops[0].value, propStops[1].value, eased0, fontSize, viewport, currentColor, darkMode, chargeWork)
     }
     if (p >= 1.0) {
         val lastIdx = propStops.lastIndex
         val prevIdx = (lastIdx - 1).coerceAtLeast(0)
         val eased1 = propStops[prevIdx].timing.evaluate(1.0, beforeFlag)
-        return interpolateCssPropertyValue(prop, propStops[prevIdx].value, propStops[lastIdx].value, eased1, fontSize, viewport, chargeWork)
+        return interpolateCssPropertyValue(prop, propStops[prevIdx].value, propStops[lastIdx].value, eased1, fontSize, viewport, currentColor, darkMode, chargeWork)
     }
 
     var seg = 0
@@ -599,7 +611,7 @@ private fun sampleCssKeyframeProperty(
     val span = s1.offset - s0.offset
     val localT = if (span <= 0.0) 1.0 else ((p - s0.offset) / span).coerceIn(0.0, 1.0)
     val eased = s0.timing.evaluate(localT, beforeFlag)
-    return interpolateCssPropertyValue(prop, s0.value, s1.value, eased, fontSize, viewport, chargeWork)
+    return interpolateCssPropertyValue(prop, s0.value, s1.value, eased, fontSize, viewport, currentColor, darkMode, chargeWork)
 }
 
 internal fun interpolateCssPropertyValue(
@@ -609,12 +621,14 @@ internal fun interpolateCssPropertyValue(
     t: Double,
     fontSize: Float = 16f,
     viewport: SvgViewport? = null,
+    currentColor: Int = Color.BLACK,
+    darkMode: Boolean = false,
     chargeWork: (Int) -> Unit = {},
 ): String {
     val a = fromRaw.trim()
     val b = toRaw.trim()
     if (a == b) return a
-    return interpolateCssPropertyValueOrNull(prop, a, b, t, fontSize, viewport, chargeWork)
+    return interpolateCssPropertyValueOrNull(prop, a, b, t, fontSize, viewport, currentColor, darkMode, chargeWork)
         ?: if (t < 0.5) a else b
 }
 
@@ -625,6 +639,8 @@ internal fun interpolateCssPropertyValueOrNull(
     t: Double,
     fontSize: Float = 16f,
     viewport: SvgViewport? = null,
+    currentColor: Int = Color.BLACK,
+    darkMode: Boolean = false,
     chargeWork: (Int) -> Unit = {},
 ): String? {
     val a = fromRaw.trim()
@@ -670,10 +686,16 @@ internal fun interpolateCssPropertyValueOrNull(
     }
 
     // 6. Delegate to shared typed interpolation (lengths, percentages, calc, colors, path `d`, number lists)
-    return interpolateSharedCssValue(prop, a, b, t, fontSize, viewport, chargeWork)
+    return interpolateSharedCssValue(prop, a, b, t, fontSize, viewport, currentColor, darkMode, chargeWork)
 }
 
 private val cssSingleQuantityRegex = Regex("^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)([a-zA-Z%]*)$")
+private val nonNegativeCssAnimProperties = setOf(
+    "width", "height", "r", "rx", "ry", "stroke-width", "font-size", "stroke-miterlimit",
+)
+private val fractionCssAnimProperties = setOf(
+    "opacity", "fill-opacity", "stroke-opacity", "stop-opacity", "flood-opacity", "viewport-fill-opacity",
+)
 
 private fun interpolateSharedCssValue(
     prop: String,
@@ -682,6 +704,8 @@ private fun interpolateSharedCssValue(
     t: Double,
     fontSize: Float,
     viewport: SvgViewport?,
+    currentColor: Int = Color.BLACK,
+    darkMode: Boolean = false,
     chargeWork: (Int) -> Unit = {},
 ): String? {
     // Path `d` (stored in SvgStyle already unwrapped from `path("...")` by validatedStyleDeclarations!)
@@ -695,8 +719,8 @@ private fun interpolateSharedCssValue(
 
     // Color properties
     if (prop in setOf("fill", "stroke", "color", "stop-color", "flood-color", "lighting-color", "solid-color", "viewport-fill", "background-color", "border-top-color", "border-right-color", "border-bottom-color", "border-left-color", "outline-color", "text-decoration-color")) {
-        val ca = svgColor(a)
-        val cb = svgColor(b)
+        val ca = svgColor(a, currentColor, darkMode)
+        val cb = svgColor(b, currentColor, darkMode)
         if (ca != null && cb != null) return lerpCssArgbColor(ca, cb, t)
     }
 
@@ -709,9 +733,22 @@ private fun interpolateSharedCssValue(
         val ua = ma.groupValues[2]
         val ub = mb.groupValues[2]
         if (na != null && nb != null && na.isFinite() && nb.isFinite()) {
+            // Opacity properties accept <number> or <percentage>; normalize both to unitless [0..1].
+            if (prop in fractionCssAnimProperties && (ua.isEmpty() || ua == "%") && (ub.isEmpty() || ub == "%")) {
+                val fa = if (ua == "%") na / 100.0 else na
+                val fb = if (ub == "%") nb / 100.0 else nb
+                return formatCssAnimNumber((fa + (fb - fa) * t).coerceIn(0.0, 1.0))
+            }
             if (ua.equals(ub, ignoreCase = true) || na == 0.0 || nb == 0.0) {
-                val unit = ua.ifEmpty { ub }
-                val lerped = na + (nb - na) * t
+                // When one endpoint is 0, adopt the non-zero endpoint's unit (never apply 0px's unit to 50%!).
+                val unit = when {
+                    ua.equals(ub, ignoreCase = true) -> ua
+                    na == 0.0 && nb != 0.0 -> ub.ifEmpty { ua }
+                    nb == 0.0 && na != 0.0 -> ua.ifEmpty { ub }
+                    else -> ua.ifEmpty { ub }
+                }
+                var lerped = na + (nb - na) * t
+                if (prop in nonNegativeCssAnimProperties && lerped < 0.0) lerped = 0.0
                 if (prop == "font-weight") {
                     return lerped.roundToInt().coerceIn(1, 1000).toString()
                 }
@@ -727,7 +764,9 @@ private fun interpolateSharedCssValue(
                 val pxA = svgLength(a, 0f, Float.NaN, fontSize, viewport)
                 val pxB = svgLength(b, 0f, Float.NaN, fontSize, viewport)
                 if (pxA.isFinite() && pxB.isFinite()) {
-                    return "${formatCssAnimNumber(pxA + (pxB - pxA) * t)}px"
+                    var lerped = pxA + (pxB - pxA) * t
+                    if (prop in nonNegativeCssAnimProperties && lerped < 0.0) lerped = 0.0
+                    return "${formatCssAnimNumber(lerped)}px"
                 }
             } else {
                 // Mixed length & percentage -> `calc(A * (1 - t) + B * t)`!
@@ -1073,28 +1112,37 @@ private fun decomposeAndLerp2dMatrix(matA: Matrix, matB: Matrix, t: Double): Str
 
     class Decomposed2D(val tx: Double, val ty: Double, var sx: Double, var sy: Double, var angleRad: Double, var m11: Double, var m12: Double, var m21: Double, var m22: Double)
 
-    fun decompose(v: FloatArray): Decomposed2D {
+    fun decompose(v: FloatArray): Decomposed2D? {
         // Matrix values: [scaleX(m00), skewX(m01), transX(m02), skewY(m10), scaleY(m11), transY(m12), ...]
         // Column vectors in CSS [a, b, c, d, e, f]: a=v[0], b=v[3], c=v[1], d=v[4], e=v[2], f=v[5]
         var row0x = v[0].toDouble()
         var row0y = v[3].toDouble()
         var row1x = v[1].toDouble()
         var row1y = v[4].toDouble()
+        val rawDet = row0x * row1y - row0y * row1x
+        // CSS Transforms 1 §10: non-invertible (singular) matrices fall back to discrete interpolation.
+        if (!rawDet.isFinite() || abs(rawDet) < 1e-9) return null
         var sx = hypot(row0x, row0y)
-        var sy = hypot(row1x, row1y)
-        if (sx == 0.0 || sy == 0.0) {
-            return Decomposed2D(v[2].toDouble(), v[5].toDouble(), sx, sy, 0.0, 1.0, 0.0, 0.0, 1.0)
-        }
+        if (sx < 1e-9) return null
         row0x /= sx; row0y /= sx
         var skew = row0x * row1x + row0y * row1y
         row1x -= row0x * skew
         row1y -= row0y * skew
-        sy = hypot(row1x, row1y)
-        if (sy > 0.0) { row1x /= sy; row1y /= sy; skew /= sy }
+        var sy = hypot(row1x, row1y)
+        if (sy < 1e-9) return null
+        row1x /= sy; row1y /= sy; skew /= sy
         val det = row0x * row1y - row0y * row1x
         if (det < 0.0) {
-            sx = -sx
-            row0x = -row0x; row0y = -row0y
+            // Flip the axis with negative diagonal preference (keeps scale(1, -1) at angle 0).
+            if (row0x >= 0.0 && row1y < 0.0) {
+                sy = -sy
+                row1x = -row1x; row1y = -row1y
+                skew = -skew
+            } else {
+                sx = -sx
+                row0x = -row0x; row0y = -row0y
+                skew = -skew
+            }
         }
         val angle = atan2(row0y, row0x)
         val c = cos(-angle); val s = sin(-angle)
@@ -1106,8 +1154,8 @@ private fun decomposeAndLerp2dMatrix(matA: Matrix, matB: Matrix, t: Double): Str
         return Decomposed2D(v[2].toDouble(), v[5].toDouble(), sx, sy, angle, r11, r12, r21, r22)
     }
 
-    val da = decompose(va)
-    val db = decompose(vb)
+    val da = decompose(va) ?: return null
+    val db = decompose(vb) ?: return null
     if ((da.sx < 0.0 && db.sy < 0.0) || (da.sy < 0.0 && db.sx < 0.0)) {
         da.sx = -da.sx; da.sy = -da.sy
         da.angleRad += if (da.angleRad < 0) PI else -PI
@@ -1213,6 +1261,15 @@ private fun defaultFilterIdentityArg(fn: String): String? = when (fn) {
     else -> null
 }
 
+private fun defaultFilterOmittedArg(fn: String): String? = when (fn) {
+    "blur" -> "0px"
+    "brightness", "contrast", "saturate", "opacity", "grayscale", "invert", "sepia" -> "1"
+    "hue-rotate" -> "0deg"
+    else -> null
+}
+
+private val unitClampedFilters = setOf("grayscale", "invert", "sepia", "opacity")
+
 private fun interpolateCssFilterProperty(
     a: String,
     b: String,
@@ -1230,17 +1287,30 @@ private fun interpolateCssFilterProperty(
     for (i in 0 until maxLen) {
         val fn = listA.getOrNull(i)?.fn ?: listB[i].fn
         val idArg = defaultFilterIdentityArg(fn) ?: return null
-        val argA = listA.getOrNull(i)?.arg?.ifEmpty { idArg } ?: idArg
-        val argB = listB.getOrNull(i)?.arg?.ifEmpty { idArg } ?: idArg
+        val omittedArg = defaultFilterOmittedArg(fn) ?: idArg
+        val itemA = listA.getOrNull(i)
+        val itemB = listB.getOrNull(i)
+        val argA = if (itemA == null) idArg else itemA.arg.ifEmpty { omittedArg }
+        val argB = if (itemB == null) idArg else itemB.arg.ifEmpty { omittedArg }
         val lerpedArg = when (fn) {
             "blur" -> interpolateSharedCssValue("x", argA, argB, t, fontSize, viewport)?.let {
                 if (it.startsWith('-')) "0px" else it
             }
             "hue-rotate" -> lerpAngleTokensDeg(argA, argB, t)
             "brightness", "contrast", "saturate", "opacity", "grayscale", "invert", "sepia" -> {
-                val na = if (argA.endsWith('%')) cssNumericValue(argA.dropLast(1))?.div(100.0) else cssNumericValue(argA)
-                val nb = if (argB.endsWith('%')) cssNumericValue(argB.dropLast(1))?.div(100.0) else cssNumericValue(argB)
-                if (na != null && nb != null) formatCssAnimNumber((na + (nb - na) * t).coerceAtLeast(0.0)) else null
+                var na = if (argA.endsWith('%')) cssNumericValue(argA.dropLast(1))?.div(100.0) else cssNumericValue(argA)
+                var nb = if (argB.endsWith('%')) cssNumericValue(argB.dropLast(1))?.div(100.0) else cssNumericValue(argB)
+                if (na != null && nb != null) {
+                    if (fn in unitClampedFilters) {
+                        na = na.coerceIn(0.0, 1.0)
+                        nb = nb.coerceIn(0.0, 1.0)
+                    } else {
+                        na = na.coerceAtLeast(0.0)
+                        nb = nb.coerceAtLeast(0.0)
+                    }
+                    val v = (na + (nb - na) * t).let { if (fn in unitClampedFilters) it.coerceIn(0.0, 1.0) else it.coerceAtLeast(0.0) }
+                    formatCssAnimNumber(v)
+                } else null
             }
             else -> null
         } ?: return null

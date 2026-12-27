@@ -154,4 +154,61 @@ class SvgCssAnimationTest {
         assertEquals(1f, doc.pixels(0L)[30, 10].alpha)
         assertTrue(doc.pixels(500L)[30, 10].alpha in 0.45f..0.55f)
     }
+
+    @Test
+    fun keyframesIgnoreImportantHonorLayersSubstituteVarsAndPausedIsNotAnimated() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="80" height="20" viewBox="0 0 80 20">
+                <style>
+                    @layer base, theme;
+                    @layer theme {
+                        @keyframes paint {
+                            from { fill: #0000ff; fill: #ff0000 !important; }
+                            to { fill: var(--end-color); }
+                        }
+                    }
+                    @layer base {
+                        @keyframes paint {
+                            from { fill: #ffff00; }
+                            to { fill: #ffff00; }
+                        }
+                    }
+                    @keyframes pctOpacity {
+                        from { opacity: 50%; }
+                        to { opacity: 1; }
+                    }
+                    @keyframes gray {
+                        from { filter: grayscale(); }
+                        to { filter: grayscale(0); }
+                    }
+                    #layered { --end-color: #00ff00; animation: paint 1s linear forwards; }
+                    #op { fill: #ff0000; animation: pctOpacity 1s linear forwards; }
+                    #filt { fill: #ff0000; animation: gray 1s linear forwards; }
+                </style>
+                <rect id="layered" x="0" y="0" width="20" height="20"/>
+                <rect id="op" x="20" y="0" width="20" height="20"/>
+                <rect id="filt" x="40" y="0" width="20" height="20"/>
+            </svg>
+        """.trimIndent()))
+        // @layer theme beats @layer base even though base appears later; !important in keyframe is ignored; var() resolves.
+        assertEquals(Color.Blue, doc.pixels(0L)[10, 10])
+        assertEquals(Color.Green, doc.pixels(1000L)[10, 10])
+        // opacity: 50% -> 1 interpolates smoothly (0.75 at midpoint).
+        assertTrue(doc.pixels(500L)[30, 10].alpha in 0.72f..0.78f)
+        // filter: grayscale() defaults to 1 (fully desaturated at t=0 -> r == g == b), then returns to red at t=1000ms.
+        val gray0 = doc.pixels(0L)[50, 10]
+        assertTrue(kotlin.math.abs(gray0.red - gray0.green) < 0.02f && kotlin.math.abs(gray0.green - gray0.blue) < 0.02f)
+        assertEquals(Color.Red, doc.pixels(1000L)[50, 10])
+
+        val pausedDoc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+                <style>
+                    @keyframes move { to { opacity: 0; } }
+                    rect { animation: move 1s paused; }
+                </style>
+                <rect width="20" height="20" fill="#ff0000"/>
+            </svg>
+        """.trimIndent()))
+        assertFalse(pausedDoc.isAnimated, "paused CSS animation should not report isAnimated=true")
+    }
 }

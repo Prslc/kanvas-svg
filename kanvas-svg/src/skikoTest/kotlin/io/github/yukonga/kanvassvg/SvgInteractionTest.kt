@@ -230,4 +230,58 @@ class SvgInteractionTest {
         val p = pixel(50)
         assertTrue(p.green > 0.9f && p.red < 0.05f && p.blue < 0.05f && p.alpha in 0.7f..0.9f)
     }
+
+    @Test
+    fun hitTestHonorsOverflowClipUseLinkHrefAndHoverTriggeredCssAnimation() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="100" height="40" viewBox="0 0 100 40">
+                <defs>
+                    <a id="tplLink" href="https://example.com/use-target">
+                        <rect id="tplRect" width="20" height="20" fill="#00ff00"/>
+                    </a>
+                </defs>
+                <svg x="0" y="0" width="20" height="20" overflow="hidden">
+                    <rect id="clipped" x="0" y="0" width="40" height="20" fill="#ff0000"/>
+                </svg>
+                <use id="inst" href="#tplLink" x="40" y="0"/>
+                <rect id="noneFill" x="70" y="0" width="20" height="20" fill="NONE"/>
+            </svg>
+        """.trimIndent()))
+        // Nested <svg overflow="hidden"> clips hit-testing outside [0, 20].
+        assertEquals("clipped", doc.hitTest(10f, 10f)?.elementId)
+        assertNull(doc.hitTest(30f, 10f))
+        // <use> targeting <a> preserves href while retargeting elementId to <use>.
+        val useHit = assertNotNull(doc.hitTest(50f, 10f))
+        assertEquals("inst", useHit.elementId)
+        assertEquals("https://example.com/use-target", useHit.href)
+        // Case-insensitive fill="NONE" is not hit under visiblePainted.
+        assertNull(doc.hitTest(80f, 10f))
+
+        // Hover-triggered CSS animation starts frames and plays; unrelated mouseover does not evict click triggers.
+        val hoverAnimDoc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+                <style>
+                    @keyframes fade { from { fill: #ff0000; } to { fill: #0000ff; } }
+                    #box { fill: #ff0000; }
+                    #box:hover { animation: fade 1s linear forwards; }
+                </style>
+                <rect id="box" width="40" height="20"/>
+            </svg>
+        """.trimIndent()))
+        assertFalse(hoverAnimDoc.isAnimated)
+        val controller = SvgAnimationController(hoverAnimDoc)
+        assertFalse(controller.needsFrames)
+        controller.pointerMove(10f, 10f)
+        assertTrue(controller.needsFrames, ":hover { animation: ... } must drive frames")
+        controller.advance(0L)
+        controller.advance(1_000_000_000L)
+        val hoverEnd = assertNotNull(hoverAnimDoc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+            .bitmap.toPixelMap()[10, 10]
+        assertEquals(Color.Blue, hoverEnd)
+
+        // Speed clamping / saturation prevents Long overflow.
+        controller.speed = 1e30f
+        controller.advance(2_000_000_000L)
+        assertTrue(controller.currentTimeMillis >= 0L)
+    }
 }

@@ -40,8 +40,11 @@ internal class ResolvedMotionPath(
     val authorPathLength: Double? = null,
 )
 
-internal fun SvgStyle.hasActiveMotionPath(): Boolean =
-    this["offset-path"]?.let { !it.equals("none", ignoreCase = true) } == true
+internal fun SvgStyle.hasActiveMotionPath(): Boolean {
+    if (this["offset-path"]?.let { !it.equals("none", ignoreCase = true) } == true) return true
+    val pos = this["offset-position"]?.trim()?.lowercase()
+    return pos != null && pos != "normal" && pos != "auto"
+}
 
 internal fun validMotionPathProperty(property: String, value: String): Boolean = when (property) {
     "offset-path" -> validCssOffsetPath(value)
@@ -330,23 +333,7 @@ internal fun computeMotionPathMatrix(
     coordBoxBounds: (String) -> RectF?,
     shapeResolver: ((String) -> ResolvedMotionPath?)?,
 ): Matrix? {
-    val rawPath = style["offset-path"]?.trim() ?: return null
-    if (rawPath.equals("none", ignoreCase = true)) return null
-
-    val sample = sampleOffsetPath(
-        node = node,
-        rawPath = rawPath,
-        style = style,
-        viewport = viewport,
-        fontSize = fontSize,
-        elementBox = elementBox,
-        coordBoxBounds = coordBoxBounds,
-        shapeResolver = shapeResolver,
-    ) ?: return null
-
-    val rotateSpec = style["offset-rotate"]?.let(::parseCssOffsetRotate) ?: CssOffsetRotate(auto = true, angleDegrees = 0f)
-    val theta = (if (rotateSpec.auto) sample.tangentDegrees else 0f) + rotateSpec.angleDegrees
-
+    val rawPath = style["offset-path"]?.trim() ?: "none"
     val rawAnchor = style["offset-anchor"]?.trim()
     val anchorX: Float
     val anchorY: Float
@@ -365,6 +352,33 @@ internal fun computeMotionPathMatrix(
         }
     }
 
+    // CSS Motion Path 1 §2.5: explicit `offset-position` translates the anchor even when `offset-path: none`.
+    if (rawPath.equals("none", ignoreCase = true)) {
+        val posRaw = style["offset-position"]?.trim() ?: return null
+        if (posRaw.equals("normal", true) || posRaw.equals("auto", true)) return null
+        val pos = cssObjectPosition(posRaw) ?: return null
+        val ref = coordBoxBounds(if (node.isXhtml) "border-box" else "view-box") ?: return null
+        val px = ref.left + pos.left(ref.width(), fontSize, viewport)
+        val py = ref.top + pos.top(ref.height(), fontSize, viewport)
+        return Matrix().apply { setTranslate(px - anchorX, py - anchorY) }
+    }
+
+    val sample = sampleOffsetPath(
+        node = node,
+        rawPath = rawPath,
+        style = style,
+        viewport = viewport,
+        fontSize = fontSize,
+        anchorX = anchorX,
+        anchorY = anchorY,
+        elementBox = elementBox,
+        coordBoxBounds = coordBoxBounds,
+        shapeResolver = shapeResolver,
+    ) ?: return null
+
+    val rotateSpec = style["offset-rotate"]?.let(::parseCssOffsetRotate) ?: CssOffsetRotate(auto = true, angleDegrees = 0f)
+    val theta = (if (rotateSpec.auto) sample.tangentDegrees else 0f) + rotateSpec.angleDegrees
+
     val matrix = Matrix()
     matrix.setTranslate(sample.x - originX, sample.y - originY)
     if (theta != 0f) matrix.preRotate(theta)
@@ -380,6 +394,8 @@ private fun sampleOffsetPath(
     style: SvgStyle,
     viewport: SvgViewport,
     fontSize: Float,
+    anchorX: Float,
+    anchorY: Float,
     elementBox: () -> RectF?,
     coordBoxBounds: (String) -> RectF?,
     shapeResolver: ((String) -> ResolvedMotionPath?)?,
@@ -388,7 +404,7 @@ private fun sampleOffsetPath(
 
     // 1. ray()
     parseCssRay(rawPath)?.let { ray ->
-        return sampleRay(node, ray, distanceRaw, style, viewport, fontSize, elementBox, coordBoxBounds)
+        return sampleRay(node, ray, distanceRaw, style, viewport, fontSize, anchorX, anchorY, elementBox, coordBoxBounds)
     }
 
     // 2. url(#id) [<coord-box>]
@@ -418,7 +434,9 @@ private fun sampleOffsetPath(
     // CSS Motion Path 1 §2.1: for SVG elements whose offset-path omits an explicit <coord-box>,
     // the default reference box is view-box rather than border-box.
     val hasExplicitCoordBox = motionPathCoordBoxes.any { box ->
-        rawPath.startsWith("$box ", ignoreCase = true) || rawPath.endsWith(" $box", ignoreCase = true)
+        val lowerPath = rawPath.lowercase()
+        (lowerPath.startsWith(box) && rawPath.length > box.length && rawPath[box.length].isWhitespace()) ||
+            (lowerPath.endsWith(box) && rawPath.length > box.length && rawPath[rawPath.length - box.length - 1].isWhitespace())
     }
     val outline = clipShape.outline(viewport, fontSize, style) { stroked ->
         if (!hasExplicitCoordBox && !node.isXhtml) {
@@ -427,11 +445,46 @@ private fun sampleOffsetPath(
             coordBoxBounds(if (stroked) "stroke-box" else "fill-box")
         }
     }
+    // CSS Motion Path 1 §2.1: circle() and ellipse() start at 12 o'clock (top) proceeding clockwise,
+    // and use `offset-position` as center when `at <position>` is omitted.
+    val lowerTrimmed = rawPath.lowercase()
+    val isCircleOrEllipse = lowerTrimmed.contains("circle(") || lowerTrimmed.contains("ellipse(")
+    val finalPath = if (isCircleOrEllipse) {
+        val b = outline.svgBounds()
+        if (!b.isEmpty) {
+            var left = b.left
+            var top = b.top
+            var right = b.right
+            var bottom = b.bottom
+            if (!lowerTrimmed.contains(" at ")) {
+                val posRaw = style["offset-position"]?.trim()
+                if (posRaw != null && !posRaw.equals("normal", true) && !posRaw.equals("auto", true)) {
+                    val pos = cssObjectPosition(posRaw)
+                    val ref = coordBoxBounds(if (!hasExplicitCoordBox && !node.isXhtml) "view-box" else "fill-box")
+                    if (pos != null && ref != null) {
+                        val halfW = (right - left) * 0.5f
+                        val halfH = (bottom - top) * 0.5f
+                        val cx = ref.left + pos.left(ref.width(), fontSize, viewport)
+                        val cy = ref.top + pos.top(ref.height(), fontSize, viewport)
+                        left = cx - halfW
+                        right = cx + halfW
+                        top = cy - halfH
+                        bottom = cy + halfH
+                    }
+                }
+            }
+            Path().apply {
+                arcTo(left, top, right, bottom, -90f, 180f, true)
+                arcTo(left, top, right, bottom, 90f, 180f, false)
+                close()
+            }
+        } else outline
+    } else outline
     val closedShape = if (isCssPathFunc) {
         val pathStr = extractCssPathData(rawPath)
         pathStr != null && try { svgInlineTextPath(pathStr)?.singleClosedSubpath == true } catch (_: IllegalArgumentException) { false }
     } else !rawPath.contains("shape(", ignoreCase = true)
-    return sampleResolvedPath(outline, closedLoop = closedShape, authorPathLength = null, distanceRaw, fontSize, viewport)
+    return sampleResolvedPath(finalPath, closedLoop = closedShape, authorPathLength = null, distanceRaw, fontSize, viewport)
 }
 
 private fun extractLeadingUrlToken(source: String): String? {
@@ -489,7 +542,7 @@ private fun resolveOffsetDistance(
 ): Double {
     val trimmed = raw.trim()
     if (trimmed.endsWith(')')) {
-        return svgLengthMath(trimmed, totalLength, fontSize, viewport, pathScale = 1.0) ?: 0.0
+        return svgLengthMath(trimmed, totalLength, fontSize, viewport, pathScale = pathScale) ?: 0.0
     }
     val resolved = svgLength(trimmed, totalLength, 0f, fontSize, viewport).toDouble()
     return if (trimmed.endsWith('%')) resolved else resolved * pathScale
@@ -502,6 +555,8 @@ private fun sampleRay(
     style: SvgStyle,
     viewport: SvgViewport,
     fontSize: Float,
+    anchorX: Float,
+    anchorY: Float,
     elementBox: () -> RectF?,
     coordBoxBounds: (String) -> RectF?,
 ): PathSample? {
@@ -524,9 +579,8 @@ private fun sampleRay(
                 startY = ref.top + ref.height() * 0.5f
             }
             "auto" -> {
-                val eb = elementBox()
-                startX = eb?.left ?: ref.left
-                startY = eb?.top ?: ref.top
+                startX = anchorX
+                startY = anchorY
             }
             else -> {
                 val pos = style["offset-position"]?.let(::cssObjectPosition)
@@ -595,8 +649,9 @@ private fun sampleRay(
     if (ray.contain && rayLength > 0.0) {
         val eb = elementBox()
         if (eb != null && !eb.isEmpty) {
-            val halfDiag = hypot(eb.width().toDouble(), eb.height().toDouble()) * 0.5
-            rayLength = (rayLength - halfDiag).coerceAtLeast(0.0)
+            // CSS Motion Path 1 §2.1: ray() contain reduces length by half the largest dimension of the element box.
+            val halfMax = maxOf(eb.width().toDouble(), eb.height().toDouble()) * 0.5
+            rayLength = (rayLength - halfMax).coerceAtLeast(0.0)
         }
     }
 

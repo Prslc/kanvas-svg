@@ -5,6 +5,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -15,12 +16,14 @@ import androidx.compose.ui.graphics.DefaultAlpha
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.toSize
+import kotlinx.coroutines.flow.first
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.math.roundToInt
@@ -105,6 +108,8 @@ public class AnimatedSvgPainter(
  * Remembers an [SvgAnimationController] for [document] and drives it with Compose's frame clock
  * strictly while [SvgAnimationController.needsFrames] is true. Static documents, paused timelines
  * without active transitions, and finished finite animations incur zero frame callbacks.
+ *
+ * Updating [loop] or [speed] on recomposition updates the remembered controller automatically.
  */
 @Composable
 public fun rememberSvgAnimationController(
@@ -119,13 +124,19 @@ public fun rememberSvgAnimationController(
             this.speed = speed
         }
     }
+    LaunchedEffect(controller, loop) {
+        controller.loop = loop
+    }
+    LaunchedEffect(controller, speed) {
+        controller.speed = speed
+    }
     DriveSvgAnimation(controller)
     return controller
 }
 
 /**
  * Remembers an [AnimatedSvgPainter] backed by an existing [controller] and [options],
- * attaching a frame driver if [controller] does not already have one.
+ * attaching a frame driver whenever [controller] does not already have an active driver.
  */
 @Composable
 public fun rememberAnimatedSvgPainter(
@@ -153,20 +164,35 @@ public fun rememberAnimatedSvgPainter(
 
 @Composable
 private fun DriveSvgAnimation(controller: SvgAnimationController) {
-    // derivedStateOf prevents per-frame recomposition while needsFrames remains true.
-    val active by remember(controller) { derivedStateOf { controller.needsFrames } }
-    LaunchedEffect(controller, active) {
-        if (!active || controller.frameDriverAttached) return@LaunchedEffect
-        controller.frameDriverAttached = true
+    val ownerToken = remember { Any() }
+    // derivedStateOf avoids per-frame recomposition while also reacting immediately when another
+    // consumer sharing `controller` leaves composition and releases `frameDriverOwner`.
+    val shouldDrive by remember(controller) {
+        derivedStateOf {
+            controller.needsFrames && (controller.frameDriverOwner == null || controller.frameDriverOwner === ownerToken)
+        }
+    }
+    LaunchedEffect(controller, shouldDrive) {
+        if (!shouldDrive) return@LaunchedEffect
+        if (controller.frameDriverOwner != null && controller.frameDriverOwner !== ownerToken) return@LaunchedEffect
+        controller.frameDriverOwner = ownerToken
         try {
-            controller.resetFrameClock()
-            while (controller.needsFrames) {
-                withFrameNanos { frameTimeNanos ->
-                    controller.advance(frameTimeNanos)
+            while (true) {
+                if (!controller.needsFrames) {
+                    // Wait for a same-frame / pre-recomposition flip back to true before exiting on cancellation.
+                    snapshotFlow { controller.needsFrames }.first { it }
+                }
+                controller.resetFrameClock()
+                while (controller.needsFrames) {
+                    withFrameNanos { frameTimeNanos ->
+                        controller.advance(frameTimeNanos)
+                    }
                 }
             }
         } finally {
-            controller.frameDriverAttached = false
+            if (controller.frameDriverOwner === ownerToken) {
+                controller.frameDriverOwner = null
+            }
         }
     }
 }
@@ -175,7 +201,8 @@ private fun DriveSvgAnimation(controller: SvgAnimationController) {
  * Maps Compose pointer input inside a layout box drawn with [contentScale] and [alignment]
  * into SVG CSS layout coordinates and forwards hover, press, release, and exit events to [controller].
  *
- * Returns `this` unchanged when [SvgAnimationController.document] has no interactive selectors or SMIL event triggers.
+ * Returns `this` unchanged when [SvgAnimationController.document] is in [SvgInput.Readme] mode or has
+ * neither interactive selectors/SMIL events nor external stylesheets in [options].
  */
 public fun Modifier.svgPointerInteraction(
     controller: SvgAnimationController,
@@ -184,41 +211,69 @@ public fun Modifier.svgPointerInteraction(
     alignment: Alignment = Alignment.Center,
     layoutDirection: LayoutDirection = LayoutDirection.Ltr,
 ): Modifier {
-    if (!controller.document.isInteractive) return this
+    val doc = controller.document
+    if (doc.input != SvgInput.Default) return this
+    if (!doc.isInteractive && options.additionalCss == null && options.styleSheetLoader == null) return this
     return pointerInput(controller, options, contentScale, alignment, layoutDirection) {
-        val intrinsic = computeSvgPainterIntrinsicSize(controller.document, options)
-        awaitPointerEventScope {
-            while (true) {
-                val event = awaitPointerEvent()
-                val change = event.changes.firstOrNull() ?: continue
-                val mapped = mapPointerToSvgLayout(
-                    position = change.position,
-                    containerSize = size,
-                    intrinsicSize = intrinsic,
-                    contentScale = contentScale,
-                    alignment = alignment,
-                    layoutDirection = layoutDirection,
-                )
-                when (event.type) {
-                    PointerEventType.Enter, PointerEventType.Move -> {
-                        if (mapped != null) controller.pointerMove(mapped.x, mapped.y, options)
-                        else controller.pointerExit(options)
-                    }
+        val intrinsic = computeSvgPainterIntrinsicSize(doc, options)
+        var activePointerId: PointerId? = null
+        try {
+            awaitPointerEventScope {
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val tracked = activePointerId?.let { id -> event.changes.firstOrNull { it.id == id } }
+                    val change = tracked ?: event.changes.firstOrNull() ?: continue
+                    val mapped = mapPointerToSvgLayout(
+                        position = change.position,
+                        containerSize = size,
+                        intrinsicSize = intrinsic,
+                        contentScale = contentScale,
+                        alignment = alignment,
+                        layoutDirection = layoutDirection,
+                    )
+                    when (event.type) {
+                        PointerEventType.Enter, PointerEventType.Move -> {
+                            if (activePointerId != null && change.id != activePointerId) continue
+                            if (change.isConsumed) {
+                                activePointerId = null
+                                controller.pointerExit(options)
+                            } else if (mapped != null) {
+                                controller.pointerMove(mapped.x, mapped.y, options)
+                            } else {
+                                controller.pointerExit(options)
+                            }
+                        }
 
-                    PointerEventType.Press -> {
-                        if (mapped != null) controller.pointerDown(mapped.x, mapped.y, options)
-                    }
+                        PointerEventType.Press -> {
+                            if (activePointerId != null || change.isConsumed) continue
+                            if (mapped != null) {
+                                activePointerId = change.id
+                                controller.pointerDown(mapped.x, mapped.y, options)
+                            }
+                        }
 
-                    PointerEventType.Release -> {
-                        if (mapped != null) controller.pointerUp(mapped.x, mapped.y, options)
-                        if (change.type == PointerType.Touch) controller.pointerExit(options)
-                    }
+                        PointerEventType.Release -> {
+                            if (activePointerId != null && change.id != activePointerId) continue
+                            val wasTracked = activePointerId == change.id
+                            activePointerId = null
+                            if (!wasTracked || change.isConsumed) {
+                                controller.pointerExit(options)
+                            } else {
+                                if (mapped != null) controller.pointerUp(mapped.x, mapped.y, options)
+                                else controller.pointerExit(options)
+                                if (change.type == PointerType.Touch) controller.pointerExit(options)
+                            }
+                        }
 
-                    PointerEventType.Exit -> {
-                        controller.pointerExit(options)
+                        PointerEventType.Exit -> {
+                            activePointerId = null
+                            controller.pointerExit(options)
+                        }
                     }
                 }
             }
+        } finally {
+            controller.pointerExit(options)
         }
     }
 }
@@ -233,6 +288,7 @@ internal fun mapPointerToSvgLayout(
 ): Offset? {
     val dstSize = containerSize.toSize()
     if (dstSize.width <= 0f || dstSize.height <= 0f) return null
+    if (position.x < 0f || position.y < 0f || position.x > dstSize.width || position.y > dstSize.height) return null
     val srcSize = if (intrinsicSize != Size.Unspecified && intrinsicSize.width > 0f && intrinsicSize.height > 0f) {
         intrinsicSize
     } else {
@@ -245,8 +301,8 @@ internal fun mapPointerToSvgLayout(
         (srcSize.height * scale.scaleY).roundToInt(),
     )
     val topLeft = alignment.align(scaled, containerSize, layoutDirection)
-    return Offset(
-        x = (position.x - topLeft.x) / scale.scaleX,
-        y = (position.y - topLeft.y) / scale.scaleY,
-    )
+    val svgX = (position.x - topLeft.x) / scale.scaleX
+    val svgY = (position.y - topLeft.y) / scale.scaleY
+    if (svgX < 0f || svgY < 0f || svgX > srcSize.width || svgY > srcSize.height) return null
+    return Offset(x = svgX, y = svgY)
 }

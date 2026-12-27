@@ -795,8 +795,10 @@ public class ParsedSvgDocument internal constructor(
             SvgViewport(explicitViewport.width.toFloat(), explicitViewport.height.toFloat(), dpi = options.renderDpi)
         }
         val cachePolicy = options.displayListCachePolicy
-        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto &&
-            (isAnimated && options.sampleTimeMillis != 0L || options.interactionState?.hasTransitions == true)
+        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto && (
+            (isAnimated || options.additionalCss != null || options.styleSheetLoader != null) && options.sampleTimeMillis != 0L ||
+                options.interactionState?.hasActiveInteraction == true
+            )
         val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled && !skipAutoDynamicFrame
         val cacheKey = if (useCache) DisplayListCacheKey(options, size.width.toBits(), size.height.toBits()) else null
         if (cacheKey != null && size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
@@ -966,7 +968,7 @@ public fun renderSvgImage(
     renderOptions: SvgRenderOptions = SvgRenderOptions.Default,
 ): SvgImageRaster? = renderSvgImageResult(svg, parseOptions, renderOptions).getOrNull()
 
-private fun ComposeColor.toCssColorString(): String? {
+internal fun ComposeColor.toCssColorString(): String? {
     if (!isSpecified) return null
     val argb = toArgb()
     val hex = "0123456789abcdef"

@@ -105,7 +105,6 @@ internal actual class Path(native: SkPath?) {
                     closed = measure.isClosed
                 }
             } while (measure.nextContour())
-            val loop = closedLoop || (contours == 1 && closed)
             if (!total.isFinite() || total <= 0.0) {
                 if (skPath.pointsCount > 0) {
                     val first = skPath.getPoint(0)
@@ -113,7 +112,7 @@ internal actual class Path(native: SkPath?) {
                 }
                 return null
             }
-            val target = if (loop) {
+            val target = if (closedLoop) {
                 val rem = distance % total
                 if (rem < 0.0) rem + total else rem
             } else {

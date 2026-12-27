@@ -316,17 +316,17 @@ internal actual class Path(internal val native: AndroidPath) {
             }
         } while (measure.nextContour())
         if (!total.isFinite() || total <= 0.0) {
+            val pos = FloatArray(2)
+            measure.setPath(native, false)
+            if (measure.getPosTan(0f, pos, null)) return PathSample(pos[0], pos[1], 0f)
             val bounds = AndroidRectF()
             native.computeBounds(bounds, true)
             if (native.isEmpty && bounds.left == 0f && bounds.top == 0f && bounds.right == 0f && bounds.bottom == 0f) {
-                val pos = FloatArray(2)
-                measure.setPath(native, false)
-                return if (measure.getPosTan(0f, pos, null)) PathSample(pos[0], pos[1], 0f) else null
+                return null
             }
             return PathSample(bounds.left, bounds.top, 0f)
         }
-        val loop = closedLoop || (contours == 1 && closed)
-        val target = if (loop) {
+        val target = if (closedLoop) {
             val rem = distance % total
             if (rem < 0.0) rem + total else rem
         } else {
@@ -367,17 +367,18 @@ internal actual class Path(internal val native: AndroidPath) {
         @Suppress("DEPRECATION")
         native.computeBounds(bounds, true)
         if (bounds.isEmpty || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return false
-        // android.graphics.Path has no point query; a small Region clip around (x, y) keeps sub-pixel precision.
-        val maxCoord = maxOf(kotlin.math.abs(bounds.left), kotlin.math.abs(bounds.right),
-            kotlin.math.abs(bounds.top), kotlin.math.abs(bounds.bottom))
-        val scale = if (maxCoord * 16f < 1_000_000f) 16f else (1_000_000f / maxCoord).coerceAtLeast(1f)
-        val px = floor(x * scale).toInt()
-        val py = floor(y * scale).toInt()
-        val scaled = AndroidPath(native).apply { transform(AndroidMatrix().apply { setScale(scale, scale) }) }
-        val clip = android.graphics.Region(px - 1, py - 1, px + 2, py + 2)
+        // Translate the query point to the origin before scaling by 16x so sub-pixel precision is preserved
+        // at arbitrary coordinate magnitudes without Int overflow in Region.
+        val scale = 16f
+        val matrix = AndroidMatrix().apply {
+            setTranslate(-x, -y)
+            postScale(scale, scale)
+        }
+        val shifted = AndroidPath(native).apply { transform(matrix) }
+        val clip = android.graphics.Region(-1, -1, 2, 2)
         val region = android.graphics.Region()
-        if (!region.setPath(scaled, clip)) return false
-        return region.contains(px, py)
+        if (!region.setPath(shifted, clip)) return false
+        return region.contains(0, 0)
     }
 
     @Suppress("DEPRECATION")

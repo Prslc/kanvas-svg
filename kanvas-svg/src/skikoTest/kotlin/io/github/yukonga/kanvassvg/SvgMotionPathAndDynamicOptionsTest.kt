@@ -158,4 +158,25 @@ class SvgMotionPathAndDynamicOptionsTest {
             SvgRenderOptions { cssVariables = mapOf("--" to "red") }
         }
     }
+
+    @Test
+    fun motionPathCircleStartsAtTwelveOClockAndOffsetPositionWorksWithoutPath() = svgRasterTest {
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100">
+                <rect id="c0" x="0" y="0" width="10" height="10" fill="#ff0000"
+                      style="offset-path: circle(20px at 50px 50px); offset-distance: 0%; offset-anchor: 5px 5px; offset-rotate: 0deg"/>
+                <rect id="c25" x="0" y="0" width="10" height="10" fill="#00ff00"
+                      style="offset-path: circle(20px at 50px 50px); offset-distance: 25%; offset-anchor: 5px 5px; offset-rotate: 0deg"/>
+                <rect id="posOnly" x="0" y="0" width="10" height="10" fill="#0000ff"
+                      style="offset-path: none; offset-position: 10px 80px; offset-anchor: 0px 0px"/>
+            </svg>
+        """.trimIndent()
+        val pixels = assertNotNull(renderSvgImage(svg, renderOptions = SvgRenderOptions { maxRasterScale = 1f })).bitmap.toPixelMap()
+        // circle() 0% is 12 o'clock: center (50, 30); 25% is 3 o'clock clockwise: center (70, 50).
+        assertEquals(Color.Red, pixels[50, 30])
+        assertEquals(Color.Green, pixels[70, 50])
+        // offset-position with offset-path: none still translates offset-anchor to (10, 80).
+        assertEquals(Color.Blue, pixels[15, 85])
+        assertEquals(Color.Transparent, pixels[5, 5])
+    }
 }

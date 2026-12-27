@@ -148,6 +148,7 @@ internal class SvgStyles(
     private val readme: Boolean = false,
 ) {
     private val keyframes = HashMap<String, CssKeyframesRule>()
+    private val parsedKeyframes = ArrayList<Pair<CssLayer?, CssKeyframesRule>>()
     val hasCssAnimations: Boolean get() = keyframes.isNotEmpty()
     /** True when a selector uses `:hover` or `:active`, so pointer state can change computed styles. */
     var hasPointerSelectors: Boolean = false
@@ -211,6 +212,17 @@ internal class SvgStyles(
         }
         styleSheets?.additionalCss?.let { readRules(it) }
         cssLayers.assignOrder(FIRST_CSS_LAYER)
+        // CSS Cascade 5 §6.4.4: resolve @keyframes precedence after layer orders are assigned.
+        val winningOrder = HashMap<String, Int>()
+        for ((ruleLayer, rule) in parsedKeyframes) {
+            val priority = ruleLayer?.order ?: Int.MAX_VALUE
+            val current = winningOrder[rule.name]
+            if (current == null || priority >= current) {
+                keyframes[rule.name] = rule
+                winningOrder[rule.name] = priority
+            }
+        }
+        parsedKeyframes.clear()
         fonts = if (loadWebFont != null && cssFontFaces.any { it.webSources.isNotEmpty() }) {
             SvgFontResources(inheritedFonts) { family, weight, italic ->
                 documentFonts.webFont(family, weight, italic) { source, base -> loadWebFont.invoke(source, base, weight, italic) }
@@ -387,12 +399,18 @@ internal class SvgStyles(
             cursor.take()
             if (atRule) {
                 prelude.skipSpaceAndComments()
-                if ((name == "keyframes" || name == "-webkit-keyframes") && keyframes.size < MAX_CSS_KEYFRAMES_RULES) {
+                if ((name == "keyframes" || name == "-webkit-keyframes") && parsedKeyframes.size < MAX_CSS_KEYFRAMES_RULES) {
                     spendSelectorWork(1 + body.length / 256)
                     val keyframeName = withoutCssComments(raw.substring(prelude.position), separateTokens = true).trim()
+                    val ruleLayer = layer.takeUnless { it === cssLayers }
                     parseCssKeyframesRule(keyframeName, body) { block ->
-                        parseDeclarations(block, ::spendSelectorWork).map { it.property to it.value }
-                    }?.let { keyframes[it.name] = it }
+                        // CSS Animations 1 §3.2: !important declarations inside @keyframes are ignored.
+                        parseDeclarations(block, ::spendSelectorWork)
+                            .filterNot { it.important }
+                            .map { it.property to it.value }
+                    }?.let { parsed ->
+                        parsedKeyframes.add(ruleLayer to parsed)
+                    }
                     continue
                 }
                 if (prelude.ended) when (name) {
@@ -726,15 +744,29 @@ internal class SvgStyles(
             return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow)
         }
         // CSS Cascade 4 §6.1: the animation origin sits above normal author declarations and below !important ones.
+        val resolvedCurrentColor = base["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
         val overrides = evaluateElementCssAnimations(
-            base::get, keyframes, animationTimeMillis, svgLength(base["font-size"], 16f, 16f), mediaViewport,
+            baseLookup = base::get,
+            keyframesRegistry = keyframes,
+            sampleTimeMillis = animationTimeMillis,
+            fontSize = svgLength(base["font-size"], 16f, 16f),
+            viewport = mediaViewport,
+            currentColor = resolvedCurrentColor,
+            darkMode = darkMode,
+            substituteVars = { raw ->
+                CssVariableValue.parse(raw)?.let { parsed ->
+                    if (parsed.hasReferences) parsed.substitute(variableBudget, base::customProperty) else raw
+                } ?: raw
+            },
             chargeWork = ::spendSelectorWork,
         )
         if (overrides.isEmpty()) return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow)
         spendSelectorWork(overrides.size)
         var animationOrder = 0
         for ((property, value) in overrides) {
-            val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true)) "path(\"$value\")" else value
+            val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true) &&
+                !value.equals("none", ignoreCase = true) && cssWideKeyword(value) == null
+            ) "path(\"$value\")" else value
             for (declaration in styleDeclarations(property, specified)) apply(declaration, CSS_ANIMATION_STYLE, animationOrder++)
         }
         val animated = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
@@ -747,11 +779,16 @@ internal class SvgStyles(
         uaDefaults: Map<String, String>?, shadow: SvgUseShadow?,
     ): SvgStyle {
         if (shadow != null || interaction?.hasTransitions != true) return style
-        val values = interaction.transitionValues(node, svgLength(style["font-size"], 16f, 16f), mediaViewport) ?: return style
+        val resolvedCurrentColor = style["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
+        val values = interaction.transitionValues(
+            node, svgLength(style["font-size"], 16f, 16f), mediaViewport, resolvedCurrentColor, darkMode,
+        ) ?: return style
         spendSelectorWork(values.size)
         var order = 0
         for ((property, value) in values) {
-            val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true)) "path(\"$value\")" else value
+            val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true) &&
+                !value.equals("none", ignoreCase = true) && cssWideKeyword(value) == null
+            ) "path(\"$value\")" else value
             for (declaration in styleDeclarations(property, specified)) cascade.apply(declaration, 0L, order++, TRANSITION_STYLE)
         }
         return computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
@@ -763,8 +800,9 @@ internal class SvgStyles(
         var animated = false
         var endSeconds = 0.0
         fun visit(node: SvgNode): Boolean {
-            if (node.name == "#text") return true
+            if (node.name == "#text" || node.name == "defs" || node.name == "symbol") return true
             val style = resolve(node)
+            if (style["display"] == "none") return true
             val names = style["animation-name"]?.takeUnless { it.equals("none", true) }?.let(::splitTopLevelCommaList)
             if (names != null) {
                 fun list(property: String) = style[property]?.let(::splitTopLevelCommaList)
@@ -772,16 +810,22 @@ internal class SvgStyles(
                 val durations = list("animation-duration")
                 val delays = list("animation-delay")
                 val counts = list("animation-iteration-count")
+                val playStates = list("animation-play-state")
+                val fillModes = list("animation-fill-mode")
                 for ((index, raw) in names.withIndex()) {
                     val rule = validCssKeyframeName(raw)?.let(keyframes::get) ?: continue
                     if (rule.animatedProperties.isEmpty()) continue
-                    animated = true
+                    if (playStates[index % playStates.size].trim().equals("paused", ignoreCase = true)) continue
                     val duration = parseCssTimeSeconds(durations[index % durations.size], allowNegative = false) ?: 0.0
                     val delay = parseCssTimeSeconds(delays[index % delays.size], allowNegative = true) ?: 0.0
+                    val fillMode = fillModes[index % fillModes.size].trim().lowercase()
+                    if (duration == 0.0 && fillMode == "none" && delay <= 0.0) continue
                     val count = counts[index % counts.size].trim().lowercase()
                     val iterations = if (count == "infinite") Double.POSITIVE_INFINITY else cssNumericValue(count) ?: 1.0
+                    animated = true
                     if (!iterations.isFinite() && duration > 0.0) return false
                     val active = if (iterations.isFinite()) duration * iterations else 0.0
+                    if (!active.isFinite() || !(delay + active).isFinite()) return false
                     endSeconds = maxOf(endSeconds, delay + active)
                 }
             }
@@ -1414,7 +1458,7 @@ private val xhtmlSizeHints = listOf("width", "height")
 private val xhtmlWidthHint = listOf("width")
 private val xhtmlHeightHint = listOf("height")
 
-private fun withoutCssComments(css: String, separateTokens: Boolean = false): String {
+internal fun withoutCssComments(css: String, separateTokens: Boolean = false): String {
     if (!css.contains("/*")) return css
     return buildString(css.length) {
         var quote: Char? = null

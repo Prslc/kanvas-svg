@@ -1,5 +1,7 @@
 package io.github.yukonga.kanvassvg
 
+import io.github.yukonga.kanvassvg.graphics.Color
+
 internal val cssTransitionDefaults = mapOf(
     "transition-property" to "all",
     "transition-duration" to "0s",
@@ -90,10 +92,16 @@ internal class CssTransitionRecord(
         if (durationMillis <= 0L) 1.0 else ((wallMillis - startMillis).toDouble() / durationMillis).coerceIn(0.0, 1.0)
 
     /** Returns the before-change value during a positive delay, then the eased interpolation. */
-    fun sample(wallMillis: Long, fontSize: Float, viewport: SvgViewport?): String {
+    fun sample(
+        wallMillis: Long,
+        fontSize: Float,
+        viewport: SvgViewport?,
+        currentColor: Int = Color.BLACK,
+        darkMode: Boolean = false,
+    ): String {
         if (wallMillis < startMillis) return from
         val eased = timing.evaluate(progress(wallMillis))
-        return interpolateCssPropertyValue(property, from, to, eased, fontSize, viewport)
+        return interpolateCssPropertyValue(property, from, to, eased, fontSize, viewport, currentColor, darkMode)
     }
 }
 
@@ -110,12 +118,20 @@ public class SvgInteractionState internal constructor(
     internal val wallMillis: Long,
 ) {
     internal val hasTransitions: Boolean get() = transitions.isNotEmpty()
+    internal val hasActiveInteraction: Boolean
+        get() = hovered.isNotEmpty() || active.isNotEmpty() || events.isNotEmpty() || transitions.isNotEmpty()
 
-    internal fun transitionValues(node: SvgNode, fontSize: Float, viewport: SvgViewport?): Map<String, String>? {
+    internal fun transitionValues(
+        node: SvgNode,
+        fontSize: Float,
+        viewport: SvgViewport?,
+        currentColor: Int = Color.BLACK,
+        darkMode: Boolean = false,
+    ): Map<String, String>? {
         var values: LinkedHashMap<String, String>? = null
         for (record in transitions) {
             if (record.node !== node) continue
-            val value = record.sample(wallMillis, fontSize, viewport)
+            val value = record.sample(wallMillis, fontSize, viewport, currentColor, darkMode)
             (values ?: LinkedHashMap<String, String>().also { values = it })[record.property] = value
         }
         return values
@@ -148,12 +164,12 @@ public class SvgHitResult internal constructor(
     override fun toString(): String = "SvgHitResult(elementId=$elementId, elementIds=$elementIds, href=$href)"
 
     internal companion object {
-        fun of(chain: List<SvgNode>): SvgHitResult {
+        fun of(chain: List<SvgNode>, overrideHref: String? = null): SvgHitResult {
             fun id(node: SvgNode) = node["id"] ?: node["xml:id"]
             return SvgHitResult(
                 elementId = chain.firstOrNull()?.let(::id),
                 elementIds = chain.mapNotNull(::id),
-                href = chain.firstOrNull { it.name == "a" }?.get("href")?.takeIf(String::isNotEmpty),
+                href = overrideHref ?: chain.firstOrNull { it.name == "a" }?.get("href")?.takeIf(String::isNotEmpty),
                 chain = chain,
             )
         }
@@ -171,6 +187,7 @@ internal fun startCssTransitions(
     running: List<CssTransitionRecord>,
     wallMillis: Long,
     viewport: SvgViewport?,
+    darkMode: Boolean = false,
     maxRecords: Int = 512,
 ): List<CssTransitionRecord> {
     val byKey = HashMap<Pair<SvgNode, String>, CssTransitionRecord>()
@@ -224,6 +241,7 @@ internal fun startCssTransitions(
             } else {
                 val previous = before(node)
                 val fontSize = svgLength(next["font-size"], 16f, 16f)
+                val currentColor = next["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
                 // CSS Transitions 1 §2.1: the last matching entry wins for a property listed more than once.
                 val candidates = LinkedHashMap<String, Int>()
                 for ((index, raw) in properties.withIndex()) {
@@ -246,18 +264,18 @@ internal fun startCssTransitions(
                         continue
                     }
                     val existing = byKey[key]
-                    val current = existing?.sample(wallMillis, fontSize, viewport)
+                    val current = existing?.sample(wallMillis, fontSize, viewport, currentColor, darkMode)
                         ?: previous[property]
                         ?: defaultTransitionEndpoint(property)
                         ?: continue
                     val target = next[property] ?: defaultTransitionEndpoint(property) ?: continue
-                    if (existing != null && areCssTransitionValuesEquivalent(property, existing.to, target, fontSize, viewport)) continue
-                    if (areCssTransitionValuesEquivalent(property, current, target, fontSize, viewport)) {
+                    if (existing != null && areCssTransitionValuesEquivalent(property, existing.to, target, fontSize, viewport, currentColor, darkMode)) continue
+                    if (areCssTransitionValuesEquivalent(property, current, target, fontSize, viewport, currentColor, darkMode)) {
                         byKey.remove(key)
                         continue
                     }
                     // Only interpolable values transition; discrete properties return null.
-                    if (interpolateCssPropertyValueOrNull(property, current, target, 0.5, fontSize, viewport) == null) {
+                    if (interpolateCssPropertyValueOrNull(property, current, target, 0.5, fontSize, viewport, currentColor, darkMode) == null) {
                         byKey.remove(key)
                         continue
                     }
@@ -266,7 +284,7 @@ internal fun startCssTransitions(
                     var reversingStart = current
                     var shortening = 1.0
                     // CSS Transitions 1 §3.1: reversing an interrupted transition shortens it proportionally.
-                    if (existing != null && areCssTransitionValuesEquivalent(property, target, existing.reversingStart, fontSize, viewport)) {
+                    if (existing != null && areCssTransitionValuesEquivalent(property, target, existing.reversingStart, fontSize, viewport, currentColor, darkMode)) {
                         val portion = existing.timing.evaluate(existing.progress(wallMillis))
                         shortening = kotlin.math.abs(
                             portion * existing.reversingShorteningFactor + (1.0 - existing.reversingShorteningFactor),
@@ -303,14 +321,16 @@ private fun areCssTransitionValuesEquivalent(
     b: String,
     fontSize: Float,
     viewport: SvgViewport?,
+    currentColor: Int = Color.BLACK,
+    darkMode: Boolean = false,
 ): Boolean {
     val ta = a.trim()
     val tb = b.trim()
     if (ta == tb) return true
     if (property == "visibility") return ta.equals(tb, ignoreCase = true)
     if (property in setOf("fill", "stroke", "color", "stop-color", "flood-color", "lighting-color")) {
-        val ca = svgColor(ta)
-        val cb = svgColor(tb)
+        val ca = svgColor(ta, currentColor, darkMode)
+        val cb = svgColor(tb, currentColor, darkMode)
         if (ca != null && cb != null) return ca == cb
     }
     // Check identical absolute/px lengths (e.g. "0" vs "0px")

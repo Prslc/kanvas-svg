@@ -156,5 +156,16 @@ class AnimatedSvgPainterTest {
         )
         assertEquals(0f, topLeft.x)
         assertEquals(0f, topLeft.y)
+
+        // Letterbox margin outside the fitted SVG returns null (must not leak out-of-bounds hits).
+        val letterbox = mapPointerToSvgLayout(
+            position = Offset(100f, 10f),
+            containerSize = IntSize(200, 200),
+            intrinsicSize = Size(100f, 50f),
+            contentScale = ContentScale.Fit,
+            alignment = Alignment.Center,
+            layoutDirection = LayoutDirection.Ltr,
+        )
+        assertEquals(null, letterbox)
     }
 }
