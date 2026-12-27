@@ -920,6 +920,21 @@ class SvgRendererTest {
     }
 
     @Test
+    fun hitTestUsesRegionGeometryOnAndroid() {
+        val doc = checkNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="100" height="40" viewBox="0 0 10 4">
+                <circle id="ring" cx="2" cy="2" r="1.5" fill="none" stroke="black" stroke-width="0.4"/>
+                <rect id="top" x="3.5" y="1.5" width="1" height="1" fill="blue" transform="rotate(45 4 2)"/>
+            </svg>
+        """.trimIndent()))
+        // Sub-unit user coordinates exercise the scaled Region precision.
+        assertEquals("ring", doc.hitTest(20f, 5f)?.elementId)
+        assertNull(doc.hitTest(20f, 20f))
+        assertEquals("top", doc.hitTest(40f, 13f)?.elementId)
+        assertNull(doc.hitTest(44f, 16f))
+    }
+
+    @Test
     fun smilDeclarativeAnimationsSampleCorrectlyOnAndroid() {
         val svg = """
             <svg xmlns="http://www.w3.org/2000/svg" width="60" height="30">

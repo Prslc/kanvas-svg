@@ -315,6 +315,7 @@ public class SvgRenderOptions private constructor(
     public val displayListCachePolicy: SvgDisplayListCachePolicy,
     public val sampleTimeMillis: Long,
     public val cssVariables: Map<String, String>,
+    public val interactionState: SvgInteractionState?,
 ) {
     /** Creates a mutable [Builder] pre-populated with this instance's values. */
     public fun newBuilder(): Builder = Builder(this)
@@ -340,7 +341,8 @@ public class SvgRenderOptions private constructor(
             softwareFiltering == other.softwareFiltering &&
             displayListCachePolicy == other.displayListCachePolicy &&
             sampleTimeMillis == other.sampleTimeMillis &&
-            cssVariables == other.cssVariables
+            cssVariables == other.cssVariables &&
+            interactionState === other.interactionState
 
     override fun hashCode(): Int {
         var result = viewport.hashCode()
@@ -363,6 +365,7 @@ public class SvgRenderOptions private constructor(
         result = 31 * result + displayListCachePolicy.hashCode()
         result = 31 * result + sampleTimeMillis.hashCode()
         result = 31 * result + cssVariables.hashCode()
+        result = 31 * result + (interactionState?.hashCode() ?: 0)
         return result
     }
 
@@ -372,7 +375,7 @@ public class SvgRenderOptions private constructor(
             "defaultFontFamily=$defaultFontFamily, currentColor=$currentColor, renderDpi=$renderDpi, viewBox=$viewBox, " +
             "preserveAspectRatio=$preserveAspectRatio, targetId=$targetId, " +
             "softwareFiltering=$softwareFiltering, displayListCachePolicy=$displayListCachePolicy, " +
-            "sampleTimeMillis=$sampleTimeMillis, cssVariables=$cssVariables)"
+            "sampleTimeMillis=$sampleTimeMillis, cssVariables=$cssVariables, interactionState=$interactionState)"
 
     public class Builder() {
         /** Explicit CSS layout viewport. Percentages and media queries use this viewport when set. */
@@ -441,6 +444,12 @@ public class SvgRenderOptions private constructor(
          */
         public var cssVariables: Map<String, String> = emptyMap()
 
+        /**
+         * Pointer, event-trigger, and CSS transition state from [SvgAnimationController.interactionState].
+         * Applies `:hover`/`:active` selectors, SMIL event timing, and running transitions in [SvgInput.Default] mode.
+         */
+        public var interactionState: SvgInteractionState? = null
+
         internal constructor(source: SvgRenderOptions) : this() {
             viewport = source.viewport
             maxLayoutSide = source.maxLayoutSide
@@ -462,6 +471,7 @@ public class SvgRenderOptions private constructor(
             displayListCachePolicy = source.displayListCachePolicy
             sampleTimeMillis = source.sampleTimeMillis
             cssVariables = source.cssVariables
+            interactionState = source.interactionState
         }
 
         public fun build(): SvgRenderOptions {
@@ -516,6 +526,7 @@ public class SvgRenderOptions private constructor(
                 displayListCachePolicy = displayListCachePolicy,
                 sampleTimeMillis = sampleTimeMillis,
                 cssVariables = copiedVars,
+                interactionState = interactionState,
             )
         }
     }
@@ -576,6 +587,38 @@ public class ParsedSvgDocument internal constructor(
      * - `null` when any animation repeats indefinitely (`indefinite` / `infinite`) or waits for interactive events.
      */
     public val animationDurationMillis: Long? get() = metrics.animationDurationMillis
+
+    /**
+     * True when pointer input can change rendering: `:hover`/`:active` selectors or SMIL event timing
+     * (such as `begin="button.click"`). Drive these with [SvgAnimationController].
+     */
+    public val isInteractive: Boolean get() = metrics.isInteractive
+
+    internal val svgDocument: SvgDocument get() = document
+    internal val cssAnimated: Boolean get() = metrics.cssAnimated
+    internal val cssDurationMillis: Long? get() = metrics.cssDurationMillis
+    internal val input: SvgInput get() = parseOptions.input
+    internal val maxBytes: Int get() = parseOptions.maxBytes
+
+    /**
+     * Returns the topmost element at ([x], [y]) in CSS layout coordinates, following SVG 2 §15.6 `pointer-events`
+     * rules for fill, stroke, visibility, and bounding boxes. Returns [SvgResult.Success] with null when nothing is hit.
+     * Hits inside a `<use>` instance report the `<use>` element. Clip paths, masks, and stroke dashing are not considered.
+     */
+    public fun hitTestResult(
+        x: Float,
+        y: Float,
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+    ): SvgResult<SvgHitResult?> = withScopedResources(options) { viewport, fonts ->
+        hitTestSvgResult(
+            document, x, y, parseOptions.maxBytes, parseOptions.input, options, viewport, fonts,
+            options.currentColor.toCssColorString(),
+        )
+    }
+
+    /** Convenience overload of [hitTestResult] returning the hit element or null when nothing is hit or on failure. */
+    public fun hitTest(x: Float, y: Float, options: SvgRenderOptions = SvgRenderOptions.Default): SvgHitResult? =
+        hitTestResult(x, y, options).getOrNull()
 
     /** Returns true when the root SVG document contains an element with [id]. */
     public fun hasElement(id: String): Boolean = id in document.ids
@@ -640,6 +683,7 @@ public class ParsedSvgDocument internal constructor(
                 softwareFiltering = options.softwareFiltering,
                 sampleTimeMillis = options.sampleTimeMillis,
                 cssVariables = options.cssVariables,
+                interaction = options.interactionState,
             )
         }
 
@@ -680,6 +724,7 @@ public class ParsedSvgDocument internal constructor(
             softwareFiltering = options.softwareFiltering,
             sampleTimeMillis = options.sampleTimeMillis,
             cssVariables = options.cssVariables,
+            interaction = options.interactionState,
         )
     }
 
@@ -719,6 +764,7 @@ public class ParsedSvgDocument internal constructor(
                 softwareFiltering = options.softwareFiltering,
                 sampleTimeMillis = options.sampleTimeMillis,
                 cssVariables = options.cssVariables,
+                interaction = options.interactionState,
             )
         }
 
@@ -749,7 +795,8 @@ public class ParsedSvgDocument internal constructor(
             SvgViewport(explicitViewport.width.toFloat(), explicitViewport.height.toFloat(), dpi = options.renderDpi)
         }
         val cachePolicy = options.displayListCachePolicy
-        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto && isAnimated && options.sampleTimeMillis != 0L
+        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto &&
+            (isAnimated && options.sampleTimeMillis != 0L || options.interactionState?.hasTransitions == true)
         val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled && !skipAutoDynamicFrame
         val cacheKey = if (useCache) DisplayListCacheKey(options, size.width.toBits(), size.height.toBits()) else null
         if (cacheKey != null && size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
@@ -805,6 +852,7 @@ public class ParsedSvgDocument internal constructor(
                 softwareFiltering = options.softwareFiltering,
                 sampleTimeMillis = options.sampleTimeMillis,
                 cssVariables = options.cssVariables,
+                interaction = options.interactionState,
                 cache = if (useCache) displayListCache else null,
                 cacheKey = cacheKey,
                 canCache = {

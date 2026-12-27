@@ -711,6 +711,20 @@ private fun computePlanFiniteDurationMillis(specs: List<SmilAnimationSpec>): Lon
     return (maxEnd * 1000.0).roundToLong().coerceAtLeast(0L)
 }
 
+/** Returns when every SMIL interval has ended given [events], 0 when none started, or null when indefinite. */
+internal fun smilActiveUntilMillis(plan: SmilDocumentPlan, events: List<SmilEventTrigger>): Long? {
+    if (!plan.isAnimated) return 0L
+    val horizon = (events.maxOfOrNull { it.timestampSeconds } ?: 0.0) + 86_400.0
+    var end = 0.0
+    for (intervals in resolveSmilIntervals(plan.specs, horizon, events)) {
+        for (interval in intervals) {
+            if (!interval.end.isFinite()) return null
+            end = maxOf(end, interval.end)
+        }
+    }
+    return (end * 1000.0).roundToLong().coerceAtLeast(0L)
+}
+
 private fun resolveSmilIntervals(
     specs: List<SmilAnimationSpec>,
     horizonSeconds: Double,

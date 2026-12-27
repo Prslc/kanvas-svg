@@ -32,6 +32,9 @@ internal class SvgDocumentMetrics(
     val elementIds: Set<String>,
     val isAnimated: Boolean,
     val animationDurationMillis: Long?,
+    val isInteractive: Boolean,
+    val cssAnimated: Boolean = false,
+    val cssDurationMillis: Long? = 0L,
 )
 
 private fun imageDimension(style: SvgStyle, name: String, relative: Float, viewport: SvgViewport? = null): Float? =
@@ -100,8 +103,13 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
         svgVersion = node["version"]?.takeIf(String::isNotEmpty),
         viewIds = viewIds,
         elementIds = elementIds,
+        cssAnimated = cssAnimated,
+        cssDurationMillis = cssDuration,
         isAnimated = smilPlan.isAnimated || cssAnimated,
         animationDurationMillis = animationDuration,
+        isInteractive = metricStyles?.hasPointerSelectors == true || smilPlan.specs.any { spec ->
+            spec.beginSpecs.any { it is SmilTimeSpec.Event } || spec.endSpecs.any { it is SmilTimeSpec.Event }
+        },
     )
 }
 
@@ -159,6 +167,7 @@ private fun <T> withMeasuredRenderer(
     softwareFiltering: Boolean,
     sampleTimeMillis: Long,
     cssVariables: Map<String, String>,
+    interaction: SvgInteractionState?,
     block: (renderer: SvgRenderer, viewport: SvgViewport, layoutWidth: Float, layoutHeight: Float) -> T,
 ): SvgResult<T> = try {
     if (maxSide <= 0 || rasterSide <= 0 || !renderDpi.isFinite() || renderDpi <= 0f ||
@@ -176,7 +185,8 @@ private fun <T> withMeasuredRenderer(
     val renderer = SvgRenderer(document, rasterSide, maxBytes, SvgBudget(rasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
-        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars)
+        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars,
+        interaction = interaction.takeIf { static })
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -223,10 +233,11 @@ internal fun measureSvgLayoutSizeResult(
     softwareFiltering: Boolean = false,
     sampleTimeMillis: Long = 0L,
     cssVariables: Map<String, String> = emptyMap(),
+    interaction: SvgInteractionState? = null,
 ): SvgResult<SvgSize> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
     darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
-    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables,
+    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables, interaction,
 ) { _, _, width, height -> SvgSize(width.roundToInt(), height.roundToInt()) }
 
 internal fun measureSvgElementBoundsResult(
@@ -252,13 +263,35 @@ internal fun measureSvgElementBoundsResult(
     softwareFiltering: Boolean = false,
     sampleTimeMillis: Long = 0L,
     cssVariables: Map<String, String> = emptyMap(),
+    interaction: SvgInteractionState? = null,
 ): SvgResult<SvgRect?> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
     darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
-    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables,
+    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables, interaction,
 ) { renderer, viewport, _, _ ->
     val target = document.ids[id] ?: return@withMeasuredRenderer null
     renderer.measureElementBounds(target, viewport)
+}
+
+internal fun hitTestSvgResult(
+    document: SvgDocument,
+    x: Float,
+    y: Float,
+    maxBytes: Int,
+    input: SvgInput,
+    options: SvgRenderOptions,
+    documentViewport: SvgViewport?,
+    fonts: SvgFontResources?,
+    defaultColor: String?,
+): SvgResult<SvgHitResult?> = withMeasuredRenderer(
+    document, maxBytes, options.maxLayoutSide, options.maxRasterSide, input, options.fragment, documentViewport,
+    options.imageResolver, options.darkMode, fonts, options.styleSheetLoader?.let { loader -> loader::load },
+    options.additionalCss, options.defaultFontFamily, defaultColor, options.renderDpi, options.viewBox,
+    options.preserveAspectRatio, options.targetId, options.softwareFiltering, options.sampleTimeMillis,
+    options.cssVariables, options.interactionState,
+) { renderer, viewport, _, _ ->
+    if (!x.isFinite() || !y.isFinite()) return@withMeasuredRenderer null
+    renderer.hitTest(viewport, x, y)?.let(SvgHitResult::of)
 }
 
 internal fun renderSvgRasterResult(
@@ -284,6 +317,7 @@ internal fun renderSvgRasterResult(
     softwareFiltering: Boolean = false,
     sampleTimeMillis: Long = 0L,
     cssVariables: Map<String, String> = emptyMap(),
+    interaction: SvgInteractionState? = null,
 ): SvgResult<SvgImageRaster> = try {
     if (maxSide <= 0 || rasterSide <= 0 || !maxRasterScale.isFinite() || maxRasterScale <= 0f ||
         !renderDpi.isFinite() || renderDpi <= 0f || sampleTimeMillis < 0L ||
@@ -300,7 +334,8 @@ internal fun renderSvgRasterResult(
     val renderer = SvgRenderer(document, rasterSide, maxBytes, SvgBudget(rasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
-        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars)
+        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars,
+        interaction = interaction.takeIf { static })
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -372,6 +407,7 @@ internal fun drawSvgToCanvasResult(
     softwareFiltering: Boolean = false,
     sampleTimeMillis: Long = 0L,
     cssVariables: Map<String, String> = emptyMap(),
+    interaction: SvgInteractionState? = null,
     cache: SvgDisplayListCache? = null,
     cacheKey: DisplayListCacheKey? = null,
     canCache: (() -> Boolean)? = null,
@@ -400,7 +436,8 @@ internal fun drawSvgToCanvasResult(
     val renderer = SvgRenderer(document, effectiveRasterSide, maxBytes, SvgBudget(effectiveRasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
-        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars)
+        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars,
+        interaction = interaction.takeIf { static })
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -556,6 +593,7 @@ private class SvgRenderer(
     private val softwareFiltering: Boolean = false,
     private val sampleTimeMillis: Long = 0L,
     private val cssVariables: Map<String, String> = emptyMap(),
+    private val interaction: SvgInteractionState? = null,
 ) {
     private val importedDocuments by lazy { HashMap<SvgDocument, String>() }
     private val resolvedBases by lazy { HashMap<SvgXmlBase, String?>() }
@@ -573,6 +611,7 @@ private class SvgRenderer(
                 plan = document.smilPlan,
                 sampleTimeMillis = sampleTimeMillis,
                 viewport = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi),
+                events = interaction?.events.orEmpty(),
                 shapeResolver = ::resolveSmilMpathReference,
                 chargeWork = { work ->
                     budget.remaining -= work
@@ -582,7 +621,7 @@ private class SvgRenderer(
         } else SmilEvaluatedSample.Empty
         styles = SvgStyles(
             document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
-            ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis,
+            ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
         )
     }
 
@@ -684,7 +723,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -716,27 +755,175 @@ private class SvgRenderer(
     }
 
     fun measureElementBounds(target: SvgNode, viewport: SvgViewport): SvgRect? {
+        val rootViewport = prepareLayoutQuery(viewport)
+        return measureElementInTree(document.root, target, Matrix(), rootViewport, inherited = null, viewportOverride = rootViewportRect)
+    }
+
+    /** Returns the topmost hit element chain (innermost first) at layout point ([x], [y]), per SVG 2 §15.6. */
+    fun hitTest(viewport: SvgViewport, x: Float, y: Float): List<SvgNode>? {
+        val rootViewport = prepareLayoutQuery(viewport)
+        var hit: List<SvgNode>? = null
+        hitTestTree(document.root, Matrix(), rootViewport, null, rootViewportRect, false, emptyList(), x, y, false) { hit = it }
+        return hit
+    }
+
+    private fun prepareLayoutQuery(viewport: SvgViewport): SvgViewport {
         if (mediaViewport == null || imageDepth > 0 && mediaViewport != viewport) {
             mediaViewport = viewport
             if (styles.hasMediaQueries) {
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
                 )
             } else {
                 styles.updateViewport(viewport)
             }
         }
         rootRasterMatrix.setScale(1f, 1f)
-        val root = document.root
-        val rootStyle = definition(root)
-        val rootViewport = viewport.copy(rootFontSize = rootStyle.rootFontSize, dpi = renderDpi)
+        val rootStyle = definition(document.root)
         rootViewportRect = RectF(0f, 0f, viewport.width, viewport.height)
         imageViewBox = null
         stretchImageViewBox = false
         constrainedRootMatrix = null
-        return measureElementInTree(root, target, Matrix(), rootViewport, inherited = null, viewportOverride = rootViewportRect)
+        return viewport.copy(rootFontSize = rootStyle.rootFontSize, dpi = renderDpi)
+    }
+
+    private fun elementMatrix(
+        node: SvgNode, style: SvgStyle, parent: Matrix, viewport: SvgViewport,
+        shape: SvgGeometry?, text: List<SvgTextRun>?, elementViewport: RectF?,
+    ): Matrix {
+        val transform = style["transform"] ?: nodeAttr(node, "transform")
+        if (transform != null && isSvgTransformReference(transform)) {
+            val root = constrainedRootMatrix ?: run {
+                val rootNode = document.root
+                viewportMatrix(rootViewportRect, viewBox(rootNode, rootViewportRect), viewportAspectRatio(rootNode, rootViewportRect))
+                    .also { constrainedRootMatrix = it }
+            }
+            val offset = svgTransformReference(transform)
+            return Matrix(root).apply {
+                preTranslate(offset.x, offset.y)
+                useTranslation(null, node, style, viewport)?.let(::preConcat)
+            }
+        }
+        return Matrix(parent).apply {
+            drawingTransform(node, style, viewport) { stroked ->
+                if (stroked && shape != null) strokeReferenceBounds(shape, style, viewport, budget)
+                else if (node.name == "foreignObject") elementViewport
+                else localBounds(node, style, viewport, shape, text, elementViewport, strokeBox = stroked)
+            }?.let(::preConcat)
+        }
+    }
+
+    private fun hitTestTree(
+        node: SvgNode, matrix: Matrix, viewport: SvgViewport, inherited: SvgStyle?, viewportOverride: RectF?,
+        useRoot: Boolean, chain: List<SvgNode>, x: Float, y: Float, retarget: Boolean, onHit: (List<SvgNode>) -> Unit,
+    ) {
+        if (node.name in nonDrawing && viewportOverride == null) return
+        if (!passesFontConditions(node)) return
+        visit(node, active, Unit) {
+            val style = stylesFor(node).resolve(node, inherited, useRoot)
+            if (style["display"] == "none") return@visit
+            if ((node.name == "svg" || node.name == "symbol") && viewBox(node, viewportOverride)?.isEmpty == true) return@visit
+            val elementViewport = if (node.name == "foreignObject") {
+                foreignObjectRect(node, style, viewport) ?: return@visit
+            } else viewportOverride
+            val shape = svgShape(node, viewport, value = style::get)
+            val text = if (node.name in textBlocks) text(node, style, viewport) else null
+            val nodeMatrix = elementMatrix(node, style, matrix, viewport, shape, text, elementViewport)
+            // Events inside a <use> instance retarget to the <use> element (SVG 2 §5.6.3).
+            val here = if (retarget) chain else listOf(node) + chain
+            val pointerEvents = style["pointer-events"]?.lowercase() ?: "visiblepainted"
+            if (pointerEvents != "none" &&
+                hitsElement(node, style, viewport, nodeMatrix, shape, text, elementViewport, pointerEvents, x, y)
+            ) onHit(here)
+            fun children(parent: SvgNode, childMatrix: Matrix, childViewport: SvgViewport) {
+                for (child in hitTestOrder(parent, style)) {
+                    hitTestTree(child, childMatrix, childViewport, style, null, false, here, x, y, retarget, onHit)
+                }
+            }
+            when (node.name) {
+                "svg", "symbol" -> {
+                    val rect = viewportOverride ?: viewport(node, style, viewport)
+                    if (rect.isEmpty) return@visit
+                    val box = viewBox(node, viewportOverride)
+                    val inner = Matrix(nodeMatrix).apply {
+                        preConcat(viewportMatrix(rect, box, viewportAspectRatio(node, viewportOverride)))
+                        activeView(node, viewportOverride)?.transform?.let(::preConcat)
+                    }
+                    children(node, inner, innerViewport(rect, box, viewport))
+                }
+                "switch" -> switchChild(node)?.let {
+                    hitTestTree(it, nodeMatrix, viewport, style, null, false, here, x, y, retarget, onHit)
+                }
+                "a", "g" -> children(node, nodeMatrix, viewport)
+                "use" -> {
+                    val target = uri(node) ?: return@visit
+                    val targetViewport = useViewport(node, style, target, viewport)
+                    hitTestTree(target, nodeMatrix, viewport, style, targetViewport, true, here, x, y, true, onHit)
+                }
+            }
+        }
+    }
+
+    private fun hitTestOrder(node: SvgNode, style: SvgStyle): List<SvgNode> {
+        if (node.children.size < 2 || !stylesFor(node).hasStackLevels) return node.children
+        return node.children.mapNotNull { child ->
+            if (child.name in nonDrawing) null
+            else child to (stylesFor(child).resolve(child, style)["z-index"]?.toIntOrNull() ?: 0)
+        }.sortedBy { it.second }.map { it.first }
+    }
+
+    // SVG 2 §15.6: `pointer-events` selects which painted or unpainted regions receive pointer input.
+    private fun hitsElement(
+        node: SvgNode, style: SvgStyle, viewport: SvgViewport, matrix: Matrix,
+        shape: SvgGeometry?, text: List<SvgTextRun>?, elementViewport: RectF?, pointerEvents: String, x: Float, y: Float,
+    ): Boolean {
+        val visible = (style["visibility"] ?: "visible") == "visible"
+        if ((pointerEvents == "auto" || pointerEvents.startsWith("visible")) && !visible) return false
+        val fillPainted = style["fill"] != "none"
+        val strokePainted = style["stroke"] != "none"
+        val (testFill, testStroke) = when (pointerEvents) {
+            "visiblefill", "fill" -> true to false
+            "visiblestroke", "stroke" -> false to true
+            "visible", "all", "bounding-box" -> true to true
+            else -> fillPainted to strokePainted // visiblePainted, auto, painted
+        }
+        fun rectHit(rect: RectF?): Boolean {
+            if (rect == null || rect.isEmpty) return false
+            val inverse = Matrix()
+            if (!matrix.invert(inverse)) return false
+            val point = floatArrayOf(x, y)
+            inverse.mapPoints(point)
+            return point[0] >= rect.left && point[0] <= rect.right && point[1] >= rect.top && point[1] <= rect.bottom
+        }
+        if (pointerEvents == "bounding-box") {
+            val bounds = localBounds(node, style, viewport, shape, text, elementViewport)
+            return bounds !== noBounds && rectHit(bounds)
+        }
+        return when {
+            shape != null -> {
+                if (shape.path.isEmpty) return false
+                if (testFill) {
+                    shape.path.fillType = fillType(style["fill-rule"])
+                    val filled = Path()
+                    shape.path.transform(matrix, filled)
+                    if (filled.contains(x, y)) return true
+                }
+                if (!testStroke) return false
+                val width = strokeWidth(style, viewport)
+                if (width <= 0f) return false
+                val paint = Paint()
+                configureStrokeGeometry(paint, style, width)
+                val outline = Path()
+                shape.path.strokeOutline(paint).transform(matrix, outline)
+                outline.contains(x, y)
+            }
+            text != null -> (testFill || testStroke) && rectHit(textBounds(text, viewport))
+            node.name == "image" -> rectHit(imageRect(node, style, viewport))
+            node.name == "foreignObject" -> rectHit(elementViewport)
+            else -> false
+        }
     }
 
     private fun measureElementInTree(

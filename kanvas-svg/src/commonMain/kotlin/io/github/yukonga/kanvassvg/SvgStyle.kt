@@ -65,7 +65,7 @@ private val initialStyles = mapOf(
     "x" to "0", "y" to "0", "width" to "auto", "height" to "auto", "cx" to "0", "cy" to "0",
     "r" to "0", "rx" to null, "ry" to null, "x1" to "0", "y1" to "0", "x2" to "0", "y2" to "0",
     "d" to null, "points" to null,
-) + xhtmlInitialStyles + cssObjectStyles + maskBorderDefaults + cssMotionPathDefaults + cssAnimationDefaults
+) + xhtmlInitialStyles + cssObjectStyles + maskBorderDefaults + cssMotionPathDefaults + cssAnimationDefaults + cssTransitionDefaults
 
 private val nonInheritedStyles = setOf(
     "alignment-baseline", "baseline-shift", "clip", "clip-path", "display", "enable-background", "filter",
@@ -80,7 +80,7 @@ private val nonInheritedStyles = setOf(
     "transform-box", "transform-origin", "unicode-bidi", "vector-effect", "z-index",
     "viewport-fill", "viewport-fill-opacity",
     "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "x1", "y1", "x2", "y2", "d", "points",
-) + (xhtmlInitialStyles.keys - setOf("border-collapse", "caption-side")) + cssObjectStyles.keys + maskBorderDefaults.keys + cssMotionPathDefaults.keys + cssAnimationDefaults.keys
+) + (xhtmlInitialStyles.keys - setOf("border-collapse", "caption-side")) + cssObjectStyles.keys + maskBorderDefaults.keys + cssMotionPathDefaults.keys + cssAnimationDefaults.keys + cssTransitionDefaults.keys
 
 internal class SvgReferenceOrigin(val document: SvgDocument?, val xmlBase: SvgXmlBase?, val stylesheetUri: String? = null)
 
@@ -144,9 +144,13 @@ internal class SvgStyles(
     private val rootCssVariables: Map<String, String> = emptyMap(),
     private val smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty,
     private val animationTimeMillis: Long = 0L,
+    private val interaction: SvgInteractionState? = null,
 ) {
     private val keyframes = HashMap<String, CssKeyframesRule>()
     val hasCssAnimations: Boolean get() = keyframes.isNotEmpty()
+    /** True when a selector uses `:hover` or `:active`, so pointer state can change computed styles. */
+    var hasPointerSelectors: Boolean = false
+        private set
     var sourceDocument: SvgDocument? = null
         private set
 
@@ -563,6 +567,7 @@ internal class SvgStyles(
         matchesCssSupports(condition) { function, value -> supportsCssFeature(function, value, namespaces) }
 
     private fun addRule(rule: StyleRule) {
+        if (!hasPointerSelectors && selectorHasPointerPseudo(rule.selector)) hasPointerSelectors = true
         if (rule.declarations.any { it.property == "color-interpolation" }) hasColorInterpolationDeclarations = true
         if (rule.declarations.any { it.property == "z-index" }) hasStackLevels = true
         val subject = rule.selector.compounds.last()
@@ -709,19 +714,38 @@ internal class SvgStyles(
         // SVG 2 §5.4.2 gives the instantiated symbol an overriding UA display of inline.
         if (node.name == "symbol" && shadow?.root === node) cascade.winners.remove("display")
         val base = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
-        if (keyframes.isEmpty()) return base
+        if (keyframes.isEmpty()) return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow)
         val names = base["animation-name"]
-        if (names == null || names.equals("none", ignoreCase = true)) return base
+        if (names == null || names.equals("none", ignoreCase = true)) {
+            return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow)
+        }
         // CSS Cascade 4 §6.1: the animation origin sits above normal author declarations and below !important ones.
         val overrides = evaluateElementCssAnimations(
             base::get, keyframes, animationTimeMillis, svgLength(base["font-size"], 16f, 16f), mediaViewport,
         )
-        if (overrides.isEmpty()) return base
+        if (overrides.isEmpty()) return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow)
         spendSelectorWork(overrides.size)
         var animationOrder = 0
         for ((property, value) in overrides) {
             val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true)) "path(\"$value\")" else value
             for (declaration in styleDeclarations(property, specified)) apply(declaration, CSS_ANIMATION_STYLE, animationOrder++)
+        }
+        val animated = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
+        return withTransitions(node, animated, cascade, parent, language, uaDefaults, shadow)
+    }
+
+    // CSS Cascade 4 §6.1: the transition origin overrides every other origin, including !important.
+    private fun withTransitions(
+        node: SvgNode, style: SvgStyle, cascade: StyleCascade, parent: SvgStyle?, language: String?,
+        uaDefaults: Map<String, String>?, shadow: SvgUseShadow?,
+    ): SvgStyle {
+        if (shadow != null || interaction?.hasTransitions != true) return style
+        val values = interaction.transitionValues(node, svgLength(style["font-size"], 16f, 16f), mediaViewport) ?: return style
+        spendSelectorWork(values.size)
+        var order = 0
+        for ((property, value) in values) {
+            val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true)) "path(\"$value\")" else value
+            for (declaration in styleDeclarations(property, specified)) cascade.apply(declaration, 0L, order++, TRANSITION_STYLE)
         }
         return computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
     }
@@ -1013,6 +1037,8 @@ internal class SvgStyles(
                 Pseudo.OnlyChild -> link == null || link.last && link.previous == null
                 Pseudo.Empty -> node.children.isEmpty() && node.text.isEmpty()
                 Pseudo.AnyLink -> node.name == "a" && (node["href"] != null || node["xlink:href"] != null)
+                Pseudo.Hover -> shadow == null && interaction?.hovered?.contains(node) == true
+                Pseudo.Active -> shadow == null && interaction?.active?.contains(node) == true
                 Pseudo.Scope -> link == null
                 is Pseudo.Dir -> {
                     var ancestor: SvgNode? = node
@@ -1104,6 +1130,7 @@ private class StyleCascade(
     fun apply(declaration: Declaration, specificity: Long, order: Int, layer: Int, base: SvgStyleBase? = null) {
         val property = declaration.property
         val priority = when {
+            layer == TRANSITION_STYLE -> Long.MAX_VALUE
             !declaration.important -> layer.toLong()
             layer >= INLINE_STYLE -> IMPORTANT_STYLE
             else -> IMPORTANT_STYLE - layer
@@ -1214,6 +1241,8 @@ private sealed interface Pseudo {
     data object OnlyChild : Pseudo
     data object Empty : Pseudo
     data object AnyLink : Pseudo
+    data object Hover : Pseudo
+    data object Active : Pseudo
     data object Scope : Pseudo
     data class Dir(val direction: String) : Pseudo
 
@@ -1276,6 +1305,18 @@ private sealed interface Pseudo {
     data class Alternatives(val selectors: List<Selector>, val specificity: Long) : Pseudo
 }
 
+private fun selectorHasPointerPseudo(selector: Selector): Boolean =
+    selector.compounds.any { compound -> compound.pseudos.any(::pseudoHasPointer) }
+
+private fun pseudoHasPointer(pseudo: Pseudo): Boolean = when (pseudo) {
+    Pseudo.Hover, Pseudo.Active -> true
+    is Pseudo.Not -> pseudo.selectors.any(::selectorHasPointerPseudo)
+    is Pseudo.Alternatives -> pseudo.selectors.any(::selectorHasPointerPseudo)
+    is Pseudo.Has -> pseudo.branches.any { selectorHasPointerPseudo(it.selector) }
+    is Pseudo.FilteredPosition -> pseudo.selectors.any(::selectorHasPointerPseudo)
+    else -> false
+}
+
 private data class AttributeSelector(
     val name: String, val namespace: String?, val operator: String, val value: String, val ignoreCase: Boolean,
 ) {
@@ -1299,6 +1340,7 @@ private const val UNLAYERED_STYLE = Int.MAX_VALUE - 4
 private const val INLINE_STYLE = Int.MAX_VALUE - 3
 private const val SMIL_ANIMATION_STYLE = Int.MAX_VALUE - 2
 private const val CSS_ANIMATION_STYLE = Int.MAX_VALUE - 1
+private const val TRANSITION_STYLE = Int.MAX_VALUE
 private const val MAX_CSS_KEYFRAMES_RULES = 256
 private const val IMPORTANT_STYLE = 2L * Int.MAX_VALUE
 private const val MAX_SELECTOR_NESTING = 48
@@ -1314,7 +1356,7 @@ private val clippedViewportElements = setOf("svg", "symbol", "image", "marker", 
 private val nthChildFormula = Regex("""([+-]?[0-9]*)n(?:[ \t\r\n\f]*([+-])[ \t\r\n\f]*([0-9]+))?""")
 private val cssInteger = Regex("[+-]?[0-9]+")
 private const val MAX_NESTED_SELECTOR_LENGTH = 4096
-private val cssOnlyTransformProperties = setOf("translate", "rotate", "scale") + cssMotionPathDefaults.keys + cssAnimationDefaults.keys
+private val cssOnlyTransformProperties = setOf("translate", "rotate", "scale") + cssMotionPathDefaults.keys + cssAnimationDefaults.keys + cssTransitionDefaults.keys
 private val fontRelativeDashLength = Regex("""(?<![^\s,])[^\s,]+(?:em|ex|ch|cap|ic|lh|rlh|rem|rex|rch|rcap|ric)(?![^\s,])""", RegexOption.IGNORE_CASE)
 private val importantSuffix = Regex("![ \\t\\r\\n\\u000c]*important\\s*$", RegexOption.IGNORE_CASE)
 private val cssWhitespace = Regex("[ \\t\\r\\n\\u000c]+")
@@ -1723,6 +1765,8 @@ private fun parsePseudo(cursor: CssCursor, context: SelectorContext, name: Strin
         "only-of-type" -> Pseudo.SiblingPosition(Pseudo.NthChild(0, 1), byType = true, fromEnd = false, only = true)
         "empty" -> Pseudo.Empty
         "any-link", "link" -> Pseudo.AnyLink
+        "hover" -> Pseudo.Hover
+        "active" -> Pseudo.Active
         "scope" -> Pseudo.Scope
         "dir" -> {
             if (cursor.take() != '(') return null
@@ -1956,6 +2000,7 @@ private fun styleDeclarations(
         "text-decoration-line" -> listOf("text-decoration")
         "offset" -> if (presentation) return emptyList() else cssMotionPathProperties
         "animation" -> if (presentation) return emptyList() else cssAnimationProperties
+        "transition" -> if (presentation) return emptyList() else cssTransitionProperties
         "pathLength" -> listOf("path-length")
         in xhtmlShorthands -> xhtmlShorthands.getValue(name)
         else -> {
@@ -2013,6 +2058,11 @@ private fun validatedStyleDeclarations(
             listOf(Declaration("path-length", value, important))
         } else emptyList()
         "text-decoration" -> return textDecorationDeclarations(value, important).orEmpty()
+        "transition" -> {
+            if (wide != null) return cssTransitionProperties.map { Declaration(it, wide, important) }
+            val expanded = parseCssTransitionShorthand(value) ?: return emptyList()
+            return cssTransitionProperties.map { Declaration(it, expanded.getValue(it), important) }
+        }
         "animation" -> {
             if (wide != null) return cssAnimationProperties.map { Declaration(it, wide, important) }
             val expanded = parseCssAnimationShorthand(value) ?: return emptyList()
@@ -2392,6 +2442,7 @@ private fun validStyleValue(property: String, value: String, substituted: Boolea
         in maskBorderDefaults -> validSvgMaskBorderValue(property, value)
         in cssMotionPathDefaults -> validMotionPathProperty(property, value)
         in cssAnimationDefaults -> validCssAnimationProperty(property, value)
+        in cssTransitionDefaults -> validCssTransitionProperty(property, value)
         in opacityProperties -> cssFraction(value) != null
         in colorProperties, "text-decoration-color" -> svgColor(value) != null
         "text-decoration-style" -> svgTextDecorationStyle(keyword) != null

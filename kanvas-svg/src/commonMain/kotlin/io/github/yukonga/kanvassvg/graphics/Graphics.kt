@@ -91,6 +91,10 @@ internal expect class Path() {
     fun computeBounds(bounds: RectF, exact: Boolean)
     fun measuredLength(): Double
     fun sampleAtDistance(distance: Double, closedLoop: Boolean): PathSample?
+    /** Returns true when ([x], [y]) lies in the filled area of this path under its fill type. */
+    fun contains(x: Float, y: Float): Boolean
+    /** Returns the fill outline of this path stroked with [paint]. */
+    fun strokeOutline(paint: Paint): Path
     fun computeStrokeBounds(paint: Paint, bounds: RectF)
     fun transform(matrix: Matrix)
     fun transform(matrix: Matrix, destination: Path)

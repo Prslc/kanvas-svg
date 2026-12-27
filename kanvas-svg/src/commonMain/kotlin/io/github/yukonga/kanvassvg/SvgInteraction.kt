@@ -1,0 +1,258 @@
+package io.github.yukonga.kanvassvg
+
+internal val cssTransitionDefaults = mapOf(
+    "transition-property" to "all",
+    "transition-duration" to "0s",
+    "transition-timing-function" to "ease",
+    "transition-delay" to "0s",
+)
+
+internal val cssTransitionProperties = listOf(
+    "transition-property", "transition-duration", "transition-timing-function", "transition-delay",
+)
+
+// CSS Transitions 1 does not transition the transition/animation machinery or custom properties.
+private val nonTransitionableProperties = cssTransitionDefaults.keys + cssAnimationDefaults.keys + setOf(
+    "display", "font-family", "xml:space", "direction", "unicode-bidi", "writing-mode",
+)
+
+internal fun validCssTransitionProperty(property: String, value: String): Boolean {
+    val items = splitTopLevelCommaList(value) ?: return false
+    return items.all { part ->
+        when (property) {
+            "transition-property" -> part.equals("none", true) && items.size == 1 ||
+                part.equals("all", true) || CssCursor(part).let { cursor -> cursor.ident() != null && cursor.ended } &&
+                cssWideKeyword(part) == null && !part.equals("none", true)
+            "transition-duration" -> parseCssTimeSeconds(part, allowNegative = false) != null
+            "transition-delay" -> parseCssTimeSeconds(part, allowNegative = true) != null
+            "transition-timing-function" -> parseCssTimingFunction(part) != null
+            else -> false
+        }
+    }
+}
+
+/** Expands the CSS Transitions 1 §2.5 `transition` shorthand. */
+internal fun parseCssTransitionShorthand(value: String): Map<String, String>? {
+    val layers = splitTopLevelCommaList(value) ?: return null
+    val parsed = layers.map { layer ->
+        var property: String? = null
+        var duration: String? = null
+        var delay: String? = null
+        var timing: String? = null
+        for (token in tokenizeCssTransitionLayer(layer) ?: return null) {
+            when {
+                duration == null && parseCssTimeSeconds(token, allowNegative = false) != null -> duration = token
+                duration != null && delay == null && parseCssTimeSeconds(token, allowNegative = true) != null -> delay = token
+                timing == null && parseCssTimingFunction(token) != null -> timing = token
+                property == null && validCssTransitionProperty("transition-property", token) -> property = token
+                else -> return null
+            }
+        }
+        // `none` is valid only as the sole layer.
+        if (property.equals("none", true) && layers.size > 1) return null
+        mapOf(
+            "transition-property" to (property ?: "all"),
+            "transition-duration" to (duration ?: "0s"),
+            "transition-timing-function" to (timing ?: "ease"),
+            "transition-delay" to (delay ?: "0s"),
+        )
+    }
+    return cssTransitionProperties.associateWith { property -> parsed.joinToString(", ") { it.getValue(property) } }
+}
+
+private fun tokenizeCssTransitionLayer(layer: String): List<String>? {
+    val tokens = ArrayList<String>(4)
+    val cursor = CssCursor(layer)
+    while (true) {
+        cursor.skipSpace()
+        if (cursor.ended) return tokens
+        if (tokens.size == 4) return null
+        val token = cursor.until(" \t\r\n\u000c")
+        if (token.isEmpty()) return null
+        tokens.add(token)
+    }
+}
+
+internal class CssTransitionRecord(
+    val node: SvgNode,
+    val property: String,
+    val from: String,
+    val to: String,
+    val startMillis: Long,
+    val durationMillis: Long,
+    val timing: CssTimingFunction,
+    val reversingStart: String,
+    val reversingShorteningFactor: Double,
+) {
+    fun endMillis(): Long = startMillis + durationMillis
+
+    fun progress(wallMillis: Long): Double =
+        if (durationMillis <= 0L) 1.0 else ((wallMillis - startMillis).toDouble() / durationMillis).coerceIn(0.0, 1.0)
+
+    /** Returns the before-change value during a positive delay, then the eased interpolation. */
+    fun sample(wallMillis: Long, fontSize: Float, viewport: SvgViewport?): String {
+        if (wallMillis < startMillis) return from
+        val eased = timing.evaluate(progress(wallMillis))
+        return interpolateCssPropertyValue(property, from, to, eased, fontSize, viewport)
+    }
+}
+
+/**
+ * An immutable snapshot of pointer state, declarative event triggers, and running CSS transitions,
+ * produced by [SvgAnimationController] and applied through [SvgRenderOptions.Builder.interactionState].
+ * The same snapshot may be reused for many frames; snapshots compare by identity.
+ */
+public class SvgInteractionState internal constructor(
+    internal val hovered: Set<SvgNode>,
+    internal val active: Set<SvgNode>,
+    internal val events: List<SmilEventTrigger>,
+    internal val transitions: List<CssTransitionRecord>,
+    internal val wallMillis: Long,
+) {
+    internal val hasTransitions: Boolean get() = transitions.isNotEmpty()
+
+    internal fun transitionValues(node: SvgNode, fontSize: Float, viewport: SvgViewport?): Map<String, String>? {
+        var values: LinkedHashMap<String, String>? = null
+        for (record in transitions) {
+            if (record.node !== node) continue
+            val value = record.sample(wallMillis, fontSize, viewport)
+            (values ?: LinkedHashMap<String, String>().also { values = it })[record.property] = value
+        }
+        return values
+    }
+
+    override fun toString(): String =
+        "SvgInteractionState(hovered=${hovered.size}, active=${active.size}, events=${events.size}, transitions=${transitions.size})"
+
+    internal companion object {
+        val Empty = SvgInteractionState(emptySet(), emptySet(), emptyList(), emptyList(), 0L)
+    }
+}
+
+/** The topmost SVG element under a point, per SVG 2 §15.6 `pointer-events` rules. */
+public class SvgHitResult internal constructor(
+    /** The `id` of the hit element itself, or null when it has none. */
+    public val elementId: String?,
+    /** IDs of the hit element and its ancestors that have one, innermost first. */
+    public val elementIds: List<String>,
+    /** The `href` of the innermost enclosing `<a>` element, or null. */
+    public val href: String?,
+    internal val chain: List<SvgNode>,
+) {
+    override fun equals(other: Any?): Boolean =
+        this === other || other is SvgHitResult && elementId == other.elementId &&
+            elementIds == other.elementIds && href == other.href
+
+    override fun hashCode(): Int = 31 * (31 * elementId.hashCode() + elementIds.hashCode()) + href.hashCode()
+
+    override fun toString(): String = "SvgHitResult(elementId=$elementId, elementIds=$elementIds, href=$href)"
+
+    internal companion object {
+        fun of(chain: List<SvgNode>): SvgHitResult {
+            fun id(node: SvgNode) = node["id"] ?: node["xml:id"]
+            return SvgHitResult(
+                elementId = chain.firstOrNull()?.let(::id),
+                elementIds = chain.mapNotNull(::id),
+                href = chain.firstOrNull { it.name == "a" }?.get("href")?.takeIf(String::isNotEmpty),
+                chain = chain,
+            )
+        }
+    }
+}
+
+/**
+ * Computes CSS Transitions 1 §3 transitions between the before-change and after-change styles of every element.
+ * [running] transitions on the same property are replaced, starting from their current value.
+ */
+internal fun startCssTransitions(
+    root: SvgNode,
+    before: (SvgNode) -> SvgStyle,
+    after: (SvgNode) -> SvgStyle,
+    running: List<CssTransitionRecord>,
+    wallMillis: Long,
+    viewport: SvgViewport?,
+    maxRecords: Int = 512,
+): List<CssTransitionRecord> {
+    val byKey = HashMap<Pair<SvgNode, String>, CssTransitionRecord>()
+    for (record in running) {
+        if (record.endMillis() > wallMillis) byKey[record.node to record.property] = record
+    }
+    fun visit(node: SvgNode) {
+        if (node.name == "#text") return
+        val next = after(node)
+        val properties = next["transition-property"]?.let(::splitTopLevelCommaList)
+        if (properties != null && !(properties.size == 1 && properties[0].equals("none", true))) {
+            val previous = before(node)
+            fun list(property: String) = next[property]?.let(::splitTopLevelCommaList)
+                ?: listOf(requireNotNull(cssTransitionDefaults[property]))
+            val durations = list("transition-duration")
+            val delays = list("transition-delay")
+            val timings = list("transition-timing-function")
+            val fontSize = svgLength(next["font-size"], 16f, 16f)
+            // CSS Transitions 1 §2.1: the last matching entry wins for a property listed more than once.
+            val candidates = LinkedHashMap<String, Int>()
+            for ((index, raw) in properties.withIndex()) {
+                val name = raw.trim().lowercase()
+                if (name == "all") {
+                    for (property in transitionCandidates(previous, next)) candidates[property] = index
+                } else if (name !in nonTransitionableProperties) {
+                    candidates[name] = index
+                }
+            }
+            for ((property, index) in candidates) {
+                if (byKey.size >= maxRecords) break
+                val key = node to property
+                val existing = byKey[key]
+                val current = existing?.sample(wallMillis, fontSize, viewport) ?: previous[property] ?: continue
+                val target = next[property] ?: continue
+                if (existing != null && existing.to == target) continue
+                if (current == target) {
+                    byKey.remove(key)
+                    continue
+                }
+                // Only interpolable values transition; a discrete value would jump at the midpoint.
+                val midpoint = interpolateCssPropertyValue(property, current, target, 0.5, fontSize, viewport)
+                if (midpoint == current || midpoint == target) {
+                    byKey.remove(key)
+                    continue
+                }
+                var duration = ((parseCssTimeSeconds(durations[index % durations.size], false) ?: 0.0) * 1000.0).toLong()
+                var delay = ((parseCssTimeSeconds(delays[index % delays.size], true) ?: 0.0) * 1000.0).toLong()
+                val timing = parseCssTimingFunction(timings[index % timings.size]) ?: CssTimingFunction.Ease
+                if (duration + delay.coerceAtMost(0L) <= 0L) {
+                    byKey.remove(key)
+                    continue
+                }
+                var reversingStart = current
+                var shortening = 1.0
+                // CSS Transitions 1 §3.1: reversing an interrupted transition shortens it proportionally.
+                if (existing != null && target == existing.reversingStart) {
+                    val portion = existing.timing.evaluate(existing.progress(wallMillis))
+                    shortening = (portion * existing.reversingShorteningFactor + (1.0 - existing.reversingShorteningFactor))
+                        .coerceIn(0.0, 1.0)
+                    duration = (duration * shortening).toLong()
+                    if (delay < 0L) delay = (delay * shortening).toLong()
+                    reversingStart = existing.to
+                }
+                byKey[key] = CssTransitionRecord(
+                    node, property, current, target, wallMillis + delay, duration, timing, reversingStart, shortening,
+                )
+            }
+        }
+        for (child in node.children) visit(child)
+    }
+    visit(root)
+    return byKey.values.toList()
+}
+
+private fun transitionCandidates(before: SvgStyle, after: SvgStyle): List<String> =
+    transitionAllProperties.filter { before[it] != after[it] }
+
+// Animatable properties checked when `transition-property: all` is used.
+private val transitionAllProperties = listOf(
+    "fill", "stroke", "color", "opacity", "fill-opacity", "stroke-opacity", "stroke-width", "stroke-dashoffset",
+    "stroke-dasharray", "stop-color", "stop-opacity", "flood-color", "flood-opacity", "lighting-color",
+    "transform", "translate", "rotate", "scale", "transform-origin", "offset-distance", "offset-rotate",
+    "x", "y", "cx", "cy", "r", "rx", "ry", "width", "height", "d", "font-size", "letter-spacing", "word-spacing",
+    "filter", "visibility",
+)

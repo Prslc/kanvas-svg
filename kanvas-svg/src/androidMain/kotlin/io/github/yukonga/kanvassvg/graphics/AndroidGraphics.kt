@@ -361,6 +361,32 @@ internal actual class Path(internal val native: AndroidPath) {
         return PathSample(lastPos[0], lastPos[1], angle)
     }
 
+    actual fun contains(x: Float, y: Float): Boolean {
+        if (!x.isFinite() || !y.isFinite()) return false
+        val bounds = AndroidRectF()
+        @Suppress("DEPRECATION")
+        native.computeBounds(bounds, true)
+        if (bounds.isEmpty || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return false
+        // android.graphics.Path has no point query; a small Region clip around (x, y) keeps sub-pixel precision.
+        val maxCoord = maxOf(kotlin.math.abs(bounds.left), kotlin.math.abs(bounds.right),
+            kotlin.math.abs(bounds.top), kotlin.math.abs(bounds.bottom))
+        val scale = if (maxCoord * 16f < 1_000_000f) 16f else (1_000_000f / maxCoord).coerceAtLeast(1f)
+        val px = floor(x * scale).toInt()
+        val py = floor(y * scale).toInt()
+        val scaled = AndroidPath(native).apply { transform(AndroidMatrix().apply { setScale(scale, scale) }) }
+        val clip = android.graphics.Region(px - 1, py - 1, px + 2, py + 2)
+        val region = android.graphics.Region()
+        if (!region.setPath(scaled, clip)) return false
+        return region.contains(px, py)
+    }
+
+    @Suppress("DEPRECATION")
+    actual fun strokeOutline(paint: Paint): Path {
+        val outline = AndroidPath()
+        paint.native.getFillPath(native, outline)
+        return Path(outline)
+    }
+
     @Suppress("DEPRECATION")
     actual fun computeStrokeBounds(paint: Paint, bounds: RectF) {
         val outline = AndroidPath()
