@@ -15,7 +15,7 @@
 | 结构元素 | 支持 | `<svg>`、`<g>`、`<defs>`、`<symbol>`、`<use>`（阴影树继承、引用未知 SVG 容器内 ID 及 `<use>` 事件重定向）、`<a>`（`linkRegions`/`hitTest`）、`<title>`/`<desc>`（暴露于 `ParsedSvgDocument`）、`<metadata>`。 |
 | 条件处理 | 支持 | `<switch>`、`requiredFeatures`（SVG 1.1 静态集含 `SVG-static`、`Animation` 及 Tiny 1.2 静态集）、`requiredExtensions`（XHTML）、`requiredFormats`、`requiredFonts`、`systemLanguage`。 |
 | 视图与覆盖 | 支持 | `<view>`、`#id`、`#svgView(...)`、`xpointer(id(...))`，以及 `SvgRenderOptions` 类型化覆盖（`viewBox`、`preserveAspectRatio`、`targetId`、`renderDpi`、`sampleTimeMillis`、`cssVariables`、`interactionState`）。 |
-| `SvgInput.Readme` | 支持 | 受限沙箱子集：允许有界、纯本地 `#id` 引用的声明式 SMIL 动画（仅时钟/同步基准定时与安全属性，禁止事件触发及修改 `href`/`style`/`on*`/非本地 `url()`），同时拒绝 SVGZ、`<!DOCTYPE>`、处理指令、`on*`、`style`/`<style>`、`<image>`、`<foreignObject>`，并忽略外部回调、`cssVariables` 与 `interactionState`。 |
+| `SvgInput.Readme` | 支持 | 受限沙箱子集：允许受严格本地 `#id` 引用、属性白名单与工作量预算约束的声明式 SMIL 动画（仅时钟/同步基准定时，禁止事件触发及修改 `href`/`style`/`on*`/非本地 `url()`），同时拒绝 SVGZ、`<!DOCTYPE>`、处理指令、`on*`、`style`/`<style>`、`<image>`、`<foreignObject>`，并忽略外部回调、`additionalCss`、`cssVariables` 与 `interactionState`。 |
 
 ## 2. CSS 级联、选择器、值与色彩
 
@@ -60,7 +60,7 @@
 | SMIL / SVG 动画 | 支持 | `<animate>`、`<animateTransform>`、`<animateMotion>`（含 `<mpath>`、`rotate="auto\|auto-reverse\|<angle>"`）、`<animateColor>`、`<set>`。支持 SMIL 3 时钟值、多区间 `begin`/`end`、有界 DAG 同步基准（`id.begin`/`id.end`）、事件定时（`click`/`mouseover`/`mouseout`/`mousedown`/`mouseup`）、`repeatCount`/`repeatDur`、`min`/`max`、`restart`、`fill="remove\|freeze"`、`calcMode="discrete\|linear\|paced\|spline"`（`keyTimes`/`keySplines`/`keyPoints`）、`additive`/`accumulate`、Sandwich 合成序与同构路径 `d` 形变插值。 |
 | CSS Animations 1 | 支持 | `@keyframes`/`@-webkit-keyframes`、`animation` 简写及全部 8 个 `animation-*` 长属性、`cubic-bezier(...)` 与 `steps(n, jump-*)`、`direction`、`fill-mode`、`play-state`、多动画叠加、变换列表与 2D 矩阵分解插值、CSS `filter` 插值、色彩、长度/`calc()`、`offset-distance`、路径 `d` 及 `stroke-dasharray`。 |
 | CSS Transitions 1 | 支持 | `transition` 简写及 `transition-property`/`duration`/`timing-function`/`delay`，支持 §3.1 中断折返缩短因子；运行在 `SvgAnimationController` 独立交互时钟上（时间轴暂停时过渡仍平滑完成）。 |
-| 命中测试与指针状态 | 支持 | `ParsedSvgDocument.hitTest`/`hitTestResult` 基于精确填充路径与描边轮廓的几何命中，遵循全部 SVG 2 §15.6 `pointer-events` 规则、绘制顺序（`z-index`）与 `<use>` 重定向；支持 `:hover`/`:active` 及 Compose `SvgAnimationController`、`AnimatedSvgPainter`、`Modifier.svgPointerInteraction`。 |
+| 命中测试与指针状态 | 支持 | `ParsedSvgDocument.hitTest`/`hitTestResult` 基于精确填充路径与描边轮廓的几何命中，遵循 SVG 2 §15.6 `pointer-events` 规则、视口 `overflow` 裁剪、`non-scaling-stroke`、绘制顺序（`z-index`）与 `<use>` 重定向；支持 `:hover`/`:active` 及 Compose `SvgAnimationController`、`AnimatedSvgPainter`、`Modifier.svgPointerInteraction`（命中不扣除 `<clipPath>`/`<mask>`/`stroke-dasharray` 间隙；`<text>`/`<image>`/`<foreignObject>` 按布局边界框命中）。 |
 
 ## 7. 超出范围
 

@@ -707,12 +707,6 @@ private class SmilInterval(
 
 private fun computePlanFiniteDurationMillis(specs: List<SmilAnimationSpec>): Long? {
     for (spec in specs) {
-        if (spec.repeatCount is SmilRepeatCount.Indefinite || spec.repeatDur is SmilDuration.Indefinite) return null
-        if (spec.dur is SmilDuration.Indefinite && spec.endSpecs.isEmpty() &&
-            spec.repeatDur !is SmilDuration.Finite && spec.maxSeconds == null
-        ) {
-            return null
-        }
         if (spec.beginSpecs.any { it is SmilTimeSpec.Event }) return null
     }
     var remainingBudget = SVG_MAX_WORK * 4
@@ -726,7 +720,7 @@ private fun computePlanFiniteDurationMillis(specs: List<SmilAnimationSpec>): Lon
         val list = intervalsBySpec[spec.index].orEmpty()
         for (interval in list) {
             hasAnyInterval = true
-            if (!interval.end.isFinite()) return null
+            if (!interval.end.isFinite() || interval.end >= 86_400.0) return null
             if (interval.end > maxEnd) maxEnd = interval.end
         }
     }
@@ -1094,7 +1088,11 @@ internal fun evaluateSmilAnimations(
             }
             "animate", "animateColor" -> {
                 val attr = spec.attributeName ?: continue
+                val inlineStyleBase = if (spec.attributeType != SmilAttributeType.Xml && isCssAnimatableProperty(attr)) {
+                    extractInlineStyleProperty(spec.target["style"], attr)
+                } else null
                 val currentBase = allAttrOverrides[spec.target]?.get(attr)
+                    ?: inlineStyleBase
                     ?: spec.target[attr]
                     ?: extractInlineStyleProperty(spec.target["style"], attr)
                     ?: defaultSmilBaseAttributeValue(spec.target, attr)
@@ -1224,7 +1222,7 @@ private sealed interface TypedAnimValue {
     data class DiscreteString(val text: String) : TypedAnimValue
 }
 
-private class PathCmd(val verb: Char, val args: DoubleArray)
+internal class PathCmd(val verb: Char, val args: DoubleArray)
 
 private val numberUnitRegex = Regex("^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)([a-zA-Z%]*)$")
 
@@ -1234,7 +1232,7 @@ private fun parseTypedAnimValue(raw: String, attrName: String, darkMode: Boolean
 
     // 1. Path data `d`
     if (lowerAttr == "d") {
-        parseNormalizedPathCommands(trimmed)?.let { return TypedAnimValue.SvgPathCommands(it) }
+        parseNormalizedSvgPathCommands(trimmed)?.let { return TypedAnimValue.SvgPathCommands(it) }
         return TypedAnimValue.DiscreteString(trimmed)
     }
 
@@ -1293,9 +1291,16 @@ private fun parseDoubleList(raw: String): DoubleArray? {
     return result
 }
 
+private fun smilUnitsCompatible(a: String, b: String): Boolean {
+    if (a.equals(b, ignoreCase = true)) return true
+    val aIsPx = a.isEmpty() || a.equals("px", ignoreCase = true)
+    val bIsPx = b.isEmpty() || b.equals("px", ignoreCase = true)
+    return aIsPx && bIsPx
+}
+
 private fun canInterpolate(a: TypedAnimValue, b: TypedAnimValue): Boolean = when {
     a is TypedAnimValue.NumWithUnit && b is TypedAnimValue.NumWithUnit ->
-        a.unit.equals(b.unit, ignoreCase = true) || a.value == 0.0 || b.value == 0.0
+        smilUnitsCompatible(a.unit, b.unit) || a.value == 0.0 || b.value == 0.0
     a is TypedAnimValue.NumList && b is TypedAnimValue.NumList -> a.numbers.size == b.numbers.size
     a is TypedAnimValue.RgbaColor && b is TypedAnimValue.RgbaColor -> true
     a is TypedAnimValue.SvgPathCommands && b is TypedAnimValue.SvgPathCommands ->
@@ -1373,7 +1378,7 @@ private fun lerpTypedValue(a: TypedAnimValue, b: TypedAnimValue, t: Double): Typ
 
 private fun addTypedValue(base: TypedAnimValue, delta: TypedAnimValue, scale: Double = 1.0): TypedAnimValue? = when {
     base is TypedAnimValue.NumWithUnit && delta is TypedAnimValue.NumWithUnit &&
-        (base.unit.equals(delta.unit, true) || base.value == 0.0 || delta.value == 0.0) -> {
+        (smilUnitsCompatible(base.unit, delta.unit) || base.value == 0.0 || delta.value == 0.0) -> {
         val unit = base.unit.ifEmpty { delta.unit }
         TypedAnimValue.NumWithUnit(base.value + delta.value * scale, unit)
     }
@@ -1540,18 +1545,70 @@ private inline fun computePacedFractions(count: Int, segmentDist: (Int) -> Doubl
     return List(count) { i -> if (i == count - 1) 1.0 else cumulative[i] / total }
 }
 
-// --- Normalized SVG Path Command Parser for <animate attributeName="d"> ---
+// --- Normalized SVG Path Command Parser for SMIL & CSS `d` morphing (SVG 2 §9.3.9) ---
 
-private val pathTokenRegex = Regex("[MmLlHhVvCcSsQqTtAaZz]|[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?")
+internal fun parseNormalizedSvgPathCommands(data: String): List<PathCmd>? {
+    val len = data.length
+    var pos = 0
 
-private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
-    val tokens = pathTokenRegex.findAll(data).map { it.value }.toList()
-    if (tokens.isEmpty()) return null
-    val firstChar = tokens[0][0]
+    fun isWs(c: Char): Boolean = c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\u000c'
+    fun skipWs() {
+        while (pos < len && isWs(data[pos])) pos++
+    }
+    fun skipCommaWs() {
+        skipWs()
+        if (pos < len && data[pos] == ',') {
+            pos++
+            skipWs()
+        }
+    }
+    fun nextNum(allowLeadingComma: Boolean = true): Double? {
+        if (allowLeadingComma) skipCommaWs() else skipWs()
+        if (pos >= len) return null
+        val start = pos
+        if (data[pos] == '+' || data[pos] == '-') pos++
+        val digitsStart = pos
+        while (pos < len && data[pos] in '0'..'9') pos++
+        val hadIntDigits = pos > digitsStart
+        var hadFracDigits = false
+        if (pos < len && data[pos] == '.') {
+            pos++
+            val fracStart = pos
+            while (pos < len && data[pos] in '0'..'9') pos++
+            hadFracDigits = pos > fracStart
+        }
+        if (!hadIntDigits && !hadFracDigits) {
+            pos = start
+            return null
+        }
+        if (pos < len && (data[pos] == 'e' || data[pos] == 'E')) {
+            val expMark = pos
+            pos++
+            if (pos < len && (data[pos] == '+' || data[pos] == '-')) pos++
+            val expDigitsStart = pos
+            while (pos < len && data[pos] in '0'..'9') pos++
+            if (pos == expDigitsStart) pos = expMark
+        }
+        return data.substring(start, pos).toDoubleOrNull()?.takeIf(Double::isFinite)
+    }
+    // SVG 2 §9.3.9: arc large-arc-flag and sweep-flag are single '0' or '1' bits and may be
+    // concatenated without separators (e.g. `A 10 10 0 0120 0`).
+    fun nextFlag(): Double? {
+        skipCommaWs()
+        if (pos >= len) return null
+        return when (data[pos]) {
+            '0' -> { pos++; 0.0 }
+            '1' -> { pos++; 1.0 }
+            else -> null
+        }
+    }
+
+    skipWs()
+    if (pos >= len) return null
+    val firstChar = data[pos]
     if (firstChar != 'M' && firstChar != 'm') return null
 
     val result = ArrayList<PathCmd>()
-    var idx = 0
     var cmd = ' '
     var curX = 0.0
     var curY = 0.0
@@ -1561,29 +1618,26 @@ private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
     var prevCtrlY = 0.0
     var prevOp = ' '
 
-    fun nextNum(): Double? {
-        if (idx >= tokens.size) return null
-        val t = tokens[idx]
-        if (t.length == 1 && t[0].isLetter()) return null
-        val v = t.toDoubleOrNull() ?: return null
-        idx++
-        return v.takeIf(Double::isFinite)
-    }
-
-    while (idx < tokens.size) {
-        val tok = tokens[idx]
-        if (tok.length == 1 && tok[0].isLetter()) {
-            cmd = tok[0]
-            idx++
-        } else if (cmd == ' ') {
+    while (true) {
+        skipWs()
+        if (pos >= len) break
+        val ch = data[pos]
+        val isCommandLetter = ch in "MmLlHhVvCcSsQqTtAaZz"
+        val isExplicitCommand = if (isCommandLetter) {
+            cmd = ch
+            pos++
+            true
+        } else if (cmd == ' ' || ch.isLetter()) {
             return null
+        } else {
+            false
         }
+        val firstArgComma = !isExplicitCommand
         val rel = cmd.isLowerCase()
-        val op = cmd.uppercaseChar()
-        when (op) {
+        when (cmd.uppercaseChar()) {
             'M' -> {
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                var x = nextNum(firstArgComma) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { x += curX; y += curY }
                 curX = x; curY = y
                 startX = x; startY = y
@@ -1592,34 +1646,34 @@ private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
                 prevOp = 'M'
             }
             'L' -> {
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                var x = nextNum(firstArgComma) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { x += curX; y += curY }
                 curX = x; curY = y
                 result.add(PathCmd('L', doubleArrayOf(x, y)))
                 prevOp = 'L'
             }
             'H' -> {
-                var x = nextNum() ?: return null
+                var x = nextNum(firstArgComma) ?: return null
                 if (rel) x += curX
                 curX = x
                 result.add(PathCmd('L', doubleArrayOf(curX, curY)))
                 prevOp = 'L'
             }
             'V' -> {
-                var y = nextNum() ?: return null
+                var y = nextNum(firstArgComma) ?: return null
                 if (rel) y += curY
                 curY = y
                 result.add(PathCmd('L', doubleArrayOf(curX, curY)))
                 prevOp = 'L'
             }
             'C' -> {
-                var x1 = nextNum() ?: return null
-                var y1 = nextNum() ?: return null
-                var x2 = nextNum() ?: return null
-                var y2 = nextNum() ?: return null
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                var x1 = nextNum(firstArgComma) ?: return null
+                var y1 = nextNum(true) ?: return null
+                var x2 = nextNum(true) ?: return null
+                var y2 = nextNum(true) ?: return null
+                var x = nextNum(true) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { x1 += curX; y1 += curY; x2 += curX; y2 += curY; x += curX; y += curY }
                 prevCtrlX = x2; prevCtrlY = y2
                 curX = x; curY = y
@@ -1629,10 +1683,10 @@ private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
             'S' -> {
                 val x1 = if (prevOp == 'C') 2.0 * curX - prevCtrlX else curX
                 val y1 = if (prevOp == 'C') 2.0 * curY - prevCtrlY else curY
-                var x2 = nextNum() ?: return null
-                var y2 = nextNum() ?: return null
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                var x2 = nextNum(firstArgComma) ?: return null
+                var y2 = nextNum(true) ?: return null
+                var x = nextNum(true) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { x2 += curX; y2 += curY; x += curX; y += curY }
                 prevCtrlX = x2; prevCtrlY = y2
                 curX = x; curY = y
@@ -1640,10 +1694,10 @@ private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
                 prevOp = 'C'
             }
             'Q' -> {
-                var qx = nextNum() ?: return null
-                var qy = nextNum() ?: return null
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                var qx = nextNum(firstArgComma) ?: return null
+                var qy = nextNum(true) ?: return null
+                var x = nextNum(true) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { qx += curX; qy += curY; x += curX; y += curY }
                 prevCtrlX = qx; prevCtrlY = qy
                 curX = x; curY = y
@@ -1653,8 +1707,8 @@ private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
             'T' -> {
                 val qx = if (prevOp == 'Q') 2.0 * curX - prevCtrlX else curX
                 val qy = if (prevOp == 'Q') 2.0 * curY - prevCtrlY else curY
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                var x = nextNum(firstArgComma) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { x += curX; y += curY }
                 prevCtrlX = qx; prevCtrlY = qy
                 curX = x; curY = y
@@ -1662,13 +1716,13 @@ private fun parseNormalizedPathCommands(data: String): List<PathCmd>? {
                 prevOp = 'Q'
             }
             'A' -> {
-                val rx = nextNum() ?: return null
-                val ry = nextNum() ?: return null
-                val rot = nextNum() ?: return null
-                val large = nextNum() ?: return null
-                val sweep = nextNum() ?: return null
-                var x = nextNum() ?: return null
-                var y = nextNum() ?: return null
+                val rx = nextNum(firstArgComma) ?: return null
+                val ry = nextNum(true) ?: return null
+                val rot = nextNum(true) ?: return null
+                val large = nextFlag() ?: return null
+                val sweep = nextFlag() ?: return null
+                var x = nextNum(true) ?: return null
+                var y = nextNum(true) ?: return null
                 if (rel) { x += curX; y += curY }
                 curX = x; curY = y
                 result.add(PathCmd('A', doubleArrayOf(rx, ry, rot, large, sweep, x, y)))

@@ -2,7 +2,7 @@
 
 ## 项目边界
 
-Kanvas SVG 是面向 Compose 的 Kotlin Multiplatform SVG/SVGZ 渲染库（支持限幅 `ImageBitmap` 光栅化、Compose `Canvas` / `DrawScope` / `SvgPainter` 矢量直绘，以及无脚本声明式动画与交互状态）。入口：`parseSvgDocument` / `parseSvgDocumentResult`、`ParsedSvgDocument.render` / `renderResult` / `draw` / `drawResult`、`renderSvgImage` / `renderSvgImageResult`、`SvgPainter` / `rememberSvgPainter`（配置使用 `SvgParseOptions`、`SvgRenderOptions` Builder/DSL）。Android 使用独立图形后端；Desktop、Apple、JS、Wasm 共享 Skiko。目标与源集见 [`kanvas-svg/build.gradle.kts`](kanvas-svg/build.gradle.kts)。
+Kanvas SVG 是面向 Compose 的 Kotlin Multiplatform SVG/SVGZ 渲染库（支持限幅 `ImageBitmap` 光栅化、Compose `Canvas` / `DrawScope` / `SvgPainter` / `AnimatedSvgPainter` 矢量直绘，以及无脚本声明式动画与交互状态）。入口：`parseSvgDocument` / `parseSvgDocumentResult`、`ParsedSvgDocument.render` / `renderResult` / `draw` / `drawResult` / `hitTest` / `hitTestResult`、`renderSvgImage` / `renderSvgImageResult`、`SvgPainter` / `rememberSvgPainter`、`SvgAnimationController` / `rememberSvgAnimationController`、`AnimatedSvgPainter` / `rememberAnimatedSvgPainter`、`Modifier.svgPointerInteraction`（配置使用 `SvgParseOptions`、`SvgRenderOptions` Builder/DSL）。Android 使用独立图形后端；Desktop、Apple、JS、Wasm 共享 Skiko。目标与源集见 [`kanvas-svg/build.gradle.kts`](kanvas-svg/build.gradle.kts)。
 
 - `SvgInput.Default` 接受 SVG/SVGZ，覆盖 CSS、声明式动画（SMIL、CSS `@keyframes`、Motion Path、过渡与指针状态）、文本、图像、引用和效果。`foreignObject` 限于部分静态 XHTML 布局。浏览器实时 DOM API 与脚本执行（`<script>`、`on*`）超出项目范围。接受无命名空间 SVG 属于项目兼容行为；独立 SVG 文件须遵循[命名空间要求](https://www.w3.org/TR/SVG2/conform.html#ConformingSVGStandAloneFiles)。
 - `SvgInput.Readme` 是项目为 README 和 registry 资产定义的受限安全模式（允许受严格本地引用、属性白名单与工作量预算约束的无脚本声明式 SMIL 动画，禁止样式表、外部回调、`<image>` 与 `<foreignObject>`）。分别维护两种模式的允许范围与错误处理。
@@ -28,6 +28,7 @@ Kanvas SVG 是面向 Compose 的 Kotlin Multiplatform SVG/SVGZ 渲染库（支�
 | 填充、描边、标记 | [Painting](https://www.w3.org/TR/SVG2/painting.html)、[Paint Servers](https://www.w3.org/TR/SVG2/pservers.html)、[CSS Color](https://www.w3.org/TR/css-color-4/) | `SvgDrawing.kt`、`SvgGeometry.kt`、`SvgStroke*.kt`、`SvgColorSpaces.kt` |
 | 裁剪、遮罩、滤镜、合成 | [Rendering Model](https://www.w3.org/TR/SVG2/render.html)、[CSS Masking](https://www.w3.org/TR/css-masking-1/)、[Filter Effects](https://www.w3.org/TR/filter-effects-1/)、[Compositing](https://www.w3.org/TR/compositing-1/) | `SvgDrawing.kt`、`SvgClipShape.kt`、`SvgMask*.kt`、`SvgFilter.kt`、`SvgCssFilter.kt` |
 | 文本、字体、书写方向 | [SVG Text](https://www.w3.org/TR/SVG2/text.html)、[CSS Text](https://www.w3.org/TR/css-text-3/)、[Writing Modes](https://www.w3.org/TR/css-writing-modes-3/)、[CSS Fonts](https://www.w3.org/TR/css-fonts-4/) | `SvgTextLayout.kt`、`SvgTextArea.kt`、`SvgDocumentFonts.kt`、平台 `SvgText.kt` |
+| 动画、路径运动与交互 | [SMIL 3](https://www.w3.org/TR/SMIL3/)、[SVG Animations](https://svgwg.org/specs/animations/)、[CSS Animations 1](https://www.w3.org/TR/css-animations-1/)、[CSS Transitions 1](https://www.w3.org/TR/css-transitions-1/)、[CSS Motion Path 1](https://www.w3.org/TR/motion-1/)、[Pointer Events](https://www.w3.org/TR/SVG2/interact.html#PointerEventsProperty) | `SvgSmilAnimation.kt`、`SvgCssAnimation.kt`、`SvgMotionPath.kt`、`SvgInteraction.kt`、`SvgAnimationController.kt`、`AnimatedSvgPainter.kt` |
 
 ## 实现与纠错
 

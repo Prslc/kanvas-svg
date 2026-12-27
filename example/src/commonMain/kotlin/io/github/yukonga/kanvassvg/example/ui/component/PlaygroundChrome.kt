@@ -103,6 +103,12 @@ internal class StageTouchGuardState(
         return resetRect == null || !resetRect.contains(windowPos)
     }
 
+    fun isOverResetButton(stageLocalPos: Offset): Boolean {
+        val stageCoords = stageCoordinates?.takeIf { it.isAttached } ?: return false
+        val resetRect = resetButtonCoordinates?.takeIf { it.isAttached }?.boundsInWindow() ?: return false
+        return resetRect.contains(stageCoords.localToWindow(stageLocalPos))
+    }
+
     private fun computeTopBarBottomInWindow(): Float {
         val contentCoords = contentCoordinates?.takeIf { it.isAttached } ?: return Float.NEGATIVE_INFINITY
         val padding = topBarPadding ?: return Float.NEGATIVE_INFINITY

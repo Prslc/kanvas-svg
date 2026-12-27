@@ -318,6 +318,16 @@ class PlaygroundExampleTest {
         controller.advance(500_000_000L)
         val clicked = assertNotNull(interactiveDoc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
         assertFalse(readAllPixels(hovered.bitmap).contentEquals(readAllPixels(clicked.bitmap)), "Click ripple should change pixels")
+
+        // Temporary XML typo while editing a dynamic SVG preserves the GPU Direct lock instead of flashing Raster controls.
+        val session = PlaygroundRenderSession()
+        val valid = session.render(interactiveSample.svg.encodeToByteArray(), PlaygroundRenderConfig(renderMode = RenderMode.Raster))
+        assertTrue(valid.isDynamicDocument)
+        assertEquals(RenderMode.GpuDirect, valid.renderMode)
+        val broken = session.render("<svg><rect".encodeToByteArray(), PlaygroundRenderConfig(renderMode = RenderMode.Raster))
+        assertNotNull(broken.failure)
+        assertTrue(broken.isDynamicDocument)
+        assertEquals(RenderMode.GpuDirect, broken.renderMode)
     }
 
     @OptIn(ExperimentalComposeUiApi::class)

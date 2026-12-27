@@ -46,6 +46,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableDoubleStateOf
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -65,9 +66,11 @@ import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.PointerType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
+import kotlinx.coroutines.channels.Channel
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
@@ -485,6 +488,7 @@ private class StageSvgBounds {
         val centerY = top + pan.y + drawnHeight / 2f
         val unscaledX = (pos.x - centerX) / scale + drawnWidth / 2f
         val unscaledY = (pos.y - centerY) / scale + drawnHeight / 2f
+        if (unscaledX < 0f || unscaledX > drawnWidth || unscaledY < 0f || unscaledY > drawnHeight) return null
         return Offset(
             x = unscaledX / drawnWidth * layoutWidth,
             y = unscaledY / drawnHeight * layoutHeight,
@@ -521,7 +525,7 @@ private fun SvgHeroStageSection(
     val currentZoomMode by rememberUpdatedState(zoomMode)
     val doc = snapshot?.document
     val renderOptions = snapshot?.renderOptions
-    val isDynamic = doc != null && (doc.isAnimated || doc.isInteractive)
+    val isDynamic = snapshot?.isDynamicDocument == true
     val controller = doc?.let { parsed ->
         rememberSvgAnimationController(
             document = parsed,
@@ -529,7 +533,7 @@ private fun SvgHeroStageSection(
             loop = parsed.isAnimated && parsed.animationDurationMillis != null && !parsed.isInteractive,
         )
     }
-    val stageBounds = remember { StageSvgBounds() }
+    val stageBounds = remember(doc) { StageSvgBounds() }
     val effectiveFailure = snapshot?.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
     val hasContent = snapshot != null && effectiveFailure == null && (
         (snapshot.renderMode == RenderMode.Raster && snapshot.raster != null) ||
@@ -568,31 +572,79 @@ private fun SvgHeroStageSection(
                 .onGloballyPositioned { stageTouchGuard?.stageCoordinates = it }
                 .pointerInput(controller, renderOptions, doc?.isInteractive) {
                     if (controller == null || renderOptions == null || !controller.document.isInteractive) return@pointerInput
-                    awaitPointerEventScope {
-                        while (true) {
-                            val event = awaitPointerEvent(PointerEventPass.Initial)
-                            val change = event.changes.firstOrNull() ?: continue
-                            val mapped = stageBounds.mapToSvg(change.position, interactiveScale, panOffset)
-                            when (event.type) {
-                                PointerEventType.Enter, PointerEventType.Move -> {
-                                    if (mapped != null) controller.pointerMove(mapped.x, mapped.y, renderOptions)
-                                    else controller.pointerExit(renderOptions)
-                                }
+                    val touchSlop = viewConfiguration.touchSlop
+                    try {
+                        awaitPointerEventScope {
+                            var activePointerId: PointerId? = null
+                            var pressOrigin: Offset? = null
+                            var draggedOrMultiTouch = false
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                val pressedCount = event.changes.count { it.pressed }
+                                val change = activePointerId?.let { id ->
+                                    event.changes.firstOrNull { it.id == id }
+                                } ?: event.changes.firstOrNull() ?: continue
+                                val mapped = stageBounds.mapToSvg(change.position, interactiveScale, panOffset)
+                                when (event.type) {
+                                    PointerEventType.Enter, PointerEventType.Move -> {
+                                        if (activePointerId != null) {
+                                            val origin = pressOrigin
+                                            if (pressedCount > 1 || (origin != null && (change.position - origin).getDistance() > touchSlop)) {
+                                                if (!draggedOrMultiTouch) {
+                                                    draggedOrMultiTouch = true
+                                                    controller.pointerExit(renderOptions)
+                                                }
+                                            } else if (!draggedOrMultiTouch) {
+                                                if (mapped != null) controller.pointerMove(mapped.x, mapped.y, renderOptions)
+                                                else controller.pointerExit(renderOptions)
+                                            }
+                                        } else {
+                                            if (mapped != null && stageTouchGuard?.isOverResetButton(change.position) != true) {
+                                                controller.pointerMove(mapped.x, mapped.y, renderOptions)
+                                            } else {
+                                                controller.pointerExit(renderOptions)
+                                            }
+                                        }
+                                    }
 
-                                PointerEventType.Press -> {
-                                    if (mapped != null) controller.pointerDown(mapped.x, mapped.y, renderOptions)
-                                }
+                                    PointerEventType.Press -> {
+                                        if (stageTouchGuard?.isOverResetButton(change.position) == true) continue
+                                        if (activePointerId != null || pressedCount > 1) {
+                                            draggedOrMultiTouch = true
+                                            controller.pointerExit(renderOptions)
+                                        } else if (mapped != null) {
+                                            activePointerId = change.id
+                                            pressOrigin = change.position
+                                            draggedOrMultiTouch = false
+                                            controller.pointerDown(mapped.x, mapped.y, renderOptions)
+                                        }
+                                    }
 
-                                PointerEventType.Release -> {
-                                    if (mapped != null) controller.pointerUp(mapped.x, mapped.y, renderOptions)
-                                    if (change.type == PointerType.Touch) controller.pointerExit(renderOptions)
-                                }
+                                    PointerEventType.Release -> {
+                                        if (change.id == activePointerId) {
+                                            if (!draggedOrMultiTouch && !change.isConsumed && mapped != null) {
+                                                controller.pointerUp(mapped.x, mapped.y, renderOptions)
+                                            }
+                                            if (change.type == PointerType.Touch) controller.pointerExit(renderOptions)
+                                        }
+                                        if (pressedCount == 0) {
+                                            activePointerId = null
+                                            pressOrigin = null
+                                            draggedOrMultiTouch = false
+                                        }
+                                    }
 
-                                PointerEventType.Exit -> {
-                                    controller.pointerExit(renderOptions)
+                                    PointerEventType.Exit -> {
+                                        activePointerId = null
+                                        pressOrigin = null
+                                        draggedOrMultiTouch = false
+                                        controller.pointerExit(renderOptions)
+                                    }
                                 }
                             }
                         }
+                    } finally {
+                        controller.pointerExit(renderOptions)
                     }
                 }
                 .pointerInput(Unit) {
@@ -696,6 +748,14 @@ private fun SvgHeroStageSection(
                         ZoomMode.Zoom200 -> 2f
                     }
                     val drawMetricsRecorded = remember(snapshot, zoomMode) { booleanArrayOf(false) }
+                    val metricsChannel = remember(snapshot, zoomMode) {
+                        Channel<Triple<Double, Boolean, SvgResult.Failure?>>(Channel.CONFLATED)
+                    }
+                    LaunchedEffect(metricsChannel) {
+                        for ((ms, replayed, failure) in metricsChannel) {
+                            currentOnDirectDrawMetrics(ms, replayed, failure)
+                        }
+                    }
                     Canvas(modifier = Modifier.fillMaxSize()) {
                         // Subscribe draw phase to animation ticks without recomposing PreviewScreen.
                         @Suppress("UNUSED_EXPRESSION")
@@ -751,7 +811,7 @@ private fun SvgHeroStageSection(
                         if (!drawMetricsRecorded[0] || drawFailure != null) {
                             drawMetricsRecorded[0] = true
                             val replayed = !isDynamic && wasPreviouslyRecorded && elapsedMs < 1.0
-                            currentOnDirectDrawMetrics(elapsedMs, replayed, drawFailure)
+                            metricsChannel.trySend(Triple(elapsedMs, replayed, drawFailure))
                         }
                     }
                 }
@@ -841,7 +901,7 @@ private fun SvgHeroStageSection(
             )
         }
 
-        if (isDynamic && controller != null) {
+        if (isDynamic && doc != null && controller != null) {
             AnimationPlaybackCard(
                 controller = controller,
                 isAnimated = doc.isAnimated,
@@ -1003,9 +1063,26 @@ private fun AnimationPlaybackCard(
             }
 
             if (hasTimeline) {
+                var isScrubbing by remember(controller) { mutableStateOf(false) }
+                var wasPlayingBeforeScrub by remember(controller) { mutableStateOf(false) }
+                var scrubCycleBase by remember(controller) { mutableLongStateOf(0L) }
                 Slider(
                     value = sliderValue,
-                    onValueChange = { controller.seekTo(it.toLong()) },
+                    onValueChange = { raw ->
+                        if (!isScrubbing) {
+                            isScrubbing = true
+                            wasPlayingBeforeScrub = controller.isPlaying
+                            scrubCycleBase = if (finiteDuration != null) 0L else (controller.currentTimeMillis / 6_000L) * 6_000L
+                            if (controller.isPlaying) controller.pause()
+                        }
+                        controller.seekTo(scrubCycleBase + raw.toLong())
+                    },
+                    onValueChangeFinished = {
+                        val resume = isScrubbing && wasPlayingBeforeScrub
+                        isScrubbing = false
+                        wasPlayingBeforeScrub = false
+                        if (resume) controller.play()
+                    },
                     valueRange = 0f..sliderMax,
                     modifier = Modifier.fillMaxWidth(),
                 )
@@ -1549,8 +1626,11 @@ private fun TelemetrySection(
                     val dynamicSummary = buildString {
                         if (parsedDoc.isAnimated) {
                             val dur = parsedDoc.animationDurationMillis
-                            if (dur == null) append("Looping")
-                            else if (dur > 0L) append("${formatOneDecimal(dur / 1000.0)} s")
+                            if (dur == null) {
+                                if (!parsedDoc.isInteractive) append("Looping")
+                            } else if (dur > 0L) {
+                                append("${formatOneDecimal(dur / 1000.0)} s")
+                            }
                         }
                         if (parsedDoc.isInteractive) {
                             if (isNotEmpty()) append(" · ")

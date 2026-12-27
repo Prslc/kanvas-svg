@@ -328,4 +328,33 @@ class SvgSmilAnimationTest {
         // Single-entry keyPoints="0.5" on vertical line y=10..50 sits at (80, 30).
         assertEquals(Color.Cyan, end[83, 33])
     }
+
+    @Test
+    fun smilCompressedArcPathMorphFiniteBoundedRepeatInlineStyleBaseAndPxUnitless() = svgRasterTest {
+        // 1. Compressed SVG arc flags (0120 -> large=0, sweep=1, x=20) parse and morph smoothly; garbage is rejected.
+        val cmds = assertNotNull(parseNormalizedSvgPathCommands("M 0 10 A 10 10 0 0120 10 Z"))
+        assertEquals(3, cmds.size)
+        assertEquals('A', cmds[1].verb)
+        assertEquals(0.0, cmds[1].args[3])
+        assertEquals(1.0, cmds[1].args[4])
+        assertEquals(20.0, cmds[1].args[5])
+        assertEquals(10.0, cmds[1].args[6])
+        assertEquals(null, parseNormalizedSvgPathCommands("M 0 0 X 10 10"))
+        assertEquals(null, parseNormalizedSvgPathCommands("M 0 0 A 10 10 0 2 1 20 0"))
+
+        // 2. repeatCount="indefinite" bounded by finite end="2s" reports finite duration 2000ms.
+        val boundedDoc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
+                <rect id="r" x="10" y="0" width="10" height="20" fill="#ff0000" style="fill: #0000ff">
+                    <animate attributeName="x" from="10" to="30px" dur="1s" repeatCount="indefinite" end="2s" fill="freeze"/>
+                    <animate attributeName="fill" to="#00ff00" dur="1s" fill="freeze"/>
+                </rect>
+            </svg>
+        """.trimIndent()))
+        assertEquals(2000L, boundedDoc.animationDurationMillis)
+        // At t=500ms: unitless 10 -> 30px interpolates to x=20; inline style fill (#0000ff) beats XML attr (#ff0000) as to-only base -> midpoint blue/green.
+        val mid = assertNotNull(boundedDoc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 500L })).bitmap.toPixelMap()
+        val p = mid[25, 10]
+        assertTrue(p.red < 0.05f && p.green in 0.45f..0.55f && p.blue in 0.45f..0.55f)
+    }
 }

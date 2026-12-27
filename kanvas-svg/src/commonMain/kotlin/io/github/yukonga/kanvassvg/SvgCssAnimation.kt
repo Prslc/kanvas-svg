@@ -818,18 +818,18 @@ private fun unwrapCssPathIfNeeded(raw: String): String {
 }
 
 internal fun interpolateSvgPathDataStrings(a: String, b: String, t: Double): String? {
-    val va = parseSmilNormalizedPathForCss(a) ?: return null
-    val vb = parseSmilNormalizedPathForCss(b) ?: return null
+    val va = parseNormalizedSvgPathCommands(a) ?: return null
+    val vb = parseNormalizedSvgPathCommands(b) ?: return null
     if (va.size != vb.size) return null
     for (i in va.indices) {
-        if (va[i].first != vb[i].first || va[i].second.size != vb[i].second.size) return null
+        if (va[i].verb != vb[i].verb || va[i].args.size != vb[i].args.size) return null
     }
     return buildString {
         for (i in va.indices) {
             if (i > 0) append(' ')
-            val verb = va[i].first
-            val argsA = va[i].second
-            val argsB = vb[i].second
+            val verb = va[i].verb
+            val argsA = va[i].args
+            val argsB = vb[i].args
             append(verb)
             for (j in argsA.indices) {
                 append(' ')
@@ -842,106 +842,6 @@ internal fun interpolateSvgPathDataStrings(a: String, b: String, t: Double): Str
             }
         }
     }
-}
-
-private val cssPathTokenRegex = Regex("[MmLlHhVvCcSsQqTtAaZz]|[+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?")
-
-private fun parseSmilNormalizedPathForCss(data: String): List<Pair<Char, DoubleArray>>? {
-    val tokens = cssPathTokenRegex.findAll(data).map { it.value }.toList()
-    if (tokens.isEmpty()) return null
-    val firstChar = tokens[0][0]
-    if (firstChar != 'M' && firstChar != 'm') return null
-    val result = ArrayList<Pair<Char, DoubleArray>>()
-    var idx = 0
-    var cmd = ' '
-    var curX = 0.0; var curY = 0.0; var startX = 0.0; var startY = 0.0
-    var prevCtrlX = 0.0; var prevCtrlY = 0.0; var prevOp = ' '
-    fun nextNum(): Double? {
-        if (idx >= tokens.size) return null
-        val t = tokens[idx]
-        if (t.length == 1 && t[0].isLetter()) return null
-        val v = t.toDoubleOrNull() ?: return null
-        idx++
-        return v.takeIf(Double::isFinite)
-    }
-    while (idx < tokens.size) {
-        val tok = tokens[idx]
-        if (tok.length == 1 && tok[0].isLetter()) { cmd = tok[0]; idx++ } else if (cmd == ' ') return null
-        val rel = cmd.isLowerCase()
-        when (cmd.uppercaseChar()) {
-            'M' -> {
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { x += curX; y += curY }
-                curX = x; curY = y; startX = x; startY = y
-                result.add('M' to doubleArrayOf(x, y))
-                cmd = if (rel) 'l' else 'L'; prevOp = 'M'
-            }
-            'L' -> {
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { x += curX; y += curY }
-                curX = x; curY = y
-                result.add('L' to doubleArrayOf(x, y)); prevOp = 'L'
-            }
-            'H' -> {
-                var x = nextNum() ?: return null
-                if (rel) x += curX; curX = x
-                result.add('L' to doubleArrayOf(curX, curY)); prevOp = 'L'
-            }
-            'V' -> {
-                var y = nextNum() ?: return null
-                if (rel) y += curY; curY = y
-                result.add('L' to doubleArrayOf(curX, curY)); prevOp = 'L'
-            }
-            'C' -> {
-                var x1 = nextNum() ?: return null; var y1 = nextNum() ?: return null
-                var x2 = nextNum() ?: return null; var y2 = nextNum() ?: return null
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { x1 += curX; y1 += curY; x2 += curX; y2 += curY; x += curX; y += curY }
-                prevCtrlX = x2; prevCtrlY = y2; curX = x; curY = y
-                result.add('C' to doubleArrayOf(x1, y1, x2, y2, x, y)); prevOp = 'C'
-            }
-            'S' -> {
-                val x1 = if (prevOp == 'C') 2.0 * curX - prevCtrlX else curX
-                val y1 = if (prevOp == 'C') 2.0 * curY - prevCtrlY else curY
-                var x2 = nextNum() ?: return null; var y2 = nextNum() ?: return null
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { x2 += curX; y2 += curY; x += curX; y += curY }
-                prevCtrlX = x2; prevCtrlY = y2; curX = x; curY = y
-                result.add('C' to doubleArrayOf(x1, y1, x2, y2, x, y)); prevOp = 'C'
-            }
-            'Q' -> {
-                var qx = nextNum() ?: return null; var qy = nextNum() ?: return null
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { qx += curX; qy += curY; x += curX; y += curY }
-                prevCtrlX = qx; prevCtrlY = qy; curX = x; curY = y
-                result.add('Q' to doubleArrayOf(qx, qy, x, y)); prevOp = 'Q'
-            }
-            'T' -> {
-                val qx = if (prevOp == 'Q') 2.0 * curX - prevCtrlX else curX
-                val qy = if (prevOp == 'Q') 2.0 * curY - prevCtrlY else curY
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { x += curX; y += curY }
-                prevCtrlX = qx; prevCtrlY = qy; curX = x; curY = y
-                result.add('Q' to doubleArrayOf(qx, qy, x, y)); prevOp = 'Q'
-            }
-            'A' -> {
-                val rx = nextNum() ?: return null; val ry = nextNum() ?: return null; val rot = nextNum() ?: return null
-                val large = nextNum() ?: return null; val sweep = nextNum() ?: return null
-                var x = nextNum() ?: return null; var y = nextNum() ?: return null
-                if (rel) { x += curX; y += curY }
-                curX = x; curY = y
-                result.add('A' to doubleArrayOf(rx, ry, rot, large, sweep, x, y)); prevOp = 'A'
-            }
-            'Z' -> {
-                curX = startX; curY = startY
-                result.add('Z' to DoubleArray(0))
-                cmd = ' '; prevOp = 'Z'
-            }
-            else -> return null
-        }
-        if (result.size > 4096) return null
-    }
-    return result.takeIf { it.isNotEmpty() }
 }
 
 private fun lerpCssArgbColor(ca: Int, cb: Int, t: Double): String {

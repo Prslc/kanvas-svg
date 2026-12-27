@@ -210,5 +210,9 @@ class SvgCssAnimationTest {
             </svg>
         """.trimIndent()))
         assertFalse(pausedDoc.isAnimated, "paused CSS animation should not report isAnimated=true")
+
+        // Compressed SVG arc flags inside CSS `d: path(...)` morph cleanly at midpoint.
+        val morphed = assertNotNull(interpolateSvgPathDataStrings("M 0 10 A 10 10 0 0120 10 Z", "M 0 10 A 20 20 0 0140 10 Z", 0.5))
+        assertTrue(morphed.contains("A 15 15 0 0 1 30 10"), "Expected compressed arc midpoint, got: $morphed")
     }
 }

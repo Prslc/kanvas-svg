@@ -104,9 +104,10 @@ internal class PlaygroundRenderSnapshot(
     val parseDurationMs: Double,
     val renderDurationMs: Double,
     val reusedParsedDocument: Boolean,
+    val preserveDynamicLock: Boolean = false,
 ) {
     val isDynamicDocument: Boolean
-        get() = document?.let { it.isAnimated || it.isInteractive } == true
+        get() = document?.let { it.isAnimated || it.isInteractive } ?: preserveDynamicLock
 }
 
 /**
@@ -119,6 +120,7 @@ internal class PlaygroundRenderSession {
     private var cachedMaxBytes: Int? = null
     private var cachedDocument: ParsedSvgDocument? = null
     private var lastParseDurationMs: Double = 0.0
+    private var lastWasDynamic: Boolean = false
 
     fun render(
         bytes: ByteArray,
@@ -146,13 +148,14 @@ internal class PlaygroundRenderSession {
             parseDurationMs = parseMark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
             when (parseResult) {
                 is SvgResult.Failure -> {
+                    val keepDynamic = lastWasDynamic && cachedDocument != null
                     cachedBytes = null
                     cachedInputMode = null
                     cachedMaxBytes = null
                     cachedDocument = null
                     lastParseDurationMs = parseDurationMs
                     return PlaygroundRenderSnapshot(
-                        renderMode = config.renderMode,
+                        renderMode = if (keepDynamic) RenderMode.GpuDirect else config.renderMode,
                         sourceBytesCount = bytes.size,
                         intrinsicWidth = null,
                         intrinsicHeight = null,
@@ -166,6 +169,7 @@ internal class PlaygroundRenderSession {
                         parseDurationMs = parseDurationMs,
                         renderDurationMs = 0.0,
                         reusedParsedDocument = false,
+                        preserveDynamicLock = keepDynamic,
                     )
                 }
 
@@ -176,6 +180,7 @@ internal class PlaygroundRenderSession {
                     cachedMaxBytes = config.maxBytes
                     cachedDocument = document
                     lastParseDurationMs = parseDurationMs
+                    lastWasDynamic = document.isAnimated || document.isInteractive
                 }
             }
         }
@@ -215,12 +220,9 @@ internal class PlaygroundRenderSession {
         }
 
         if (effectiveRenderMode == RenderMode.GpuDirect) {
-            val layoutW = explicitViewport?.width ?: kotlin.math.round(document.intrinsicWidth).toInt().coerceAtLeast(1)
-            val layoutH = explicitViewport?.height ?: kotlin.math.round(document.intrinsicHeight).toInt().coerceAtLeast(1)
-            if (explicitViewport != null &&
-                (explicitViewport.width > renderOptions.maxLayoutSide || explicitViewport.height > renderOptions.maxLayoutSide)
-            ) {
-                return PlaygroundRenderSnapshot(
+            val measured = document.measureLayoutSizeResult(renderOptions)
+            return when (measured) {
+                is SvgResult.Failure -> PlaygroundRenderSnapshot(
                     renderMode = effectiveRenderMode,
                     sourceBytesCount = bytes.size,
                     intrinsicWidth = document.intrinsicWidth,
@@ -231,31 +233,29 @@ internal class PlaygroundRenderSession {
                     layoutWidth = null,
                     layoutHeight = null,
                     raster = null,
-                    failure = SvgResult.Failure(
-                        SvgFailureReason.InvalidOptions,
-                        "Viewport ${explicitViewport.width}x${explicitViewport.height} exceeds maxLayoutSide ${renderOptions.maxLayoutSide}",
-                    ),
+                    failure = measured,
+                    parseDurationMs = parseDurationMs,
+                    renderDurationMs = 0.0,
+                    reusedParsedDocument = canReuse,
+                )
+
+                is SvgResult.Success -> PlaygroundRenderSnapshot(
+                    renderMode = effectiveRenderMode,
+                    sourceBytesCount = bytes.size,
+                    intrinsicWidth = document.intrinsicWidth,
+                    intrinsicHeight = document.intrinsicHeight,
+                    viewBox = document.viewBox,
+                    document = document,
+                    renderOptions = renderOptions,
+                    layoutWidth = measured.value.width,
+                    layoutHeight = measured.value.height,
+                    raster = null,
+                    failure = null,
                     parseDurationMs = parseDurationMs,
                     renderDurationMs = 0.0,
                     reusedParsedDocument = canReuse,
                 )
             }
-            return PlaygroundRenderSnapshot(
-                renderMode = effectiveRenderMode,
-                sourceBytesCount = bytes.size,
-                intrinsicWidth = document.intrinsicWidth,
-                intrinsicHeight = document.intrinsicHeight,
-                viewBox = document.viewBox,
-                document = document,
-                renderOptions = renderOptions,
-                layoutWidth = layoutW,
-                layoutHeight = layoutH,
-                raster = null,
-                failure = null,
-                parseDurationMs = parseDurationMs,
-                renderDurationMs = 0.0,
-                reusedParsedDocument = canReuse,
-            )
         }
 
         val renderMark = TimeSource.Monotonic.markNow()

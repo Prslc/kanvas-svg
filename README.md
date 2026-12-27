@@ -99,7 +99,7 @@ Per SVG 2 secure static mode, SVGs embedded via `<image>` never inherit the pare
 ## Input Modes & Default Limits
 
 - `SvgInput.Default` (default) — full no-script SVG/SVGZ support: CSS stylesheets/selectors/variables, SMIL (`<animate*>`/`<set>`/`<mpath>`), CSS `@keyframes` & Motion Path 1, `:hover`/`:active`, CSS `transition`, SMIL pointer events, embedded images, filters, fonts, and static `<foreignObject>` XHTML subset. `<script>` and `on*` event attributes are ignored.
-- `SvgInput.Readme` — strict sandboxed subset for README/registry assets: allows bounded, local-only declarative SMIL animations (clock/syncbase timing and safe attributes only; no event triggers, no mutating `href`/`style`/`on*`/external `url()`), while rejecting SVGZ, `<!DOCTYPE>`, processing instructions, `on*` attributes, `style`/`<style>`, `<image>`, and `<foreignObject>`, and ignoring external callbacks, `additionalCss`, `cssVariables`, and `interactionState`.
+- `SvgInput.Readme` — strict sandboxed subset for README/registry assets: allows bounded, local-only declarative SMIL animations constrained by a strict attribute allowlist and work budgets (clock/syncbase timing only; no event triggers, no mutating `href`/`style`/`on*`/external `url()`), while rejecting SVGZ, `<!DOCTYPE>`, processing instructions, `on*` attributes, `style`/`<style>`, `<image>`, and `<foreignObject>`, and ignoring external callbacks, `additionalCss`, `cssVariables`, and `interactionState`.
 
 | Option | Default | Scope |
 | --- | --- | --- |
