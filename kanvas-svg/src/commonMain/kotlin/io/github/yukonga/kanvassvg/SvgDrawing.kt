@@ -56,7 +56,7 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
     val node = document.root
     val parsedBox = node["viewBox"]?.let { svgViewBox(it, strictSyntax = input == SvgInput.Readme) }
     val metricStyles = try {
-        SvgStyles(node, detachedSubtrees = document.detachedSubtrees)
+        SvgStyles(node, detachedSubtrees = document.detachedSubtrees, readme = input == SvgInput.Readme)
     } catch (_: IllegalArgumentException) {
         null
     }
@@ -602,6 +602,7 @@ private class SvgRenderer(
     private val iccProfiles by lazy { HashMap<IccProfileKey, SvgIccProfile?>() }
     private val namedIccProfiles by lazy { HashMap<SvgColorProfile, SvgIccProfile?>() }
     private val motionPathRefs = HashSet<SvgNode>()
+    private var mpathBaseStyles: SvgStyles? = null
     private var smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty
     private var styles: SvgStyles
 
@@ -619,9 +620,11 @@ private class SvgRenderer(
                 },
             )
         } else SmilEvaluatedSample.Empty
+        mpathBaseStyles = null
         styles = SvgStyles(
             document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
             ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
+            readme = input == SvgInput.Readme,
         )
     }
 
@@ -636,10 +639,11 @@ private class SvgRenderer(
         } ?: return null
         if (!motionPathRefs.add(target)) return null
         return try {
-            val ownerStyles = importedStyles?.get(target) ?: SvgStyles(
+            val ownerStyles = importedStyles?.get(target) ?: mpathBaseStyles ?: SvgStyles(
                 document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
                 detachedSubtrees = document.detachedSubtrees, rootCssVariables = cssVariables,
-            )
+                readme = input == SvgInput.Readme,
+            ).also { mpathBaseStyles = it }
             val targetStyle = ownerStyles.resolve(target)
             val vp = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi)
             val geometry = svgShape(target, vp, value = targetStyle::get) ?: return null
@@ -724,6 +728,7 @@ private class SvgRenderer(
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
                     ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
+                    readme = input == SvgInput.Readme,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -775,6 +780,7 @@ private class SvgRenderer(
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
                     ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
+                    readme = input == SvgInput.Readme,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -1184,9 +1190,11 @@ private class SvgRenderer(
         return resolveSvgResourceUri(href, baseUri ?: resolveBase(xmlBase, source))
     }
 
-    private fun canLoadResource(path: String, source: SvgDocument?): Boolean =
-        path.startsWith("data:", ignoreCase = true) || imageResolver != null &&
+    private fun canLoadResource(path: String, source: SvgDocument?): Boolean {
+        if (input == SvgInput.Readme) return false
+        return path.startsWith("data:", ignoreCase = true) || imageResolver != null &&
             (source == null || importedDocuments[source]?.startsWith("data:", true) == false)
+    }
 
     private fun resource(path: String, acceptedTypes: Set<String>): SvgImageResource? {
         val cache = budget.resources

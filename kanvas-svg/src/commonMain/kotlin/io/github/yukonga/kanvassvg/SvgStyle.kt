@@ -145,6 +145,7 @@ internal class SvgStyles(
     private val smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty,
     private val animationTimeMillis: Long = 0L,
     private val interaction: SvgInteractionState? = null,
+    private val readme: Boolean = false,
 ) {
     private val keyframes = HashMap<String, CssKeyframesRule>()
     val hasCssAnimations: Boolean get() = keyframes.isNotEmpty()
@@ -695,7 +696,12 @@ internal class SvgStyles(
             var smilOrder = 0
             for ((prop, rawVal) in smilCss) {
                 val propKey = if (prop.startsWith("--")) prop else prop.lowercase()
-                val decls = styleDeclarations(propKey, rawVal).ifEmpty { styleDeclarations(propKey, rawVal, presentation = true) }
+                val decls = if (readme) {
+                    if (propKey.startsWith("--") || '\\' in rawVal) emptyList()
+                    else styleDeclarations(propKey, rawVal, presentation = true)
+                } else {
+                    styleDeclarations(propKey, rawVal).ifEmpty { styleDeclarations(propKey, rawVal, presentation = true) }
+                }
                 for (declaration in decls) {
                     apply(declaration, SMIL_ANIMATION_STYLE, smilOrder++)
                 }
@@ -722,6 +728,7 @@ internal class SvgStyles(
         // CSS Cascade 4 §6.1: the animation origin sits above normal author declarations and below !important ones.
         val overrides = evaluateElementCssAnimations(
             base::get, keyframes, animationTimeMillis, svgLength(base["font-size"], 16f, 16f), mediaViewport,
+            chargeWork = ::spendSelectorWork,
         )
         if (overrides.isEmpty()) return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow)
         spendSelectorWork(overrides.size)

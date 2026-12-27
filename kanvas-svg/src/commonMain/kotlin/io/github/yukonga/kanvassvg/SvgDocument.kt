@@ -495,6 +495,16 @@ private val skippedXhtmlElements = setOf("script", "iframe", "object", "embed", 
 private val inertUnknownSvgElements = setOf("script", "audio", "video", "canvas", "iframe", "object", "embed")
 
 private fun validateReadmeReferences(document: SvgDocument, references: List<Triple<SvgNode, String, String>>) {
+    val parentOf = HashMap<SvgNode, SvgNode>()
+    fun indexParents(node: SvgNode) {
+        for (child in node.children) {
+            if (child.name != "#text") {
+                parentOf[child] = node
+                indexParents(child)
+            }
+        }
+    }
+    indexParents(document.root)
     val targets = HashMap<SvgNode, MutableList<SvgNode>>()
     for ((source, attribute, id) in references) {
         val target = document.ids[id] ?: continue
@@ -511,7 +521,19 @@ private fun validateReadmeReferences(document: SvgDocument, references: List<Tri
             else -> true
         }
         require(valid)
-        targets.getOrPut(source, ::ArrayList).add(target)
+        if (source.name in smilAnimationElements) {
+            if (attribute == "href") {
+                // Target type is validated above; do not add an animation->target edge that would
+                // falsely flag `<rect id="r"><animate href="#r"/></rect>` as a DOM cycle.
+                continue
+            }
+            // Attach animated paint/effect url(#id) references to the animation's host target node so
+            // cycles like `<pattern id="p"><use href="#r"/></pattern><rect id="r"/><set href="#r" attributeName="fill" to="url(#p)"/>` are caught.
+            val animHost = source["href"]?.let(::svgHref)?.let(document.ids::get) ?: parentOf[source] ?: continue
+            targets.getOrPut(animHost, ::ArrayList).add(target)
+        } else {
+            targets.getOrPut(source, ::ArrayList).add(target)
+        }
     }
     val measured = HashMap<SvgNode, Pair<Int, Int>>()
     fun measure(node: SvgNode, remainingDepth: Int): Pair<Int, Int> {

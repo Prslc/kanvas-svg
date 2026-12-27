@@ -219,5 +219,75 @@ class SvgSmilAnimationTest {
             SvgFailureReason.InvalidInput,
             parseSvgDocumentResult(badExternalTarget, SvgParseOptions { input = SvgInput.Readme }).failureOrNull()?.reason,
         )
+
+        // 4. Readme blocks CSS backslash escapes (`\75rl(...)`), non-allowlisted CSS properties, and SMIL reference cycles,
+        // while allowing valid `<rect id="r"><animate href="#r"/></rect>` self-target children.
+        val cssEscapeAttack = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+                <rect width="20" height="20" fill="red">
+                    <set attributeName="filter" to="\75rl('data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22/>#f')" dur="1s"/>
+                </rect>
+            </svg>
+        """.trimIndent()
+        assertEquals(
+            SvgFailureReason.InvalidInput,
+            parseSvgDocumentResult(cssEscapeAttack, SvgParseOptions { input = SvgInput.Readme }).failureOrNull()?.reason,
+        )
+
+        val nonAllowlistedCssProp = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+                <rect width="20" height="20" fill="red">
+                    <set attributeName="offset-path" to="path('M 0 0 L 10 10')" dur="1s"/>
+                </rect>
+            </svg>
+        """.trimIndent()
+        assertEquals(
+            SvgFailureReason.InvalidInput,
+            parseSvgDocumentResult(nonAllowlistedCssProp, SvgParseOptions { input = SvgInput.Readme }).failureOrNull()?.reason,
+        )
+
+        val cyclicSmilPaint = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="20" height="20">
+                <defs><pattern id="p" width="10" height="10"><use href="#r"/></pattern></defs>
+                <rect id="r" width="10" height="10"/>
+                <set href="#r" attributeName="fill" to="url(#p)" dur="1s"/>
+            </svg>
+        """.trimIndent()
+        assertEquals(
+            SvgFailureReason.InvalidInput,
+            parseSvgDocumentResult(cyclicSmilPaint, SvgParseOptions { input = SvgInput.Readme }).failureOrNull()?.reason,
+        )
+
+        val validSelfChild = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+                <rect id="box" x="0" y="0" width="10" height="20" fill="#ff0000">
+                    <animate href="#box" attributeName="x" from="0" to="20" dur="1s" fill="freeze"/>
+                </rect>
+            </svg>
+        """.trimIndent()
+        val selfDoc = assertNotNull(parseSvgDocument(validSelfChild, SvgParseOptions { input = SvgInput.Readme }))
+        val selfEnd = assertNotNull(selfDoc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 1000L })).bitmap.toPixelMap()
+        assertEquals(Color.Red, selfEnd[25, 10])
+    }
+
+    @Test
+    fun smilOpenEventEndAllowsIntervalToStartAndStopsOnEvent() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+                <rect id="btn" x="0" y="0" width="20" height="20" fill="#ff0000">
+                    <set attributeName="fill" to="#00ff00" begin="mouseover" end="mouseout"/>
+                </rect>
+            </svg>
+        """.trimIndent()))
+        val controller = SvgAnimationController(doc)
+        controller.advance(0L)
+        fun pixel() = assertNotNull(doc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+            .bitmap.toPixelMap()[10, 10]
+        assertEquals(Color.Red, pixel())
+        controller.pointerMove(10f, 10f)
+        assertEquals(Color.Green, pixel(), "begin=mouseover end=mouseout must start before mouseout fires")
+        controller.advance(200_000_000L)
+        controller.pointerExit()
+        assertEquals(Color.Red, pixel(), "mouseout must end the active <set> interval")
     }
 }

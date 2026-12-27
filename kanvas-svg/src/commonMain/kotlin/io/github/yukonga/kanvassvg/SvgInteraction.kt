@@ -180,69 +180,146 @@ internal fun startCssTransitions(
     fun visit(node: SvgNode) {
         if (node.name == "#text") return
         val next = after(node)
+        if (next["display"] == "none") {
+            byKey.keys.removeAll { it.first === node }
+            // Do not keep transitions inside a display: none subtree either.
+            fun clearSubtree(n: SvgNode) {
+                for (c in n.children) {
+                    if (c.name != "#text") {
+                        byKey.keys.removeAll { it.first === c }
+                        clearSubtree(c)
+                    }
+                }
+            }
+            clearSubtree(node)
+            return
+        }
         val properties = next["transition-property"]?.let(::splitTopLevelCommaList)
-        if (properties != null && !(properties.size == 1 && properties[0].equals("none", true))) {
-            val previous = before(node)
+        if (properties == null || (properties.size == 1 && properties[0].equals("none", true))) {
+            byKey.keys.removeAll { it.first === node }
+        } else {
             fun list(property: String) = next[property]?.let(::splitTopLevelCommaList)
                 ?: listOf(requireNotNull(cssTransitionDefaults[property]))
             val durations = list("transition-duration")
             val delays = list("transition-delay")
             val timings = list("transition-timing-function")
-            val fontSize = svgLength(next["font-size"], 16f, 16f)
-            // CSS Transitions 1 §2.1: the last matching entry wins for a property listed more than once.
-            val candidates = LinkedHashMap<String, Int>()
-            for ((index, raw) in properties.withIndex()) {
-                val name = raw.trim().lowercase()
-                if (name == "all") {
-                    for (property in transitionCandidates(previous, next)) candidates[property] = index
-                } else if (name !in nonTransitionableProperties) {
-                    candidates[name] = index
-                }
+
+            // Fast path: check if any layer has combined duration (max(duration, 0) + delay) > 0 before resolving `before`.
+            val maxDelayMillis = 86_400_000L * 365L // 1 year cap prevents wallMillis + delay Long overflow
+            fun layerTiming(index: Int): Triple<Long, Long, CssTimingFunction> {
+                val durSec = parseCssTimeSeconds(durations[index % durations.size], false) ?: 0.0
+                val delaySec = parseCssTimeSeconds(delays[index % delays.size], true) ?: 0.0
+                val dur = (durSec * 1000.0).coerceIn(0.0, maxDelayMillis.toDouble()).toLong()
+                val del = (delaySec * 1000.0).coerceIn(-maxDelayMillis.toDouble(), maxDelayMillis.toDouble()).toLong()
+                val tim = parseCssTimingFunction(timings[index % timings.size]) ?: CssTimingFunction.Ease
+                return Triple(dur, del, tim)
             }
-            for ((property, index) in candidates) {
-                if (byKey.size >= maxRecords) break
-                val key = node to property
-                val existing = byKey[key]
-                val current = existing?.sample(wallMillis, fontSize, viewport) ?: previous[property] ?: continue
-                val target = next[property] ?: continue
-                if (existing != null && existing.to == target) continue
-                if (current == target) {
-                    byKey.remove(key)
-                    continue
+
+            val hasPositiveLayer = properties.indices.any { idx ->
+                val (dur, del, _) = layerTiming(idx)
+                dur + del > 0L
+            }
+            if (!hasPositiveLayer) {
+                byKey.keys.removeAll { it.first === node }
+            } else {
+                val previous = before(node)
+                val fontSize = svgLength(next["font-size"], 16f, 16f)
+                // CSS Transitions 1 §2.1: the last matching entry wins for a property listed more than once.
+                val candidates = LinkedHashMap<String, Int>()
+                for ((index, raw) in properties.withIndex()) {
+                    val name = raw.trim().lowercase()
+                    if (name == "all") {
+                        for (property in transitionCandidates(previous, next)) candidates[property] = index
+                    } else if (name !in nonTransitionableProperties) {
+                        candidates[name] = index
+                    }
                 }
-                // Only interpolable values transition; a discrete value would jump at the midpoint.
-                val midpoint = interpolateCssPropertyValue(property, current, target, 0.5, fontSize, viewport)
-                if (midpoint == current || midpoint == target) {
-                    byKey.remove(key)
-                    continue
+                // Cancel running transitions on properties no longer listed in `transition-property`.
+                byKey.keys.removeAll { (n, prop) -> n === node && prop !in candidates }
+                for ((property, index) in candidates) {
+                    if (byKey.size >= maxRecords) break
+                    val key = node to property
+                    val (rawDuration, rawDelay, timing) = layerTiming(index)
+                    // CSS Transitions 1 §3: combined duration = max(duration, 0s) + delay.
+                    if (rawDuration + rawDelay <= 0L) {
+                        byKey.remove(key)
+                        continue
+                    }
+                    val existing = byKey[key]
+                    val current = existing?.sample(wallMillis, fontSize, viewport)
+                        ?: previous[property]
+                        ?: defaultTransitionEndpoint(property)
+                        ?: continue
+                    val target = next[property] ?: defaultTransitionEndpoint(property) ?: continue
+                    if (existing != null && areCssTransitionValuesEquivalent(property, existing.to, target, fontSize, viewport)) continue
+                    if (areCssTransitionValuesEquivalent(property, current, target, fontSize, viewport)) {
+                        byKey.remove(key)
+                        continue
+                    }
+                    // Only interpolable values transition; discrete properties return null.
+                    if (interpolateCssPropertyValueOrNull(property, current, target, 0.5, fontSize, viewport) == null) {
+                        byKey.remove(key)
+                        continue
+                    }
+                    var duration = rawDuration
+                    var delay = rawDelay
+                    var reversingStart = current
+                    var shortening = 1.0
+                    // CSS Transitions 1 §3.1: reversing an interrupted transition shortens it proportionally.
+                    if (existing != null && areCssTransitionValuesEquivalent(property, target, existing.reversingStart, fontSize, viewport)) {
+                        val portion = existing.timing.evaluate(existing.progress(wallMillis))
+                        shortening = kotlin.math.abs(
+                            portion * existing.reversingShorteningFactor + (1.0 - existing.reversingShorteningFactor),
+                        ).coerceIn(0.0, 1.0)
+                        duration = (duration * shortening).toLong()
+                        if (delay < 0L) delay = (delay * shortening).toLong()
+                        reversingStart = existing.to
+                    }
+                    if (duration + delay <= 0L) {
+                        byKey.remove(key)
+                        continue
+                    }
+                    byKey[key] = CssTransitionRecord(
+                        node, property, current, target, wallMillis + delay, duration, timing, reversingStart, shortening,
+                    )
                 }
-                var duration = ((parseCssTimeSeconds(durations[index % durations.size], false) ?: 0.0) * 1000.0).toLong()
-                var delay = ((parseCssTimeSeconds(delays[index % delays.size], true) ?: 0.0) * 1000.0).toLong()
-                val timing = parseCssTimingFunction(timings[index % timings.size]) ?: CssTimingFunction.Ease
-                if (duration + delay.coerceAtMost(0L) <= 0L) {
-                    byKey.remove(key)
-                    continue
-                }
-                var reversingStart = current
-                var shortening = 1.0
-                // CSS Transitions 1 §3.1: reversing an interrupted transition shortens it proportionally.
-                if (existing != null && target == existing.reversingStart) {
-                    val portion = existing.timing.evaluate(existing.progress(wallMillis))
-                    shortening = (portion * existing.reversingShorteningFactor + (1.0 - existing.reversingShorteningFactor))
-                        .coerceIn(0.0, 1.0)
-                    duration = (duration * shortening).toLong()
-                    if (delay < 0L) delay = (delay * shortening).toLong()
-                    reversingStart = existing.to
-                }
-                byKey[key] = CssTransitionRecord(
-                    node, property, current, target, wallMillis + delay, duration, timing, reversingStart, shortening,
-                )
             }
         }
         for (child in node.children) visit(child)
     }
     visit(root)
     return byKey.values.toList()
+}
+
+private fun defaultTransitionEndpoint(property: String): String? = when (property) {
+    "rx", "ry" -> "0px"
+    "transform-origin" -> "0px 0px"
+    else -> null
+}
+
+private fun areCssTransitionValuesEquivalent(
+    property: String,
+    a: String,
+    b: String,
+    fontSize: Float,
+    viewport: SvgViewport?,
+): Boolean {
+    val ta = a.trim()
+    val tb = b.trim()
+    if (ta == tb) return true
+    if (property == "visibility") return ta.equals(tb, ignoreCase = true)
+    if (property in setOf("fill", "stroke", "color", "stop-color", "flood-color", "lighting-color")) {
+        val ca = svgColor(ta)
+        val cb = svgColor(tb)
+        if (ca != null && cb != null) return ca == cb
+    }
+    // Check identical absolute/px lengths (e.g. "0" vs "0px")
+    if ('%' !in ta && '%' !in tb) {
+        val la = svgLength(ta, 0f, Float.NaN, fontSize, viewport)
+        val lb = svgLength(tb, 0f, Float.NaN, fontSize, viewport)
+        if (la.isFinite() && lb.isFinite()) return kotlin.math.abs(la - lb) < 1e-5f
+    }
+    return false
 }
 
 private fun transitionCandidates(before: SvgStyle, after: SvgStyle): List<String> =

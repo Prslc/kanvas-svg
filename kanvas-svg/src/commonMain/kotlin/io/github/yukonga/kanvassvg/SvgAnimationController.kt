@@ -161,9 +161,12 @@ public class SvgAnimationController(
         wallNanosRemainder = totalWallNanos % 1_000_000L
         var stateChanged = false
         if (transitions.isNotEmpty()) {
-            // Running transitions sample the interaction clock stored in the snapshot.
+            // Running transitions sample the interaction clock stored in the snapshot;
+            // prune each expired transition immediately so it stops overriding !important/animations.
             stateChanged = true
-            if (transitions.all { it.endMillis() <= wallMillis }) transitions = emptyList()
+            if (transitions.any { it.endMillis() <= wallMillis }) {
+                transitions = transitions.filter { it.endMillis() > wallMillis }
+            }
         }
         if (isPlaying && speed > 0f) {
             timelineRemainderMillis += (deltaNanos / 1_000_000.0) * speed

@@ -26,22 +26,34 @@ internal val smilActiveAnimationElements = setOf(
     "set",
 )
 
-private val readmeDisallowedAnimatedAttributes = setOf(
-    "href",
-    "xlink:href",
-    "style",
-    "xml:base",
-    "src",
-    "requiredextensions",
-    "requiredfeatures",
-    "requiredformats",
-    "requiredfonts",
-    "systemlanguage",
+// Strict allowlist of SVG attributes permitted as SMIL `attributeName` targets in `SvgInput.Readme`.
+private val readmeAllowedAnimatedAttributes = setOf(
+    // Geometry & viewport
+    "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry",
+    "x1", "y1", "x2", "y2", "d", "points", "viewbox", "preserveaspectratio", "pathlength",
+    // Transform
+    "transform", "gradienttransform", "patterntransform",
+    // Paint, stroke, opacity & visibility
+    "fill", "fill-opacity", "fill-rule",
+    "stroke", "stroke-opacity", "stroke-width", "stroke-linecap", "stroke-linejoin",
+    "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset",
+    "color", "opacity", "visibility", "display", "paint-order", "vector-effect",
+    "clip-path", "clip-rule", "mask", "filter", "mix-blend-mode", "isolation",
+    // Gradients & patterns
+    "offset", "stop-color", "stop-opacity", "fx", "fy", "fr",
+    // Text
+    "dx", "dy", "rotate", "font-size", "font-weight", "font-style",
+    "letter-spacing", "word-spacing", "text-anchor", "dominant-baseline", "baseline-shift",
+    // Safe Readme filter primitives
+    "stddeviation", "flood-color", "flood-opacity", "values", "k1", "k2", "k3", "k4", "result",
 )
+
+private val readmeUrlBearingAttributes = setOf("fill", "stroke", "clip-path", "mask", "filter")
 
 private const val MAX_SMIL_ANIMATIONS = 1_024
 private const val MAX_SMIL_VALUES = 256
 private const val MAX_SMIL_INTERVALS_PER_ANIMATION = 128
+private const val MAX_SMIL_INSTANCE_TIMES = 256
 private const val MAX_SMIL_TIMING_TOKENS = 64
 private const val MAX_SMIL_SYNCBASE_PASSES = 16
 
@@ -191,7 +203,7 @@ internal fun validateReadmeSmilElement(
         val attrName = attributes["attributeName"]?.trim()
         require(!attrName.isNullOrEmpty()) { "Readme SMIL <$name> requires attributeName" }
         val lower = attrName.lowercase()
-        require(!lower.startsWith("on") && lower !in readmeDisallowedAnimatedAttributes) {
+        require(lower in readmeAllowedAnimatedAttributes) {
             "Readme SMIL forbids animating '$attrName'"
         }
         if (name == "animateTransform") {
@@ -201,12 +213,14 @@ internal fun validateReadmeSmilElement(
         }
     }
 
-    // Inspect animated value attributes (`from`, `to`, `by`, `values`) to ensure no external url(...) is injected.
+    // Inspect animated value attributes (`from`, `to`, `by`, `values`) to block CSS backslash escapes
+    // (such as `\75rl(...)`) and ensure only local `#id` references on safe paint/effect properties.
     for (valueKey in listOf("from", "to", "by", "values")) {
         val raw = attributes[valueKey] ?: continue
+        require('\\' !in raw) { "Readme SMIL value forbids backslash escapes" }
         if (!raw.contains("url(", ignoreCase = true)) continue
         val attrLower = attributes["attributeName"]?.trim()?.lowercase().orEmpty()
-        require(attrLower in setOf("fill", "stroke", "clip-path", "mask", "filter")) {
+        require(attrLower in readmeUrlBearingAttributes) {
             "Readme SMIL url() only allowed on paint/effect properties"
         }
         val items = if (valueKey == "values") splitSmilSemicolonList(raw) else listOf(raw.trim())
@@ -287,7 +301,7 @@ private fun parseSmilAnimationNode(
         val rawAttr = node["attributeName"]?.trim()?.takeIf(String::isNotEmpty) ?: return null
         val lower = rawAttr.lowercase()
         if (lower.startsWith("on")) return null
-        if (readme && lower in readmeDisallowedAnimatedAttributes) return null
+        if (readme && lower !in readmeAllowedAnimatedAttributes) return null
         if (tag == "animateTransform" &&
             lower != "transform" && lower != "gradienttransform" && lower != "patterntransform"
         ) {
@@ -696,7 +710,11 @@ private fun computePlanFiniteDurationMillis(specs: List<SmilAnimationSpec>): Lon
         }
         if (spec.beginSpecs.any { it is SmilTimeSpec.Event }) return null
     }
-    val intervalsBySpec = resolveSmilIntervals(specs, horizonSeconds = 86_400.0, events = emptyList())
+    var remainingBudget = SVG_MAX_WORK * 4
+    val intervalsBySpec = resolveSmilIntervals(specs, horizonSeconds = 86_400.0, events = emptyList()) { work ->
+        remainingBudget -= work
+        require(remainingBudget >= 0) { "SVG SMIL timeline resolution exceeds limits" }
+    }
     var maxEnd = 0.0
     var hasAnyInterval = false
     for (spec in specs) {
@@ -716,7 +734,11 @@ internal fun smilActiveUntilMillis(plan: SmilDocumentPlan, events: List<SmilEven
     if (!plan.isAnimated) return 0L
     val horizon = (events.maxOfOrNull { it.timestampSeconds } ?: 0.0) + 86_400.0
     var end = 0.0
-    for (intervals in resolveSmilIntervals(plan.specs, horizon, events)) {
+    var remainingBudget = SVG_MAX_WORK * 4
+    for (intervals in resolveSmilIntervals(plan.specs, horizon, events) { work ->
+        remainingBudget -= work
+        require(remainingBudget >= 0) { "SVG SMIL timeline resolution exceeds limits" }
+    }) {
         for (interval in intervals) {
             if (!interval.end.isFinite()) return null
             end = maxOf(end, interval.end)
@@ -729,6 +751,7 @@ private fun resolveSmilIntervals(
     specs: List<SmilAnimationSpec>,
     horizonSeconds: Double,
     events: List<SmilEventTrigger>,
+    chargeWork: (Int) -> Unit = {},
 ): Array<List<SmilInterval>> {
     val byId = HashMap<String, SmilAnimationSpec>()
     for (spec in specs) {
@@ -743,7 +766,8 @@ private fun resolveSmilIntervals(
     for (pass in 0 until maxPasses) {
         var changed = false
         for (spec in specs) {
-            val next = buildIntervalsForSpec(spec, byId, current, horizonSeconds, events)
+            chargeWork(1)
+            val next = buildIntervalsForSpec(spec, byId, current, horizonSeconds, events, chargeWork)
             if (next != current[spec.index]) {
                 current[spec.index] = next
                 changed = true
@@ -760,11 +784,12 @@ private fun buildIntervalsForSpec(
     resolved: Array<List<SmilInterval>>,
     horizonSeconds: Double,
     events: List<SmilEventTrigger>,
+    chargeWork: (Int) -> Unit,
 ): List<SmilInterval> {
-    val beginTimes = collectInstanceTimes(spec, spec.beginSpecs, byId, resolved, events)
+    val beginTimes = collectInstanceTimes(spec, spec.beginSpecs, byId, resolved, events, chargeWork)
     if (beginTimes.isEmpty()) return emptyList()
     val endTimes = if (spec.endSpecs.isEmpty()) emptyList()
-        else collectInstanceTimes(spec, spec.endSpecs, byId, resolved, events)
+        else collectInstanceTimes(spec, spec.endSpecs, byId, resolved, events, chargeWork)
 
     val simpleDur = when (val d = spec.dur) {
         is SmilDuration.Finite -> d.seconds
@@ -786,11 +811,19 @@ private fun buildIntervalsForSpec(
         active
     }
 
+    // SMIL 3.0 §5.4.3: an unresolved event, syncbase, repeat, or `indefinite` end spec leaves the end
+    // constraint open until an instance time occurs, allowing the interval to run up to its active duration.
+    val allowsOpenEnd = spec.endSpecs.any {
+        it is SmilTimeSpec.Indefinite || it is SmilTimeSpec.Event || it is SmilTimeSpec.Syncbase || it is SmilTimeSpec.Repeat
+    }
+
     val result = ArrayList<SmilInterval>()
     var previousIntervalEnd = Double.NEGATIVE_INFINITY
     var hasStartedOnce = false
+    var endIdx = 0
 
     for (b in beginTimes) {
+        chargeWork(1)
         if (result.size >= MAX_SMIL_INTERVALS_PER_ANIMATION) break
         if (b > horizonSeconds + 1e-9 && result.isNotEmpty()) break
         if (spec.restart == SmilRestartMode.Never && hasStartedOnce) break
@@ -798,16 +831,16 @@ private fun buildIntervalsForSpec(
 
         var activeEnd = if (naturalRepeatActiveDur.isFinite()) b + naturalRepeatActiveDur else Double.POSITIVE_INFINITY
         if (spec.endSpecs.isNotEmpty()) {
-            val matchingEnd = endTimes.firstOrNull { it >= b }
+            while (endIdx < endTimes.size && endTimes[endIdx] < b) endIdx++
+            val matchingEnd = if (endIdx < endTimes.size) endTimes[endIdx] else null
             if (matchingEnd == null) {
-                // SMIL 3.0: if an `end` attribute is specified and no end instance time >= begin exists
-                // (unless Indefinite is explicitly in endSpecs), no valid interval is formed.
-                if (spec.endSpecs.none { it is SmilTimeSpec.Indefinite }) continue
+                if (!allowsOpenEnd) continue
             } else {
                 activeEnd = minOf(activeEnd, matchingEnd)
             }
         }
         var activeDur = activeEnd - b
+        if (!activeDur.isFinite() && activeDur.isNaN()) continue
         if (activeDur < spec.minSeconds) activeDur = spec.minSeconds
         if (spec.maxSeconds != null && activeDur > spec.maxSeconds) activeDur = spec.maxSeconds
         activeEnd = if (activeDur.isFinite()) b + activeDur else Double.POSITIVE_INFINITY
@@ -833,26 +866,35 @@ private fun collectInstanceTimes(
     byId: Map<String, SmilAnimationSpec>,
     resolved: Array<List<SmilInterval>>,
     events: List<SmilEventTrigger>,
+    chargeWork: (Int) -> Unit,
 ): List<Double> {
-    val times = ArrayList<Double>(timeSpecs.size * 2)
-    for (ts in timeSpecs) {
+    val times = ArrayList<Double>(minOf(timeSpecs.size * 2, MAX_SMIL_INSTANCE_TIMES))
+    fun addTime(t: Double): Boolean {
+        if (!t.isFinite()) return true
+        times.add(t)
+        return times.size < MAX_SMIL_INSTANCE_TIMES
+    }
+    outer@ for (ts in timeSpecs) {
+        chargeWork(1)
         when (ts) {
-            is SmilTimeSpec.Offset -> if (ts.seconds.isFinite()) times.add(ts.seconds)
+            is SmilTimeSpec.Offset -> if (!addTime(ts.seconds)) break@outer
             SmilTimeSpec.Indefinite -> Unit
             is SmilTimeSpec.Syncbase -> {
                 val dep = byId[ts.targetId] ?: continue
                 for (interval in resolved[dep.index]) {
+                    chargeWork(1)
                     val base = if (ts.onEnd) interval.end else interval.begin
-                    if (base.isFinite()) times.add(base + ts.offsetSeconds)
+                    if (base.isFinite() && !addTime(base + ts.offsetSeconds)) break@outer
                 }
             }
             is SmilTimeSpec.Repeat -> {
                 val dep = if (ts.targetId == null) owner else byId[ts.targetId] ?: continue
                 for (interval in resolved[dep.index]) {
+                    chargeWork(1)
                     if (!interval.simpleDur.isFinite() || interval.simpleDur <= 0.0) continue
                     val repeatTime = interval.begin + interval.simpleDur * ts.repeatIndex
-                    if (repeatTime <= interval.end + 1e-9) {
-                        times.add(repeatTime + ts.offsetSeconds)
+                    if (repeatTime < interval.end - 1e-9) {
+                        if (!addTime(repeatTime + ts.offsetSeconds)) break@outer
                     }
                 }
             }
@@ -865,7 +907,8 @@ private fun collectInstanceTimes(
                         ev.targetNode === owner.target || (owner.target["id"] != null && ev.targetId == owner.target["id"])
                     }
                     if (matchesTarget) {
-                        times.add(ev.timestampSeconds + ts.offsetSeconds)
+                        chargeWork(1)
+                        if (!addTime(ev.timestampSeconds + ts.offsetSeconds)) break@outer
                     }
                 }
             }
@@ -904,7 +947,7 @@ internal fun evaluateSmilAnimations(
     val t = (sampleTimeMillis.coerceAtLeast(0L)).toDouble() / 1000.0
     chargeWork(plan.specs.size)
 
-    val intervalsBySpec = resolveSmilIntervals(plan.specs, horizonSeconds = t + 1.0, events = events)
+    val intervalsBySpec = resolveSmilIntervals(plan.specs, horizonSeconds = t + 1.0, events = events, chargeWork = chargeWork)
 
     // Determine active or frozen state for each animation at time t.
     val activeStates = ArrayList<ActiveSampleState>(plan.specs.size)

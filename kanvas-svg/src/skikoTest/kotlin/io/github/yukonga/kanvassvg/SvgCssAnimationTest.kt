@@ -133,4 +133,25 @@ class SvgCssAnimationTest {
         assertEquals(0L, doc.animationDurationMillis)
         assertEquals(Color.Red, doc.pixels(500L)[5, 5])
     }
+
+    @Test
+    fun zeroDurationInfiniteForwardsAndReverseStepsDoNotCrashOrInvertBeforeFlag() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="20">
+                <style>
+                    @keyframes tint { from { fill: #ff0000; } to { fill: #0000ff; } }
+                    @keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+                    #zero { animation: tint 0s infinite forwards; }
+                    #rev { animation: fade 1s steps(2, jump-end) reverse; }
+                </style>
+                <rect id="zero" x="0" y="0" width="20" height="20"/>
+                <rect id="rev" x="20" y="0" width="20" height="20" fill="#ff0000"/>
+            </svg>
+        """.trimIndent()))
+        // 0s infinite forwards must not throw NaN rounding exception and settles at `to` (#0000ff).
+        assertEquals(Color.Blue, doc.pixels(100L)[10, 10])
+        // Active phase reverse steps(2, jump-end): at t=0s directedProgress=1.0 -> opacity=1.0; at t=500ms directedProgress=0.5 -> opacity=0.5.
+        assertEquals(1f, doc.pixels(0L)[30, 10].alpha)
+        assertTrue(doc.pixels(500L)[30, 10].alpha in 0.45f..0.55f)
+    }
 }

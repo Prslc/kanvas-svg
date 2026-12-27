@@ -399,6 +399,7 @@ internal fun evaluateElementCssAnimations(
     sampleTimeMillis: Long,
     fontSize: Float,
     viewport: SvgViewport?,
+    chargeWork: (Int) -> Unit = {},
 ): Map<String, String> {
     if (keyframesRegistry.isEmpty()) return emptyMap()
     val namesRaw = baseLookup("animation-name") ?: return emptyMap()
@@ -421,6 +422,7 @@ internal fun evaluateElementCssAnimations(
     val overrides = LinkedHashMap<String, String>()
 
     for ((i, rawName) in names.withIndex()) {
+        chargeWork(1)
         val kfName = validCssKeyframeName(rawName) ?: continue
         val rule = keyframesRegistry[kfName] ?: continue
         if (rule.animatedProperties.isEmpty()) continue
@@ -441,7 +443,8 @@ internal fun evaluateElementCssAnimations(
         val activeDur = if (!iterCount.isFinite()) {
             if (durSec == 0.0) 0.0 else Double.POSITIVE_INFINITY
         } else {
-            durSec * iterCount
+            val product = durSec * iterCount
+            if (product.isFinite()) product else Double.POSITIVE_INFINITY
         }
 
         val fillsBackwards = fillMode == "backwards" || fillMode == "both"
@@ -449,23 +452,43 @@ internal fun evaluateElementCssAnimations(
 
         var currentIteration: Double
         val rawSimpleProgress: Double
-        var beforeFlag = false
+        var inBeforePhase = false
+        var inAfterPhase = false
 
         if (elapsed < 0.0) {
             if (!fillsBackwards) continue
-            beforeFlag = true
+            inBeforePhase = true
             currentIteration = 0.0
             rawSimpleProgress = 0.0
-        } else if (elapsed >= activeDur && (activeDur.isFinite())) {
+        } else if (elapsed >= activeDur && activeDur.isFinite()) {
             if (!fillsForwards) continue
+            inAfterPhase = true
             if (iterCount == 0.0) {
                 currentIteration = 0.0
                 rawSimpleProgress = 0.0
+            } else if (!iterCount.isFinite()) {
+                // `dur == 0s` with `infinite` iterations: ends at iteration progress 1.0 with finite parity.
+                currentIteration = 0.0
+                rawSimpleProgress = 1.0
             } else if (durSec == 0.0) {
-                currentIteration = floor(iterCount).coerceAtLeast(0.0)
-                val frac = iterCount - floor(iterCount)
-                rawSimpleProgress = if (frac == 0.0 && iterCount >= 1.0) 1.0 else frac
-                if (rawSimpleProgress == 1.0 && currentIteration >= 1.0) currentIteration -= 1.0
+                if (iterCount >= 9e15) {
+                    currentIteration = 0.0
+                    rawSimpleProgress = 1.0
+                } else {
+                    val whole = floor(iterCount)
+                    val frac = iterCount - whole
+                    if (frac == 0.0 && iterCount >= 1.0) {
+                        currentIteration = (whole - 1.0).coerceAtLeast(0.0)
+                        rawSimpleProgress = 1.0
+                    } else {
+                        currentIteration = whole.coerceAtLeast(0.0)
+                        rawSimpleProgress = frac.coerceIn(0.0, 1.0)
+                    }
+                }
+            } else if (iterCount >= 9e15) {
+                // IEEE-754 doubles >= 2^53 are always exact integers.
+                currentIteration = iterCount - 1.0
+                rawSimpleProgress = 1.0
             } else {
                 val exactInt = abs(iterCount - iterCount.roundToLong().toDouble()) < 1e-7
                 if (exactInt && iterCount >= 1.0) {
@@ -478,11 +501,17 @@ internal fun evaluateElementCssAnimations(
             }
         } else {
             // In active phase: 0 <= elapsed < activeDur (with durSec > 0)
-            currentIteration = floor(elapsed / durSec)
-            rawSimpleProgress = ((elapsed - currentIteration * durSec) / durSec).coerceIn(0.0, 1.0)
+            val ratio = elapsed / durSec
+            if (!ratio.isFinite()) {
+                currentIteration = 0.0
+                rawSimpleProgress = 0.0
+            } else {
+                currentIteration = floor(ratio)
+                rawSimpleProgress = (ratio - currentIteration).coerceIn(0.0, 1.0)
+            }
         }
 
-        val isEvenIteration = (currentIteration.toLong() % 2L) == 0L
+        val isEvenIteration = !currentIteration.isFinite() || floor(currentIteration % 2.0) == 0.0
         val reverseThisIteration = when (direction) {
             "reverse" -> true
             "alternate" -> !isEvenIteration
@@ -490,18 +519,22 @@ internal fun evaluateElementCssAnimations(
             else -> false
         }
         val directedProgress = if (reverseThisIteration) 1.0 - rawSimpleProgress else rawSimpleProgress
+        // Web Animations 1 §3.5.5: before flag is set only in (before && !reverse) or (after && reverse).
+        val stepBeforeFlag = (inBeforePhase && !reverseThisIteration) || (inAfterPhase && reverseThisIteration)
 
         for (prop in rule.animatedProperties) {
+            chargeWork(1 + rule.stops.size)
             val baseVal = overrides[prop] ?: baseLookup(prop) ?: ""
             sampleCssKeyframeProperty(
                 prop = prop,
                 stops = rule.stops,
                 progress = directedProgress,
-                beforeFlag = if (reverseThisIteration) !beforeFlag else beforeFlag,
+                beforeFlag = stepBeforeFlag,
                 defaultTiming = defaultTiming,
                 baseValue = baseVal,
                 fontSize = fontSize,
                 viewport = viewport,
+                chargeWork = chargeWork,
             )?.let { sampled ->
                 overrides[prop] = sampled
             }
@@ -526,6 +559,7 @@ private fun sampleCssKeyframeProperty(
     baseValue: String,
     fontSize: Float,
     viewport: SvgViewport?,
+    chargeWork: (Int) -> Unit = {},
 ): String? {
     val propStops = ArrayList<ResolvedPropStop>(stops.size + 2)
     for (stop in stops) {
@@ -544,13 +578,13 @@ private fun sampleCssKeyframeProperty(
     val p = progress.coerceIn(0.0, 1.0)
     if (p <= 0.0) {
         val eased0 = propStops[0].timing.evaluate(0.0, beforeFlag)
-        return interpolateCssPropertyValue(prop, propStops[0].value, propStops[1].value, eased0, fontSize, viewport)
+        return interpolateCssPropertyValue(prop, propStops[0].value, propStops[1].value, eased0, fontSize, viewport, chargeWork)
     }
     if (p >= 1.0) {
         val lastIdx = propStops.lastIndex
         val prevIdx = (lastIdx - 1).coerceAtLeast(0)
         val eased1 = propStops[prevIdx].timing.evaluate(1.0, beforeFlag)
-        return interpolateCssPropertyValue(prop, propStops[prevIdx].value, propStops[lastIdx].value, eased1, fontSize, viewport)
+        return interpolateCssPropertyValue(prop, propStops[prevIdx].value, propStops[lastIdx].value, eased1, fontSize, viewport, chargeWork)
     }
 
     var seg = 0
@@ -565,7 +599,7 @@ private fun sampleCssKeyframeProperty(
     val span = s1.offset - s0.offset
     val localT = if (span <= 0.0) 1.0 else ((p - s0.offset) / span).coerceIn(0.0, 1.0)
     val eased = s0.timing.evaluate(localT, beforeFlag)
-    return interpolateCssPropertyValue(prop, s0.value, s1.value, eased, fontSize, viewport)
+    return interpolateCssPropertyValue(prop, s0.value, s1.value, eased, fontSize, viewport, chargeWork)
 }
 
 internal fun interpolateCssPropertyValue(
@@ -575,7 +609,24 @@ internal fun interpolateCssPropertyValue(
     t: Double,
     fontSize: Float = 16f,
     viewport: SvgViewport? = null,
+    chargeWork: (Int) -> Unit = {},
 ): String {
+    val a = fromRaw.trim()
+    val b = toRaw.trim()
+    if (a == b) return a
+    return interpolateCssPropertyValueOrNull(prop, a, b, t, fontSize, viewport, chargeWork)
+        ?: if (t < 0.5) a else b
+}
+
+internal fun interpolateCssPropertyValueOrNull(
+    prop: String,
+    fromRaw: String,
+    toRaw: String,
+    t: Double,
+    fontSize: Float = 16f,
+    viewport: SvgViewport? = null,
+    chargeWork: (Int) -> Unit = {},
+): String? {
     val a = fromRaw.trim()
     val b = toRaw.trim()
     if (a == b) return a
@@ -619,10 +670,7 @@ internal fun interpolateCssPropertyValue(
     }
 
     // 6. Delegate to shared typed interpolation (lengths, percentages, calc, colors, path `d`, number lists)
-    interpolateSharedCssValue(prop, a, b, t, fontSize, viewport)?.let { return it }
-
-    // 7. Discrete fallback: CSS Animations / Web Animations flip at 50% (t < 0.5 -> a, t >= 0.5 -> b)
-    return if (t < 0.5) a else b
+    return interpolateSharedCssValue(prop, a, b, t, fontSize, viewport, chargeWork)
 }
 
 private val cssSingleQuantityRegex = Regex("^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)([a-zA-Z%]*)$")
@@ -634,11 +682,13 @@ private fun interpolateSharedCssValue(
     t: Double,
     fontSize: Float,
     viewport: SvgViewport?,
+    chargeWork: (Int) -> Unit = {},
 ): String? {
     // Path `d` (stored in SvgStyle already unwrapped from `path("...")` by validatedStyleDeclarations!)
     if (prop == "d") {
         val pa = unwrapCssPathIfNeeded(a)
         val pb = unwrapCssPathIfNeeded(b)
+        chargeWork(1 + (pa.length + pb.length) / 32)
         val morphed = interpolateSvgPathDataStrings(pa, pb, t) ?: return null
         return morphed
     }

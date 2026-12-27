@@ -179,4 +179,55 @@ class SvgInteractionTest {
         })).bitmap.toPixelMap()[10, 10]
         assertEquals(Color.Red, readmePixel)
     }
+
+    @Test
+    fun transitionsSupportVisibilityDelayCancellationAndPerPropertyExpiration() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="60" height="20">
+                <style>
+                    #vis { fill: #ff0000; visibility: visible; transition: visibility 1s linear; }
+                    #vis:hover { visibility: hidden; }
+                    #cancel { fill: #ff0000; transition: fill 2s linear; }
+                    #cancel:hover { fill: #0000ff; }
+                    #cancel:active { transition: none; fill: #00ff00; }
+                    #stagger { fill: #ff0000; opacity: 1; transition: fill 0.2s linear, opacity 1s linear; }
+                    #stagger:hover { fill: #0000ff; opacity: 0.5; }
+                    #stagger:active { fill: #00ff00 !important; transition-property: opacity; }
+                </style>
+                <rect id="vis" x="0" y="0" width="20" height="20"/>
+                <rect id="cancel" x="20" y="0" width="20" height="20"/>
+                <rect id="stagger" x="40" y="0" width="20" height="20"/>
+            </svg>
+        """.trimIndent()))
+        val controller = SvgAnimationController(doc)
+        controller.advance(0L)
+        fun pixel(x: Int) = assertNotNull(doc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
+            .bitmap.toPixelMap()[x, 10]
+
+        // 1. visibility transition stays visible throughout (0, 1) and hides at completion.
+        controller.pointerMove(10f, 10f)
+        assertTrue(controller.needsFrames, "visibility transition must run")
+        controller.advance(500_000_000L)
+        assertEquals(Color.Red, pixel(10), "visibility stays visible mid-transition")
+        controller.advance(1_100_000_000L)
+        assertEquals(Color.Transparent, pixel(10), "visibility hides after transition completes")
+
+        // 2. transition: none cancels running transition immediately.
+        controller.pointerMove(30f, 10f)
+        controller.advance(1_500_000_000L)
+        controller.pointerDown(30f, 10f)
+        assertEquals(Color.Green, pixel(30), "transition: none must cancel running fill transition")
+        controller.pointerUp(30f, 10f)
+
+        // 3. Staggered transition: expired 200ms fill is pruned immediately while 1s opacity continues.
+        controller.pointerMove(50f, 10f)
+        fun staggerTransitions() = controller.interactionState.transitions.filter { it.node["id"] == "stagger" }
+        assertEquals(2, staggerTransitions().size)
+        controller.advance(1_900_000_000L) // +400ms: fill (200ms) expired, opacity (1000ms) still running
+        assertEquals(1, staggerTransitions().size, "expired fill transition must be pruned while opacity runs")
+        assertEquals("opacity", staggerTransitions().single().property)
+        controller.pointerDown(50f, 10f)
+        val p = pixel(50)
+        assertTrue(p.green > 0.9f && p.red < 0.05f && p.blue < 0.05f && p.alpha in 0.7f..0.9f)
+    }
 }
