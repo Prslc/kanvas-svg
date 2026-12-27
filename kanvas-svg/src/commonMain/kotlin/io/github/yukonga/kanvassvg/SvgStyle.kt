@@ -13,6 +13,7 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 private val cssObjectStyles = mapOf("object-fit" to "fill", "object-position" to "50% 50%")
 
@@ -64,7 +65,7 @@ private val initialStyles = mapOf(
     "x" to "0", "y" to "0", "width" to "auto", "height" to "auto", "cx" to "0", "cy" to "0",
     "r" to "0", "rx" to null, "ry" to null, "x1" to "0", "y1" to "0", "x2" to "0", "y2" to "0",
     "d" to null, "points" to null,
-) + xhtmlInitialStyles + cssObjectStyles + maskBorderDefaults + cssMotionPathDefaults
+) + xhtmlInitialStyles + cssObjectStyles + maskBorderDefaults + cssMotionPathDefaults + cssAnimationDefaults
 
 private val nonInheritedStyles = setOf(
     "alignment-baseline", "baseline-shift", "clip", "clip-path", "display", "enable-background", "filter",
@@ -79,7 +80,7 @@ private val nonInheritedStyles = setOf(
     "transform-box", "transform-origin", "unicode-bidi", "vector-effect", "z-index",
     "viewport-fill", "viewport-fill-opacity",
     "x", "y", "width", "height", "cx", "cy", "r", "rx", "ry", "x1", "y1", "x2", "y2", "d", "points",
-) + (xhtmlInitialStyles.keys - setOf("border-collapse", "caption-side")) + cssObjectStyles.keys + maskBorderDefaults.keys + cssMotionPathDefaults.keys
+) + (xhtmlInitialStyles.keys - setOf("border-collapse", "caption-side")) + cssObjectStyles.keys + maskBorderDefaults.keys + cssMotionPathDefaults.keys + cssAnimationDefaults.keys
 
 internal class SvgReferenceOrigin(val document: SvgDocument?, val xmlBase: SvgXmlBase?, val stylesheetUri: String? = null)
 
@@ -142,7 +143,10 @@ internal class SvgStyles(
     private val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
     private val rootCssVariables: Map<String, String> = emptyMap(),
     private val smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty,
+    private val animationTimeMillis: Long = 0L,
 ) {
+    private val keyframes = HashMap<String, CssKeyframesRule>()
+    val hasCssAnimations: Boolean get() = keyframes.isNotEmpty()
     var sourceDocument: SvgDocument? = null
         private set
 
@@ -378,6 +382,14 @@ internal class SvgStyles(
             cursor.take()
             if (atRule) {
                 prelude.skipSpaceAndComments()
+                if ((name == "keyframes" || name == "-webkit-keyframes") && keyframes.size < MAX_CSS_KEYFRAMES_RULES) {
+                    spendSelectorWork(1 + body.length / 256)
+                    val keyframeName = withoutCssComments(raw.substring(prelude.position), separateTokens = true).trim()
+                    parseCssKeyframesRule(keyframeName, body) { block ->
+                        parseDeclarations(block, ::spendSelectorWork).map { it.property to it.value }
+                    }?.let { keyframes[it.name] = it }
+                    continue
+                }
                 if (prelude.ended) when (name) {
                     "font-face" -> if (cssFontFaces.size < SVG_MAX_WORK) {
                         parseSvgCssFontFace(withoutCssComments(body, separateTokens = true), href, origin)?.let(cssFontFaces::add)
@@ -696,7 +708,57 @@ internal class SvgStyles(
         }
         // SVG 2 §5.4.2 gives the instantiated symbol an overriding UA display of inline.
         if (node.name == "symbol" && shadow?.root === node) cascade.winners.remove("display")
+        val base = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
+        if (keyframes.isEmpty()) return base
+        val names = base["animation-name"]
+        if (names == null || names.equals("none", ignoreCase = true)) return base
+        // CSS Cascade 4 §6.1: the animation origin sits above normal author declarations and below !important ones.
+        val overrides = evaluateElementCssAnimations(
+            base::get, keyframes, animationTimeMillis, svgLength(base["font-size"], 16f, 16f), mediaViewport,
+        )
+        if (overrides.isEmpty()) return base
+        spendSelectorWork(overrides.size)
+        var animationOrder = 0
+        for ((property, value) in overrides) {
+            val specified = if (property == "d" && !value.startsWith("path(", ignoreCase = true)) "path(\"$value\")" else value
+            for (declaration in styleDeclarations(property, specified)) apply(declaration, CSS_ANIMATION_STYLE, animationOrder++)
+        }
         return computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase)
+    }
+
+    /** Returns `(animated, finiteEndMillis or null when infinite)` for CSS animations in the root document. */
+    fun cssAnimationSummary(): Pair<Boolean, Long?> {
+        if (keyframes.isEmpty()) return false to 0L
+        var animated = false
+        var endSeconds = 0.0
+        fun visit(node: SvgNode): Boolean {
+            if (node.name == "#text") return true
+            val style = resolve(node)
+            val names = style["animation-name"]?.takeUnless { it.equals("none", true) }?.let(::splitTopLevelCommaList)
+            if (names != null) {
+                fun list(property: String) = style[property]?.let(::splitTopLevelCommaList)
+                    ?: listOf(requireNotNull(cssAnimationDefaults[property]))
+                val durations = list("animation-duration")
+                val delays = list("animation-delay")
+                val counts = list("animation-iteration-count")
+                for ((index, raw) in names.withIndex()) {
+                    val rule = validCssKeyframeName(raw)?.let(keyframes::get) ?: continue
+                    if (rule.animatedProperties.isEmpty()) continue
+                    animated = true
+                    val duration = parseCssTimeSeconds(durations[index % durations.size], allowNegative = false) ?: 0.0
+                    val delay = parseCssTimeSeconds(delays[index % delays.size], allowNegative = true) ?: 0.0
+                    val count = counts[index % counts.size].trim().lowercase()
+                    val iterations = if (count == "infinite") Double.POSITIVE_INFINITY else cssNumericValue(count) ?: 1.0
+                    if (!iterations.isFinite() && duration > 0.0) return false
+                    val active = if (iterations.isFinite()) duration * iterations else 0.0
+                    endSeconds = maxOf(endSeconds, delay + active)
+                }
+            }
+            return node.children.all(::visit)
+        }
+        val finite = visit(root)
+        if (!animated) return false to 0L
+        return true to if (finite) (endSeconds * 1000.0).roundToLong().coerceAtLeast(0L) else null
     }
 
     private fun computedStyle(
@@ -1236,6 +1298,8 @@ private const val FIRST_CSS_LAYER = 2
 private const val UNLAYERED_STYLE = Int.MAX_VALUE - 4
 private const val INLINE_STYLE = Int.MAX_VALUE - 3
 private const val SMIL_ANIMATION_STYLE = Int.MAX_VALUE - 2
+private const val CSS_ANIMATION_STYLE = Int.MAX_VALUE - 1
+private const val MAX_CSS_KEYFRAMES_RULES = 256
 private const val IMPORTANT_STYLE = 2L * Int.MAX_VALUE
 private const val MAX_SELECTOR_NESTING = 48
 private val markerProperties = listOf("marker-start", "marker-mid", "marker-end")
@@ -1250,7 +1314,7 @@ private val clippedViewportElements = setOf("svg", "symbol", "image", "marker", 
 private val nthChildFormula = Regex("""([+-]?[0-9]*)n(?:[ \t\r\n\f]*([+-])[ \t\r\n\f]*([0-9]+))?""")
 private val cssInteger = Regex("[+-]?[0-9]+")
 private const val MAX_NESTED_SELECTOR_LENGTH = 4096
-private val cssOnlyTransformProperties = setOf("translate", "rotate", "scale") + cssMotionPathDefaults.keys
+private val cssOnlyTransformProperties = setOf("translate", "rotate", "scale") + cssMotionPathDefaults.keys + cssAnimationDefaults.keys
 private val fontRelativeDashLength = Regex("""(?<![^\s,])[^\s,]+(?:em|ex|ch|cap|ic|lh|rlh|rem|rex|rch|rcap|ric)(?![^\s,])""", RegexOption.IGNORE_CASE)
 private val importantSuffix = Regex("![ \\t\\r\\n\\u000c]*important\\s*$", RegexOption.IGNORE_CASE)
 private val cssWhitespace = Regex("[ \\t\\r\\n\\u000c]+")
@@ -1891,6 +1955,7 @@ private fun styleDeclarations(
         "text-decoration" -> decorationProperties
         "text-decoration-line" -> listOf("text-decoration")
         "offset" -> if (presentation) return emptyList() else cssMotionPathProperties
+        "animation" -> if (presentation) return emptyList() else cssAnimationProperties
         "pathLength" -> listOf("path-length")
         in xhtmlShorthands -> xhtmlShorthands.getValue(name)
         else -> {
@@ -1948,6 +2013,11 @@ private fun validatedStyleDeclarations(
             listOf(Declaration("path-length", value, important))
         } else emptyList()
         "text-decoration" -> return textDecorationDeclarations(value, important).orEmpty()
+        "animation" -> {
+            if (wide != null) return cssAnimationProperties.map { Declaration(it, wide, important) }
+            val expanded = parseCssAnimationShorthand(value) ?: return emptyList()
+            return cssAnimationProperties.map { Declaration(it, expanded.getValue(it), important) }
+        }
         "offset" -> {
             if (wide != null) return cssMotionPathProperties.map { Declaration(it, wide, important) }
             val expanded = parseCssOffsetShorthand(value) ?: return emptyList()
@@ -2321,6 +2391,7 @@ private fun validStyleValue(property: String, value: String, substituted: Boolea
         in maskProperties -> validSvgMaskValue(property, value)
         in maskBorderDefaults -> validSvgMaskBorderValue(property, value)
         in cssMotionPathDefaults -> validMotionPathProperty(property, value)
+        in cssAnimationDefaults -> validCssAnimationProperty(property, value)
         in opacityProperties -> cssFraction(value) != null
         in colorProperties, "text-decoration-color" -> svgColor(value) != null
         "text-decoration-style" -> svgTextDecorationStyle(keyword) != null

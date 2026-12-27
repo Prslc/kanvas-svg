@@ -52,8 +52,13 @@ private fun directDescriptiveText(root: SvgNode, tagName: String): String? {
 internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocumentMetrics {
     val node = document.root
     val parsedBox = node["viewBox"]?.let { svgViewBox(it, strictSyntax = input == SvgInput.Readme) }
+    val metricStyles = try {
+        SvgStyles(node, detachedSubtrees = document.detachedSubtrees)
+    } catch (_: IllegalArgumentException) {
+        null
+    }
     val style = try {
-        SvgStyles(node).resolve(node)
+        metricStyles?.resolve(node)
     } catch (_: IllegalArgumentException) {
         null
     }
@@ -71,6 +76,21 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
     }
     val elementIds = buildSet { addAll(document.ids.keys) }
     val smilPlan = document.smilPlan
+    val (cssAnimated, cssDuration) = try {
+        metricStyles?.cssAnimationSummary() ?: (false to 0L)
+    } catch (_: IllegalArgumentException) {
+        false to 0L
+    }
+    val durations = listOfNotNull(
+        smilPlan.takeIf { it.isAnimated }?.let { it.durationMillis ?: -1L },
+        if (cssAnimated) cssDuration ?: -1L else null,
+    )
+    // -1 marks an indefinite timeline, which makes the whole document indefinite.
+    val animationDuration = when {
+        durations.isEmpty() -> 0L
+        durations.any { it < 0L } -> null
+        else -> durations.max()
+    }
     return SvgDocumentMetrics(
         intrinsicWidth = intrinsicWidth,
         intrinsicHeight = intrinsicHeight,
@@ -80,8 +100,8 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
         svgVersion = node["version"]?.takeIf(String::isNotEmpty),
         viewIds = viewIds,
         elementIds = elementIds,
-        isAnimated = smilPlan.isAnimated,
-        animationDurationMillis = smilPlan.durationMillis,
+        isAnimated = smilPlan.isAnimated || cssAnimated,
+        animationDurationMillis = animationDuration,
     )
 }
 
@@ -562,7 +582,7 @@ private class SvgRenderer(
         } else SmilEvaluatedSample.Empty
         styles = SvgStyles(
             document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
-            ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample,
+            ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis,
         )
     }
 
@@ -664,7 +684,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -702,7 +722,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis,
                 )
             } else {
                 styles.updateViewport(viewport)
