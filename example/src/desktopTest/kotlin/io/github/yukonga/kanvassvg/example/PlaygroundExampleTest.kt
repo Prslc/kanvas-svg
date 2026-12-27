@@ -72,14 +72,24 @@ class PlaygroundExampleTest {
                 ),
             )
             assertNull(snapshot.failure, "Sample '${sample.id}' failed: ${snapshot.failure}")
-            val raster = assertNotNull(snapshot.raster, "Sample '${sample.id}' produced null raster")
-            assertTrue(raster.width > 0 && raster.height > 0, "Sample '${sample.id}' had non-positive layout size")
-            assertTrue(
-                raster.bitmap.width > 0 && raster.bitmap.height > 0,
-                "Sample '${sample.id}' had non-positive bitmap size",
-            )
             assertNotNull(snapshot.viewBox, "Sample '${sample.id}' should expose a valid viewBox")
-            assertTrue(hasVisiblePixels(raster.bitmap), "Sample '${sample.id}' rendered fully transparent")
+            if (snapshot.isDynamicDocument) {
+                assertEquals(
+                    RenderMode.GpuDirect,
+                    snapshot.renderMode,
+                    "Dynamic sample '${sample.id}' must lock to GPU Direct even when Raster is requested",
+                )
+                assertNull(snapshot.raster, "Dynamic sample '${sample.id}' should not allocate an offscreen raster bitmap")
+            } else {
+                assertEquals(RenderMode.Raster, snapshot.renderMode)
+                val raster = assertNotNull(snapshot.raster, "Sample '${sample.id}' produced null raster")
+                assertTrue(raster.width > 0 && raster.height > 0, "Sample '${sample.id}' had non-positive layout size")
+                assertTrue(
+                    raster.bitmap.width > 0 && raster.bitmap.height > 0,
+                    "Sample '${sample.id}' had non-positive bitmap size",
+                )
+                assertTrue(hasVisiblePixels(raster.bitmap), "Sample '${sample.id}' rendered fully transparent")
+            }
         }
     }
 

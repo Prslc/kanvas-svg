@@ -81,8 +81,6 @@ import androidx.compose.ui.unit.sp
 import io.github.yukonga.kanvassvg.SvgAnimationController
 import io.github.yukonga.kanvassvg.SvgResult
 import io.github.yukonga.kanvassvg.rememberSvgAnimationController
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.TextButton
@@ -260,7 +258,7 @@ internal fun PreviewScreen(
                                 RenderStatusCard(
                                     snapshot = snapshot,
                                     inputModeLabel = config.inputMode.name,
-                                    renderModeLabel = config.renderMode.label,
+                                    renderModeLabel = (snapshot?.renderMode ?: config.renderMode).label,
                                     directDrawMs = directDrawMs,
                                     directDrawReplayed = directDrawReplayed,
                                     directDrawFailure = directDrawFailure,
@@ -328,7 +326,7 @@ internal fun PreviewScreen(
                         RenderStatusCard(
                             snapshot = snapshot,
                             inputModeLabel = config.inputMode.name,
-                            renderModeLabel = config.renderMode.label,
+                            renderModeLabel = (snapshot?.renderMode ?: config.renderMode).label,
                             directDrawMs = directDrawMs,
                             directDrawReplayed = directDrawReplayed,
                             directDrawFailure = directDrawFailure,
@@ -531,27 +529,14 @@ private fun SvgHeroStageSection(
     }
     val stageBounds = remember { StageSvgBounds() }
     val effectiveFailure = snapshot?.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
-    var dynamicRaster by remember(snapshot) { mutableStateOf(snapshot?.raster) }
-    if (snapshot?.renderMode == RenderMode.Raster && isDynamic && renderOptions != null && controller != null) {
-        val revision = controller.revision
-        LaunchedEffect(doc, renderOptions, revision) {
-            val frameOptions = controller.renderOptions(renderOptions)
-            val updated = withContext(Dispatchers.Default) {
-                doc.render(frameOptions)
-            }
-            if (updated != null) dynamicRaster = updated
-        }
-    }
-    val activeRaster = if (isDynamic) dynamicRaster else snapshot?.raster
     val hasContent = snapshot != null && effectiveFailure == null && (
-        (snapshot.renderMode == RenderMode.Raster && activeRaster != null) ||
+        (snapshot.renderMode == RenderMode.Raster && snapshot.raster != null) ||
             (snapshot.renderMode == RenderMode.GpuDirect && doc != null && renderOptions != null)
         )
     val currentHasContent by rememberUpdatedState(hasContent)
     val currentOnDirectDrawMetrics by rememberUpdatedState(onDirectDrawMetrics)
     val stageTouchGuard = LocalStageTouchGuard.current
     val recordedDisplayListKeys = remember(doc) { LinkedHashSet<Any>() }
-    val localDensity = LocalDensity.current
 
     LaunchedEffect(sampleKey, zoomMode) {
         interactiveScale = 1f
@@ -688,7 +673,7 @@ private fun SvgHeroStageSection(
                 modifier = Modifier.fillMaxSize(),
             )
 
-            val raster = activeRaster
+            val raster = snapshot?.raster
             val directDoc = doc
             val directOptions = renderOptions
             when {
@@ -781,28 +766,6 @@ private fun SvgHeroStageSection(
                         scaleX = interactiveScale
                         scaleY = interactiveScale
                     }
-                    val updateRasterBounds = Modifier.onGloballyPositioned { coords ->
-                        val layoutW = raster.width.coerceAtLeast(1).toFloat()
-                        val layoutH = raster.height.coerceAtLeast(1).toFloat()
-                        val stageW = coords.size.width.toFloat()
-                        val stageH = coords.size.height.toFloat()
-                        val padPx = with(localDensity) { 16.dp.toPx() }
-                        val (baseW, baseH) = if (scaleFactor == null) {
-                            val availW = (stageW - padPx * 2f).coerceAtLeast(1f)
-                            val availH = (stageH - padPx * 2f).coerceAtLeast(1f)
-                            val fit = minOf(availW / layoutW, availH / layoutH)
-                            (layoutW * fit) to (layoutH * fit)
-                        } else {
-                            with(localDensity) { (layoutW * scaleFactor).dp.toPx() to (layoutH * scaleFactor).dp.toPx() }
-                        }
-                        stageBounds.left = (stageW - baseW) / 2f
-                        stageBounds.top = (stageH - baseH) / 2f
-                        stageBounds.drawnWidth = baseW
-                        stageBounds.drawnHeight = baseH
-                        stageBounds.layoutWidth = layoutW
-                        stageBounds.layoutHeight = layoutH
-                        stageBounds.valid = true
-                    }
                     if (scaleFactor == null) {
                         Image(
                             bitmap = raster.bitmap,
@@ -810,29 +773,21 @@ private fun SvgHeroStageSection(
                             contentScale = ContentScale.Fit,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .then(updateRasterBounds)
                                 .padding(16.dp)
                                 .then(transformModifier),
                         )
                     } else {
-                        Box(
+                        Image(
+                            bitmap = raster.bitmap,
+                            contentDescription = "Rendered SVG preview",
+                            contentScale = ContentScale.FillBounds,
                             modifier = Modifier
-                                .fillMaxSize()
-                                .then(updateRasterBounds),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Image(
-                                bitmap = raster.bitmap,
-                                contentDescription = "Rendered SVG preview",
-                                contentScale = ContentScale.FillBounds,
-                                modifier = Modifier
-                                    .requiredSize(
-                                        width = (raster.width * scaleFactor).dp,
-                                        height = (raster.height * scaleFactor).dp,
-                                    )
-                                    .then(transformModifier),
-                            )
-                        }
+                                .requiredSize(
+                                    width = (raster.width * scaleFactor).dp,
+                                    height = (raster.height * scaleFactor).dp,
+                                )
+                                .then(transformModifier),
+                        )
                     }
                 }
 
@@ -898,12 +853,14 @@ private fun SvgHeroStageSection(
             insideMargin = StageControlsPadding,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                StageControlRow(
-                    label = "Mode",
-                    options = renderModeLabels,
-                    selectedIndex = renderMode.ordinal,
-                    onSelect = { onRenderModeChange(RenderMode.entries[it]) },
-                )
+                if (!isDynamic) {
+                    StageControlRow(
+                        label = "Mode",
+                        options = renderModeLabels,
+                        selectedIndex = renderMode.ordinal,
+                        onSelect = { onRenderModeChange(RenderMode.entries[it]) },
+                    )
+                }
                 StageControlRow(
                     label = "Canvas",
                     options = backgroundLabels,

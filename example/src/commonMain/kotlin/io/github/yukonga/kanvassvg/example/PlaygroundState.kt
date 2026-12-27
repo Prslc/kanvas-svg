@@ -104,7 +104,10 @@ internal class PlaygroundRenderSnapshot(
     val parseDurationMs: Double,
     val renderDurationMs: Double,
     val reusedParsedDocument: Boolean,
-)
+) {
+    val isDynamicDocument: Boolean
+        get() = document?.let { it.isAnimated || it.isInteractive } == true
+}
 
 /**
  * Caches the most recent [ParsedSvgDocument] keyed by input bytes and [SvgInput] mode,
@@ -177,10 +180,12 @@ internal class PlaygroundRenderSession {
             }
         }
 
+        val isDynamic = document.isAnimated || document.isInteractive
+        val effectiveRenderMode = if (isDynamic) RenderMode.GpuDirect else config.renderMode
         val viewportResult = parseViewportInput(config.viewportWidthText, config.viewportHeightText)
         if (viewportResult is ViewportParseResult.Invalid) {
             return PlaygroundRenderSnapshot(
-                renderMode = config.renderMode,
+                renderMode = effectiveRenderMode,
                 sourceBytesCount = bytes.size,
                 intrinsicWidth = document.intrinsicWidth,
                 intrinsicHeight = document.intrinsicHeight,
@@ -209,14 +214,14 @@ internal class PlaygroundRenderSession {
             styleSheetLoader = exampleStyleSheetLoader
         }
 
-        if (config.renderMode == RenderMode.GpuDirect) {
+        if (effectiveRenderMode == RenderMode.GpuDirect) {
             val layoutW = explicitViewport?.width ?: kotlin.math.round(document.intrinsicWidth).toInt().coerceAtLeast(1)
             val layoutH = explicitViewport?.height ?: kotlin.math.round(document.intrinsicHeight).toInt().coerceAtLeast(1)
             if (explicitViewport != null &&
                 (explicitViewport.width > renderOptions.maxLayoutSide || explicitViewport.height > renderOptions.maxLayoutSide)
             ) {
                 return PlaygroundRenderSnapshot(
-                    renderMode = config.renderMode,
+                    renderMode = effectiveRenderMode,
                     sourceBytesCount = bytes.size,
                     intrinsicWidth = document.intrinsicWidth,
                     intrinsicHeight = document.intrinsicHeight,
@@ -236,7 +241,7 @@ internal class PlaygroundRenderSession {
                 )
             }
             return PlaygroundRenderSnapshot(
-                renderMode = config.renderMode,
+                renderMode = effectiveRenderMode,
                 sourceBytesCount = bytes.size,
                 intrinsicWidth = document.intrinsicWidth,
                 intrinsicHeight = document.intrinsicHeight,
@@ -259,7 +264,7 @@ internal class PlaygroundRenderSession {
 
         return when (renderResult) {
             is SvgResult.Success -> PlaygroundRenderSnapshot(
-                renderMode = config.renderMode,
+                renderMode = effectiveRenderMode,
                 sourceBytesCount = bytes.size,
                 intrinsicWidth = document.intrinsicWidth,
                 intrinsicHeight = document.intrinsicHeight,
@@ -276,7 +281,7 @@ internal class PlaygroundRenderSession {
             )
 
             is SvgResult.Failure -> PlaygroundRenderSnapshot(
-                renderMode = config.renderMode,
+                renderMode = effectiveRenderMode,
                 sourceBytesCount = bytes.size,
                 intrinsicWidth = document.intrinsicWidth,
                 intrinsicHeight = document.intrinsicHeight,

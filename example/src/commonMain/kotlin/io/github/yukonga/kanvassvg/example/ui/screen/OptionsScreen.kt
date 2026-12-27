@@ -93,6 +93,7 @@ private val PresetPillAnimSpec = tween<Color>(180)
 @Composable
 internal fun OptionsScreen(
     config: PlaygroundRenderConfig,
+    effectiveRenderMode: RenderMode,
     activeSample: SvgSample?,
     sourceLabel: String,
     colorMode: AppColorMode,
@@ -130,7 +131,7 @@ internal fun OptionsScreen(
     }
     val renderingSection: @Composable (Dp) -> Unit = { bottom ->
         RenderingCard(
-            renderMode = config.renderMode,
+            renderMode = effectiveRenderMode,
             maxRasterScale = config.maxRasterScale,
             maxRasterSide = config.maxRasterSide,
             scaleItems = scaleItems,

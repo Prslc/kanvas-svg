@@ -273,6 +273,7 @@ internal fun KanvasSvgExampleAppInternal(
 
                         PlaygroundTab.Options -> OptionsScreen(
                             config = config,
+                            effectiveRenderMode = snapshot?.renderMode ?: config.renderMode,
                             activeSample = activeSample,
                             sourceLabel = originalSource.label,
                             colorMode = colorMode,
