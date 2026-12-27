@@ -762,7 +762,10 @@ private class SvgTextLayout(
     private fun nativeFallbackPaint(scope: TextScope, family: SvgFontFamily): Paint? {
         val key = scope.font to family
         if (!nativeFontProbes.containsKey(key)) {
-            nativeFontProbes[key] = textTypeface(family, scope.font.weight, scope.font.italic, styles.fonts)?.let { face ->
+            nativeFontProbes[key] = textTypeface(
+                family, scope.font.weight, scope.font.italic,
+                scope.font.synthesizeWeight, scope.font.synthesizeStyle, styles.fonts,
+            )?.let { face ->
                 scope.font.paint(styles.fonts, manualTracking = scope.letterSpacing != 0f, face = face)
             }
         }
@@ -1665,6 +1668,9 @@ private data class TextFont(
     val obliqueSkew: Float?,
     val geometricPrecision: Boolean,
     val optimizeSpeed: Boolean,
+    val opticalSizing: Boolean,
+    val synthesizeWeight: Boolean,
+    val synthesizeStyle: Boolean,
     val sizeAdjust: SvgFontSizeAdjust?,
     val letterSpacing: Float,
     val wordSpacing: Float,
@@ -1691,6 +1697,9 @@ private data class TextFont(
         obliqueSkew = style.explicitObliqueSkew(),
         geometricPrecision = style["text-rendering"].equals("geometricPrecision", ignoreCase = true),
         optimizeSpeed = style["text-rendering"].equals("optimizeSpeed", ignoreCase = true),
+        opticalSizing = !style["font-optical-sizing"].equals("none", ignoreCase = true),
+        synthesizeWeight = !style["font-synthesis-weight"].equals("none", ignoreCase = true),
+        synthesizeStyle = !style["font-synthesis-style"].equals("none", ignoreCase = true),
         sizeAdjust = svgFontSizeAdjust(style["font-size-adjust"]),
         letterSpacing = svgLength(style["letter-spacing"], size, fontSize = size),
         wordSpacing = svgLength(style["word-spacing"], size, fontSize = size),
@@ -1700,13 +1709,17 @@ private data class TextFont(
     )
 
     fun paint(
-        resources: SvgFontResources?, manualTracking: Boolean = false, face: SvgResolvedFont? = null,
+        resources: SvgFontResources?, manualTracking: Boolean = false, face: AndroidTypefaceChoice? = null,
     ): Paint = Paint(if (optimizeSpeed) 0 else Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-        typeface = face ?: textTypeface(family, weight, italic, resources)
+        val choice = face ?: textTypeface(family, weight, italic, synthesizeWeight, synthesizeStyle, resources)
+        typeface = choice.typeface
+        val knownAxes = choice.variationAxes
+        fun supportsAxis(tag: String): Boolean = knownAxes == null || tag in knownAxes
         val mergedVariations = buildMap {
-            if (weight != 400) put("wght", weight.toFloat())
-            if (italic && obliqueSkew == null) put("ital", 1f)
-            if (stretchPercent != 100f) put("wdth", stretchPercent)
+            if (weight != 400 && supportsAxis("wght")) put("wght", weight.toFloat())
+            if (italic && obliqueSkew == null && supportsAxis("ital")) put("ital", 1f)
+            if (stretchPercent != 100f && supportsAxis("wdth")) put("wdth", stretchPercent)
+            if (opticalSizing && knownAxes != null && "opsz" in knownAxes) put("opsz", size)
             putAll(variations)
         }
         val variationsApplied = mergedVariations.isNotEmpty() && setFontVariationSettings(
@@ -1720,10 +1733,10 @@ private data class TextFont(
         if (stretchPercent != 100f && !variationsApplied && "wdth" !in variations) {
             textScaleX = (stretchPercent / 100f).coerceIn(0.25f, 4f)
         }
-        if (weight >= 600 && !typeface.isBold && !variationsApplied && "wght" !in variations) {
+        if (synthesizeWeight && weight >= 600 && !typeface.isBold && !variationsApplied && "wght" !in variations) {
             isFakeBoldText = true
         }
-        if ("slnt" !in variations && "ital" !in variations) {
+        if (synthesizeStyle && "slnt" !in variations && "ital" !in variations) {
             if (obliqueSkew != null) textSkewX = obliqueSkew
             else if (italic && !typeface.isItalic && !variationsApplied) textSkewX = -0.25f
         }

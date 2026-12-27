@@ -116,12 +116,15 @@ public enum class SvgInput {
     Readme,
 }
 
+internal class DetachedSvgSubtree(val parent: SvgNode, val node: SvgNode)
+
 internal class SvgDocument(
     val root: SvgNode,
     val ids: Map<String, SvgNode>,
     val styleSheetLinks: List<SvgStyleSheetLink> = emptyList(),
     private val referenceText: String = "",
     private val textIds: Map<String, TextSpan> = emptyMap(),
+    val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
 ) {
     class TextSpan(val start: Int) {
         var end = start
@@ -244,14 +247,48 @@ private fun parseSvg(
         activeTextSpans--
     }
 
-    fun skipElement() {
+    fun currentElementXmlBase(parentBase: SvgXmlBase?): SvgXmlBase? {
+        if (readme) return null
+        for (index in 0 until parser.attributeCount) {
+            if (parser.attributeName(index) == "base" && parser.attributeNamespace(index) == XML_NAMESPACE) {
+                val base = parser.attributeValue(index).trim()
+                if (base.isNotEmpty()) return SvgXmlBase(base, parentBase)
+            }
+        }
+        return parentBase
+    }
+
+    var detachedSubtrees: MutableList<DetachedSvgSubtree>? = null
+    lateinit var parseKnownElement: (Boolean, SvgXmlBase?) -> SvgNode
+
+    fun skipElement(
+        inTextSubtree: Boolean = false,
+        parentBase: SvgXmlBase? = null,
+        enclosingNode: SvgNode? = null,
+        allowKnownSvgDescendants: Boolean = false,
+    ): SvgNode? {
         if (++count > maxElements || parser.depth > maxDepth) {
             throw SvgLimitException(SvgFailureReason.ComplexityLimitExceeded, "SVG element count or depth exceeds limits")
         }
-        val span = beginTextSpan(xmlTextId(allowSvgId = parser.namespace == SVG_NAMESPACE))
+        val unknownName = parser.name
+        val unknownNamespace = parser.namespace
+        val xmlBase = currentElementXmlBase(parentBase)
+        val span = beginTextSpan(xmlTextId(allowSvgId = unknownNamespace == SVG_NAMESPACE))
+        var detachedChildren: ArrayList<SvgNode>? = null
         while (true) {
             when (parser.next()) {
-                SvgXmlToken.Start -> skipElement()
+                SvgXmlToken.Start -> {
+                    if (allowKnownSvgDescendants && svgNamespace() && parser.name in allowed) {
+                        val parsed = parseKnownElement(inTextSubtree, xmlBase)
+                        (detachedChildren ?: ArrayList<SvgNode>().also { detachedChildren = it }).add(parsed)
+                    } else {
+                        val childAllowKnown = allowKnownSvgDescendants && svgNamespace() && parser.name !in inertUnknownSvgElements
+                        val nestedUnknown = skipElement(inTextSubtree, xmlBase, enclosingNode = null, allowKnownSvgDescendants = childAllowKnown)
+                        if (nestedUnknown != null) {
+                            (detachedChildren ?: ArrayList<SvgNode>().also { detachedChildren = it }).add(nestedUnknown)
+                        }
+                    }
+                }
                 SvgXmlToken.End -> break
                 SvgXmlToken.Text -> if (activeTextSpans != 0) appendReferenceText(requireNotNull(parser.text))
                 SvgXmlToken.Done, SvgXmlToken.Doctype -> throw IllegalArgumentException("Invalid SVG XML")
@@ -259,6 +296,20 @@ private fun parseSvg(
             }
         }
         endTextSpan(span)
+        val collected = detachedChildren ?: return null
+        val unknownNode = SvgNode(
+            name = unknownName,
+            attributes = emptyMap(),
+            children = collected,
+            inTextSubtree = inTextSubtree,
+            xmlBase = xmlBase,
+            namespace = unknownNamespace,
+        )
+        if (enclosingNode != null) {
+            (detachedSubtrees ?: ArrayList<DetachedSvgSubtree>().also { detachedSubtrees = it })
+                .add(DetachedSvgSubtree(enclosingNode, unknownNode))
+        }
+        return unknownNode
     }
 
     fun element(inTextSubtree: Boolean = false, parentBase: SvgXmlBase? = null, xhtml: Boolean = false): SvgNode {
@@ -349,12 +400,13 @@ private fun parseSvg(
                         foreignContent -> parser.namespace == SVG_NAMESPACE && (parser.name == "svg" || parser.name == "style")
                         else -> svgNamespace() && parser.name in allowed
                     }
+                    val childInText = !foreignContent && (inTextSubtree || name == "text" || name == "textArea")
                     if (readme || supported) {
                         flushText()
-                        val childInText = !foreignContent && (inTextSubtree || name == "text" || name == "textArea")
                         children.add(element(childInText, xmlBase, childIsXhtml))
                     } else {
-                        skipElement()
+                        val indexUnknownSvg = !readme && !foreignContent && svgNamespace() && parser.name !in inertUnknownSvgElements
+                        val _ = skipElement(childInText, xmlBase, enclosingNode = node, allowKnownSvgDescendants = indexUnknownSvg)
                     }
                 }
                 SvgXmlToken.End -> break
@@ -376,6 +428,7 @@ private fun parseSvg(
         for ((attribute, id) in refs) references.add(Triple(node, attribute, id))
         return node
     }
+    parseKnownElement = { inText, base -> element(inText, base) }
 
     var root: SvgNode? = null
     var styleSheetLinks: MutableList<SvgStyleSheetLink>? = null
@@ -399,7 +452,12 @@ private fun parseSvg(
         }
     }
     return SvgDocument(
-        requireNotNull(root), ids, styleSheetLinks.orEmpty(), referenceText?.toString().orEmpty(), textIds.orEmpty(),
+        requireNotNull(root),
+        ids,
+        styleSheetLinks.orEmpty(),
+        referenceText?.toString().orEmpty(),
+        textIds.orEmpty(),
+        detachedSubtrees.orEmpty(),
     ).also {
         if (readme) validateReadmeReferences(it, references)
     }
@@ -421,6 +479,7 @@ private fun hasUnquotedBracket(text: String?): Boolean {
 
 private val textContainers = setOf("text", "textArea", "tspan", "textPath", "tref", "altGlyph", "a", "style", "title", "desc")
 private val skippedXhtmlElements = setOf("script", "iframe", "object", "embed", "template", "head")
+private val inertUnknownSvgElements = setOf("script", "audio", "video", "canvas", "iframe", "object", "embed")
 
 private fun validateReadmeReferences(document: SvgDocument, references: List<Triple<SvgNode, String, String>>) {
     val targets = HashMap<SvgNode, MutableList<SvgNode>>()

@@ -2164,69 +2164,77 @@ internal class SvgForeignContent(
         paintBorderSides(box, top, end, edges, width, right, bottom, innerTop, currentColor)
     }
 
+    private fun paintStyledBorderEdge(
+        side: String,
+        style: XhtmlBorderStyle?,
+        color: Int,
+        x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float,
+    ) {
+        if (Color.alpha(color) == 0) return
+        paint.color = color
+        if (style?.patterned == true) {
+            val clip = Path().apply {
+                moveTo(x0, y0)
+                lineTo(x1, y1)
+                lineTo(x2, y2)
+                lineTo(x3, y3)
+                close()
+            }
+            val save = canvas.save()
+            try {
+                canvas.clipPath(clip)
+                val horizontal = side == "top" || side == "bottom"
+                paintPatternBorder(minOf(x0, x1, x2, x3), minOf(y0, y1, y2, y3), maxOf(x0, x1, x2, x3),
+                    maxOf(y0, y1, y2, y3), horizontal, style, color)
+            } finally {
+                canvas.restoreToCount(save)
+            }
+        } else if (style == XhtmlBorderStyle.Double) {
+            val dx0 = (x3 - x0) / 3f
+            val dy0 = (y3 - y0) / 3f
+            val dx1 = (x2 - x1) / 3f
+            val dy1 = (y2 - y1) / 3f
+            canvas.drawPath(Path().apply {
+                moveTo(x0, y0)
+                lineTo(x1, y1)
+                lineTo(x1 + dx1, y1 + dy1)
+                lineTo(x0 + dx0, y0 + dy0)
+                close()
+                moveTo(x3 - dx0, y3 - dy0)
+                lineTo(x2 - dx1, y2 - dy1)
+                lineTo(x2, y2)
+                lineTo(x3, y3)
+                close()
+            }, paint)
+        } else {
+            val path = Path().apply {
+                moveTo(x0, y0)
+                lineTo(x1, y1)
+                lineTo(x2, y2)
+                lineTo(x3, y3)
+                close()
+            }
+            if (style?.relief == true) {
+                val facingLight = side == "top" || side == "left"
+                val recessed = style == XhtmlBorderStyle.Inset || style == XhtmlBorderStyle.Groove
+                val darkOutside = facingLight == recessed
+                if (style == XhtmlBorderStyle.Groove || style == XhtmlBorderStyle.Ridge) {
+                    val horizontal = side == "top" || side == "bottom"
+                    paintRelief(path, x0, y0, if (horizontal) x0 else x3, if (horizontal) y3 else y0, color, darkOutside)
+                    return
+                }
+                paint.color = reliefShade(color, darkOutside)
+            }
+            canvas.drawPath(path, paint)
+        }
+    }
+
     private fun paintBorderSides(
         box: Item.Box, top: Float, end: Float, edges: Edges, width: Float, right: Float, bottom: Float, innerTop: Float, currentColor: Int,
     ) {
         fun edge(side: String, x0: Float, y0: Float, x1: Float, y1: Float, x2: Float, y2: Float, x3: Float, y3: Float) {
             val color = svgColor(box.style["border-$side-color"], currentColor, box.style.darkMode) ?: return
-            if (Color.alpha(color) == 0) return
-            paint.color = color
-            val style = xhtmlBorderStyle(box.style["border-$side-style"])
-            if (style?.patterned == true) {
-                val clip = Path().apply {
-                    moveTo(x0, y0)
-                    lineTo(x1, y1)
-                    lineTo(x2, y2)
-                    lineTo(x3, y3)
-                    close()
-                }
-                val save = canvas.save()
-                try {
-                    canvas.clipPath(clip)
-                    val horizontal = side == "top" || side == "bottom"
-                    paintPatternBorder(minOf(x0, x1, x2, x3), minOf(y0, y1, y2, y3), maxOf(x0, x1, x2, x3),
-                        maxOf(y0, y1, y2, y3), horizontal, style, color)
-                } finally {
-                    canvas.restoreToCount(save)
-                }
-            } else if (style == XhtmlBorderStyle.Double) {
-                val dx0 = (x3 - x0) / 3f
-                val dy0 = (y3 - y0) / 3f
-                val dx1 = (x2 - x1) / 3f
-                val dy1 = (y2 - y1) / 3f
-                canvas.drawPath(Path().apply {
-                    moveTo(x0, y0)
-                    lineTo(x1, y1)
-                    lineTo(x1 + dx1, y1 + dy1)
-                    lineTo(x0 + dx0, y0 + dy0)
-                    close()
-                    moveTo(x3 - dx0, y3 - dy0)
-                    lineTo(x2 - dx1, y2 - dy1)
-                    lineTo(x2, y2)
-                    lineTo(x3, y3)
-                    close()
-                }, paint)
-            } else {
-                val path = Path().apply {
-                    moveTo(x0, y0)
-                    lineTo(x1, y1)
-                    lineTo(x2, y2)
-                    lineTo(x3, y3)
-                    close()
-                }
-                if (style?.relief == true) {
-                    val facingLight = side == "top" || side == "left"
-                    val recessed = style == XhtmlBorderStyle.Inset || style == XhtmlBorderStyle.Groove
-                    val darkOutside = facingLight == recessed
-                    if (style == XhtmlBorderStyle.Groove || style == XhtmlBorderStyle.Ridge) {
-                        val horizontal = side == "top" || side == "bottom"
-                        paintRelief(path, x0, y0, if (horizontal) x0 else x3, if (horizontal) y3 else y0, color, darkOutside)
-                        return
-                    }
-                    paint.color = reliefShade(color, darkOutside)
-                }
-                canvas.drawPath(path, paint)
-            }
+            paintStyledBorderEdge(side, xhtmlBorderStyle(box.style["border-$side-style"]), color, x0, y0, x1, y1, x2, y2, x3, y3)
         }
         if (edges.top > 0f) edge("top", 0f, top, width, top, right, innerTop, edges.left, innerTop)
         if (edges.right > 0f) edge("right", width, top, width, end, right, bottom, right, innerTop)
@@ -2448,8 +2456,27 @@ internal class SvgForeignContent(
         if (outer.isEmpty) return
         val ring = roundedRectPath(outer, radii?.expand(offset + width))
         if (!inner.isEmpty) ring.op(roundedRectPath(inner, radii?.expand(offset)), Path.Op.DIFFERENCE)
-        paint.color = color
-        canvas.drawPath(ring, paint)
+        if (outlineStyle == XhtmlBorderStyle.Solid) {
+            paint.color = color
+            canvas.drawPath(ring, paint)
+            return
+        }
+        val midX = (outer.left + outer.right) * 0.5f
+        val midY = (outer.top + outer.bottom) * 0.5f
+        val inLeft = if (inner.left < inner.right) inner.left.coerceIn(outer.left, outer.right) else midX
+        val inRight = if (inner.left < inner.right) inner.right.coerceIn(outer.left, outer.right) else midX
+        val inTop = if (inner.top < inner.bottom) inner.top.coerceIn(outer.top, outer.bottom) else midY
+        val inBottom = if (inner.top < inner.bottom) inner.bottom.coerceIn(outer.top, outer.bottom) else midY
+        val save = canvas.save()
+        try {
+            if (!canvas.clipPath(ring)) return
+            paintStyledBorderEdge("top", outlineStyle, color, outer.left, outer.top, outer.right, outer.top, inRight, inTop, inLeft, inTop)
+            paintStyledBorderEdge("right", outlineStyle, color, outer.right, outer.top, outer.right, outer.bottom, inRight, inBottom, inRight, inTop)
+            paintStyledBorderEdge("bottom", outlineStyle, color, outer.right, outer.bottom, outer.left, outer.bottom, inLeft, inBottom, inRight, inBottom)
+            paintStyledBorderEdge("left", outlineStyle, color, outer.left, outer.bottom, outer.left, outer.top, inLeft, inTop, inLeft, inBottom)
+        } finally {
+            canvas.restoreToCount(save)
+        }
     }
 
     private fun SvgStyle.hasXhtmlTransform(): Boolean =

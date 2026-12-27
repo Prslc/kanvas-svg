@@ -599,4 +599,109 @@ class SvgStaticCompletenessAndGpuTest {
         assertEquals(0, extDoc.displayListCacheHits, "External-callback renders must not cache stale output")
         assertEquals(0xff00ff00.toInt(), ext2.asImageBitmap().toPixelMap()[10, 10].toArgb())
     }
+
+    @Test
+    fun unknownSvgSubtreeIdsPointerEventsVisibilityAndXhtmlOutlineStylesAlignWithSpecs() = svgRasterTest {
+        // 1. SVG 2 §5.13: Unknown SVG elements do not render directly, but known descendants with IDs
+        // can be referenced by <use> and paint servers (while <script> subtrees remain inert).
+        val unknownSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="50" height="20" style="--accent: #00ff00;">
+              <style>
+                svg > rect { fill: #ff0000 !important; }
+                svg customContainer > #innerGroup > .item:last-child { fill: var(--accent); }
+              </style>
+              <customContainer xml:base="https://example.org/assets/">
+                <linearGradient id="innerGrad" x1="0" y1="0" x2="1" y2="0">
+                  <stop offset="0" stop-color="#00ff00"/>
+                  <stop offset="1" stop-color="#00ff00"/>
+                </linearGradient>
+                <rect id="innerShape" width="10" height="20" fill="url(#innerGrad)"/>
+                <g id="innerGroup">
+                  <rect class="item" x="0" width="5" height="20" fill="#0000ff"/>
+                  <rect class="item" x="5" width="5" height="20" fill="#ff0000"/>
+                </g>
+                <rect x="20" width="10" height="20" fill="#ff0000"/>
+              </customContainer>
+              <script><rect id="scriptRect" width="10" height="20" fill="#ff0000"/></script>
+              <use href="#innerShape" x="0" y="0"/>
+              <use href="#scriptRect" x="10" y="0"/>
+              <use href="#innerGroup" x="30" y="0"/>
+            </svg>
+        """.trimIndent()
+        val unknownDoc = assertNotNull(parseSvgDocument(unknownSvg))
+        assertTrue(unknownDoc.hasElement("innerShape"))
+        assertTrue(unknownDoc.hasElement("innerGrad"))
+        assertTrue(unknownDoc.hasElement("innerGroup"))
+        assertFalse(unknownDoc.hasElement("scriptRect"), "<script> subtrees must remain inert")
+        val unknownRaster = assertNotNull(unknownDoc.render(SvgRenderOptions { maxRasterScale = 1f }))
+        val unknownPx = unknownRaster.bitmap.toPixelMap()
+        assertEquals(0xff00ff00.toInt(), unknownPx[5, 10].toArgb(), "Referenced shape inside unknown element must render")
+        assertEquals(0, unknownPx[15, 10].toArgb(), "<script> child must not be indexed or rendered")
+        assertEquals(0, unknownPx[25, 10].toArgb(), "Unreferenced shape inside unknown element must not render directly")
+        assertEquals(0xff0000ff.toInt(), unknownPx[32, 10].toArgb(), "First child inside #innerGroup keeps blue (not matched by svg > rect)")
+        assertEquals(0xff00ff00.toInt(), unknownPx[37, 10].toArgb(), "Combinator + :last-child + inherited var(--accent) must resolve inside unknown subtree")
+
+        // Readme mode must continue rejecting unknown SVG elements strictly.
+        assertEquals(
+            SvgFailureReason.InvalidInput,
+            parseSvgDocumentResult(unknownSvg, SvgParseOptions { input = SvgInput.Readme }).failureOrNull()?.reason,
+        )
+
+        // 2. SVG 2 §15.6: pointer-events keywords `all` / `bounding-box` / `painted` hit-test even when
+        // visibility="hidden", while `visiblePainted` / `visible` / `auto` require visibility="visible".
+        val linksSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="80" height="20">
+              <a href="#hiddenVisiblePainted" visibility="hidden" pointer-events="visiblePainted">
+                <rect x="0" y="0" width="20" height="20" fill="red"/>
+              </a>
+              <a href="#hiddenAll" visibility="hidden" pointer-events="all">
+                <rect x="20" y="0" width="20" height="20" fill="red"/>
+              </a>
+              <a href="#hiddenBBox" visibility="hidden" pointer-events="bounding-box">
+                <rect x="40" y="0" width="20" height="20" fill="none"/>
+              </a>
+              <a href="#invalidFallback" visibility="hidden" style="pointer-events: all; pointer-events: not-a-keyword">
+                <rect x="60" y="0" width="20" height="20" fill="red"/>
+              </a>
+            </svg>
+        """.trimIndent()
+        val linksRaster = assertNotNull(renderSvgImage(linksSvg, renderOptions = SvgRenderOptions { maxRasterScale = 1f }))
+        assertNull(linksRaster.hitTest(10f, 10f), "visiblePainted must not hit-test when visibility=hidden")
+        assertEquals("#hiddenAll", linksRaster.hitTest(30f, 10f)?.href)
+        assertEquals("#hiddenBBox", linksRaster.hitTest(50f, 10f)?.href)
+        assertEquals("#invalidFallback", linksRaster.hitTest(70f, 10f)?.href, "Invalid pointer-events must keep prior valid `all`")
+
+        // 3. XHTML <foreignObject> outline-style: double (outer & inner bands painted, middle 1/3 band empty) and dashed.
+        val outlineSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="60" height="60">
+              <foreignObject x="0" y="0" width="60" height="60">
+                <div xmlns="http://www.w3.org/1999/xhtml"
+                     style="margin: 15px; width: 30px; height: 30px; outline: 9px double #0000ff;"></div>
+              </foreignObject>
+            </svg>
+        """.trimIndent()
+        val outlinePx = assertNotNull(
+            renderSvgImage(outlineSvg, renderOptions = SvgRenderOptions { maxRasterScale = 1f }),
+        ).bitmap.toPixelMap()
+        // Top outline spans y = 6..15 (9px thick -> 3px outer blue y=6..8, 3px gap y=9..11, 3px inner blue y=12..14).
+        assertEquals(0xff0000ff.toInt(), outlinePx[30, 7].toArgb(), "Outer band of double outline")
+        assertEquals(0, outlinePx[30, 10].toArgb(), "Middle gap of double outline must be transparent")
+        assertEquals(0xff0000ff.toInt(), outlinePx[30, 13].toArgb(), "Inner band of double outline")
+
+        // Deeply negative outline-offset (collapsing inner rect while outer remains non-empty) must not bow-tie.
+        val negOffsetSvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="40">
+              <foreignObject x="0" y="0" width="40" height="40">
+                <div xmlns="http://www.w3.org/1999/xhtml"
+                     style="margin: 10px; width: 20px; height: 20px; outline: 8px dashed #00aa00; outline-offset: -14px;"></div>
+              </foreignObject>
+            </svg>
+        """.trimIndent()
+        val negOffsetPx = assertNotNull(
+            renderSvgImage(negOffsetSvg, renderOptions = SvgRenderOptions { maxRasterScale = 1f }),
+        ).bitmap.toPixelMap()
+        // Outer rect is (10 - (-14) - 8 .. 30 + (-14) + 8) = (16..24); pixels inside 16..24 have green dashes and outside are 0.
+        assertTrue((16..23).any { x -> (16..23).any { y -> negOffsetPx[x, y].toArgb() == 0xff00aa00.toInt() } })
+        assertEquals(0, negOffsetPx[12, 12].toArgb())
+    }
 }

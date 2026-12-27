@@ -12,7 +12,7 @@
 | 范围 | 状态 | 说明 |
 | --- | --- | --- |
 | SVG / SVGZ 与 XML | 支持 | UTF-8/UTF-16、SVGZ（仅 `Static`）、无命名空间根 `<svg>`、`xml:base`、有界内部 `<!ENTITY>` 与 `ID` `<!ATTLIST>`（拒绝外部实体）。`on*` 属性在 `Static` 忽略、在 `Readme` 拒绝。 |
-| 结构元素 | 支持 | `<svg>`、`<g>`、`<defs>`、`<symbol>`、`<use>`（阴影树继承）、`<a>`（`linkRegions`/`hitTest`，遵循 `pointer-events` 与 `visibility`）、`<title>`/`<desc>`（暴露于 `ParsedSvgDocument`）、`<metadata>`。 |
+| 结构元素 | 支持 | `<svg>`、`<g>`、`<defs>`、`<symbol>`、`<use>`（阴影树继承及引用未知 SVG 容器内 ID）、`<a>`（`linkRegions`/`hitTest`，遵循全部 SVG 2 `pointer-events` 可见性规则）、`<title>`/`<desc>`（暴露于 `ParsedSvgDocument`）、`<metadata>`。 |
 | 条件处理 | 支持 | `<switch>`、`requiredFeatures`（SVG 1.1 静态集含 `SVG-static`、Tiny 1.2 静态集）、`requiredExtensions`（XHTML）、`requiredFormats`、`requiredFonts`、`systemLanguage`。 |
 | 视图与覆盖 | 支持 | `<view>`、`#id`、`#svgView(...)`、`xpointer(id(...))`，以及 `SvgRenderOptions` 类型化覆盖（`viewBox`、`preserveAspectRatio`、`targetId`、`renderDpi`）。 |
 | `SvgInput.Readme` | 支持 | 受限子集，拒绝 SVGZ、`<!DOCTYPE>`、处理指令、`on*`、`style`/`<style>`、`<image>`、`<foreignObject>`，并忽略外部回调。 |
@@ -50,8 +50,8 @@
 | --- | --- | --- |
 | 文本排版与双向文本 | 支持 | `<text>`、`<tspan>`、`<textPath>`（`startOffset`/`side`/`method="stretch"`）、`<tref>`、`<altGlyph>`、逐字定位/`rotate`、`textLength`/`lengthAdjust`、`inline-size` 换行、Tiny 1.2 `<textArea>`/`<tbreak>`、BiDi（`plaintext`/isolate）、竖排 `writing-mode`/`text-orientation` 与基线。 |
 | 空白与换行 | 支持 | CSS Text 3–4（`white-space`、`tab-size`、`text-transform`、`word-break`、`overflow-wrap`、`line-break`、CJK 禁则）及 `text-overflow: clip \| ellipsis`。 |
-| 字体与装饰 | 支持 | 系统字体、`SvgFontResolver`、`@font-face`（TTF/OTF/TTC/WOFF，WOFF2 依赖平台字体加载器）、SVG `<font>`、可变字体轴与 `font-variation-settings`、OpenType 特性（`font-feature-settings`、`font-variant` `caps`/`ligatures`/`numeric`/`position`/`east-asian`）、`font-size-adjust`、`font-stretch`/`font-width`、`text-rendering`（`optimizeSpeed` 关闭抗锯齿）、`text-decoration-*`/`text-underline-offset`（按 SVG 2 §11.11 沿用元素 `fill`/`stroke` 绘制）。 |
-| `<foreignObject>` XHTML | 部分支持 | 静态块/行内流、浮动、表格、Flexbox、CSS Grid、`position` + `z-index`、`border-radius`、`box-shadow`、`outline`（实线）、背景与 `<img>`/`<svg>`；复杂多层叠放上下文有简化。 |
+| 字体与装饰 | 支持 | 系统字体、`SvgFontResolver`、`@font-face`（TTF/OTF/TTC/WOFF，WOFF2 依赖平台字体加载器）、SVG `<font>`、可变字体轴与 `font-variation-settings`/`font-optical-sizing`、`font-synthesis`、OpenType 特性（`font-feature-settings`、`font-variant` `caps`/`ligatures`/`numeric`/`position`/`east-asian`）、`font-size-adjust`、`font-stretch`/`font-width`、`text-rendering`（`optimizeSpeed` 关闭抗锯齿）、`text-decoration-*`/`text-underline-offset`（按 SVG 2 §11.11 沿用元素 `fill`/`stroke` 绘制）。 |
+| `<foreignObject>` XHTML | 部分支持 | 静态块/行内流、浮动、表格、Flexbox、CSS Grid、`position` + `z-index`、`border-radius`、`box-shadow`、`outline`、背景与 `<img>`/`<svg>`；复杂多层叠放上下文有简化。 |
 
 ## 6. 超出范围
 

@@ -114,6 +114,52 @@ internal fun svgFontVariantComponents(value: String): SvgFontVariantComponents? 
     return SvgFontVariantComponents(ligatureValue, numericValue, caps ?: "normal", position ?: "normal", eastAsianValue)
 }
 
+internal data class SvgFontSynthesisComponents(
+    val weight: String,
+    val style: String,
+    val smallCaps: String,
+    val position: String,
+)
+
+internal fun svgFontSynthesisComponents(value: String): SvgFontSynthesisComponents? {
+    if (value.equals("none", ignoreCase = true)) {
+        return SvgFontSynthesisComponents("none", "none", "none", "none")
+    }
+    val cursor = CssCursor(value)
+    var weight = false
+    var style = false
+    var smallCaps = false
+    var position = false
+    do {
+        when (cursor.name()?.lowercase()) {
+            "weight" -> {
+                if (weight) return null
+                weight = true
+            }
+            "style" -> {
+                if (style) return null
+                style = true
+            }
+            "small-caps" -> {
+                if (smallCaps) return null
+                smallCaps = true
+            }
+            "position" -> {
+                if (position) return null
+                position = true
+            }
+            else -> return null
+        }
+        cursor.skipSpace()
+    } while (!cursor.ended)
+    return SvgFontSynthesisComponents(
+        weight = if (weight) "auto" else "none",
+        style = if (style) "auto" else "none",
+        smallCaps = if (smallCaps) "auto" else "none",
+        position = if (position) "auto" else "none",
+    )
+}
+
 private fun variantFeatures(value: String, features: Map<String, FontVariantFeature>): Map<String, Int>? {
     if (value.equals("normal", ignoreCase = true)) return emptyMap()
     val cursor = CssCursor(value)

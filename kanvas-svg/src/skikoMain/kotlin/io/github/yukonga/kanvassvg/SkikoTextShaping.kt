@@ -48,6 +48,9 @@ internal data class SkikoTextFont(
     private val obliqueSkew: Float?,
     private val geometricPrecision: Boolean,
     private val optimizeSpeed: Boolean,
+    private val opticalSizing: Boolean,
+    private val synthesizeWeight: Boolean,
+    private val synthesizeStyle: Boolean,
     val sizeAdjust: SvgFontSizeAdjust?,
     val letterSpacing: Float,
     val wordSpacing: Float,
@@ -78,6 +81,9 @@ internal data class SkikoTextFont(
         obliqueSkew = style.explicitObliqueSkew(),
         geometricPrecision = style["text-rendering"].equals("geometricPrecision", ignoreCase = true),
         optimizeSpeed = style["text-rendering"].equals("optimizeSpeed", ignoreCase = true),
+        opticalSizing = !style["font-optical-sizing"].equals("none", ignoreCase = true),
+        synthesizeWeight = !style["font-synthesis-weight"].equals("none", ignoreCase = true),
+        synthesizeStyle = !style["font-synthesis-style"].equals("none", ignoreCase = true),
         sizeAdjust = svgFontSizeAdjust(style["font-size-adjust"]),
         letterSpacing = svgLength(style["letter-spacing"], size, fontSize = size),
         wordSpacing = svgLength(style["word-spacing"], size, fontSize = size),
@@ -117,9 +123,7 @@ internal data class SkikoTextFont(
 
     private fun makeFont(face: Typeface): Font {
         val axes = face.variationAxes
-        if (axes == null || (variations.isEmpty() && weight == 400 && stretchPercent == 100f && slant == FontSlant.UPRIGHT)) {
-            return makeFont(face, emptyList())
-        }
+        if (axes == null) return makeFont(face, emptyList())
         val hasItalAxis = axes.any { it.tag == "ital" }
         val coordinates = axes.mapNotNull { axis ->
             val explicit = variations[axis.tag]
@@ -129,6 +133,7 @@ internal data class SkikoTextFont(
                 axis.tag == "wdth" && stretchPercent != 100f -> stretchPercent
                 axis.tag == "ital" && slant == FontSlant.ITALIC -> 1f
                 axis.tag == "slnt" && (slant == FontSlant.OBLIQUE || slant == FontSlant.ITALIC && !hasItalAxis) -> -14f
+                axis.tag == "opsz" && opticalSizing -> size
                 else -> null
             }
             value?.let { FontVariation(axis._tag, it.coerceIn(axis.minValue, axis.maxValue)) }
@@ -162,8 +167,8 @@ internal data class SkikoTextFont(
             isLinearMetrics = geometricPrecision
             setBitmapsEmbedded(true)
             val selected = face.fontStyle
-            isEmboldened = weight >= 600 && selected.weight.value < 600 && coordinates.none { it.tag == "wght" }
-            if (coordinates.none { it.tag == "slnt" || it.tag == "ital" }) {
+            isEmboldened = synthesizeWeight && weight >= 600 && selected.weight.value < 600 && coordinates.none { it.tag == "wght" }
+            if (synthesizeStyle && coordinates.none { it.tag == "slnt" || it.tag == "ital" }) {
                 if (obliqueSkew != null) skewX = obliqueSkew
                 else if (slant != FontSlant.UPRIGHT && selected.slant == FontSlant.UPRIGHT) skewX = -0.25f
             }

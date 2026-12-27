@@ -1,6 +1,7 @@
 package io.github.yukonga.kanvassvg
 
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.toPixelMap
 import kotlin.io.encoding.Base64
 import kotlin.test.Test
@@ -50,6 +51,49 @@ class SvgFontResolverTest {
         assertEquals(Color.Red, oversized[8, 12])
         val invalid = raster(font.size) { _, _, _ -> byteArrayOf(1, 2, 3, 4) }
         assertEquals(Color.Red, invalid[8, 12])
+    }
+
+    @Test
+    fun fontSynthesisControlsSyntheticWeightAndStyleAndFontOpticalSizingCascades() = svgRasterTest {
+        val font = Base64.decode(squarePeriodFont)
+        val resolver = SvgFontResolver { family, _, _ ->
+            font.takeIf { family.equals("Kanvas Test", ignoreCase = true) }
+        }
+        fun renderCell(extraCss: String): IntArray {
+            val svg = """
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                    <style>
+                        @supports (font-synthesis: weight style) and (font-optical-sizing: none) {
+                            text { font-family: 'Kanvas Test'; font-size: 20px; $extraCss }
+                        }
+                    </style>
+                    <text x="6" y="26">.</text>
+                </svg>
+            """.trimIndent()
+            val pm = assertNotNull(
+                renderSvgImage(svg, renderOptions = SvgRenderOptions { maxRasterScale = 1f; fontResolver = resolver }),
+            ).bitmap.toPixelMap()
+            return IntArray(pm.width * pm.height) { i -> pm[i % pm.width, i / pm.width].toArgb() }
+        }
+
+        val regular = renderCell("font-weight: 400; font-style: normal;")
+        val synthBoth = renderCell("font-weight: 700; font-style: italic;")
+        val synthNone = renderCell("font-weight: 700; font-style: italic; font-synthesis: none;")
+        val synthWeightOnly = renderCell("font-weight: 700; font-style: italic; font-synthesis: weight;")
+        val regularBold = renderCell("font-weight: 700; font-style: normal;")
+        val synthStyleOnly = renderCell("font-weight: 700; font-style: italic; font-synthesis: style;")
+        val regularItalic = renderCell("font-weight: 400; font-style: italic;")
+        // `font` shorthand resets font-optical-sizing to auto, NOT font-synthesis-* (CSS Fonts 4 §8).
+        val preservedAfterFontShorthand = renderCell("font-synthesis: none; font: italic 700 20px 'Kanvas Test';")
+        // Duplicate keyword in font-synthesis is invalid and must be ignored.
+        val invalidDuplicateIgnored = renderCell("font-synthesis: none; font-synthesis: weight weight; font-weight: 700; font-style: italic;")
+
+        assertTrue(!regular.contentEquals(synthBoth), "Default auto synthesis should embolden and shear regular face")
+        assertTrue(regular.contentEquals(synthNone), "font-synthesis: none must disable both fake bold and fake italic")
+        assertTrue(regularBold.contentEquals(synthWeightOnly), "font-synthesis: weight must embolden without italic shear")
+        assertTrue(regularItalic.contentEquals(synthStyleOnly), "font-synthesis: style must shear without fake bold")
+        assertTrue(regular.contentEquals(preservedAfterFontShorthand), "font shorthand must not reset font-synthesis")
+        assertTrue(regular.contentEquals(invalidDuplicateIgnored), "Invalid duplicate font-synthesis must not override prior none")
     }
 
     @Test

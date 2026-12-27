@@ -516,7 +516,10 @@ private class SvgRenderer(
     private val renderDpi: Float = 96f,
     private val softwareFiltering: Boolean = false,
 ) {
-    private var styles = SvgStyles(document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont, defaultColor)
+    private var styles = SvgStyles(
+        document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
+        ::loadWebFont, defaultColor, document.detachedSubtrees,
+    )
     private val importedDocuments by lazy { HashMap<SvgDocument, String>() }
     private val resolvedBases by lazy { HashMap<SvgXmlBase, String?>() }
     private var importedStyles: MutableMap<SvgNode, SvgStyles>? = null
@@ -594,7 +597,10 @@ private class SvgRenderer(
             mediaViewport = viewport
             if (styles.hasMediaQueries) {
                 styles.closeFonts()
-                styles = SvgStyles(document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont, defaultColor)
+                styles = SvgStyles(
+                    document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees,
+                )
             } else {
                 styles.updateViewport(viewport)
             }
@@ -629,7 +635,10 @@ private class SvgRenderer(
             mediaViewport = viewport
             if (styles.hasMediaQueries) {
                 styles.closeFonts()
-                styles = SvgStyles(document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily, ::loadWebFont, defaultColor)
+                styles = SvgStyles(
+                    document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees,
+                )
             } else {
                 styles.updateViewport(viewport)
             }
@@ -879,8 +888,11 @@ private class SvgRenderer(
         val target = resourceDocument(path, payload) ?: return null
         if (target !in importedDocuments) {
             val owners = importedStyles ?: HashMap<SvgNode, SvgStyles>().also { importedStyles = it }
-            val externalStyles = SvgStyles(target.root, mediaViewport = mediaViewport, darkMode = darkMode, inheritedFonts = fonts,
-                defaultFontFamily = defaultFontFamily, loadWebFont = ::loadWebFont)
+            val externalStyles = SvgStyles(
+                target.root, mediaViewport = mediaViewport, darkMode = darkMode, inheritedFonts = fonts,
+                defaultFontFamily = defaultFontFamily, loadWebFont = ::loadWebFont,
+                detachedSubtrees = target.detachedSubtrees,
+            )
             if (externalStyles.hasColorInterpolationDeclarations) hasExternalColorInterpolation = true
             externalStyles.registerExternal(target, owners)
             importedDocuments[target] = path
@@ -1259,9 +1271,12 @@ private class SvgRenderer(
     }
 
     private fun recordLinkRegion(node: SvgNode, style: SvgStyle, drawing: SvgDrawing, visible: Boolean) {
-        if (!drawing.collectLinks || !visible || !hasRootRasterInverse) return
+        if (!drawing.collectLinks || !hasRootRasterInverse) return
         val href = node["href"]?.takeIf(String::isNotEmpty) ?: return
-        if (style["pointer-events"]?.equals("none", ignoreCase = true) == true) return
+        val pointerEvents = style["pointer-events"]?.lowercase() ?: "visiblepainted"
+        if (pointerEvents == "none") return
+        val requiresVisible = pointerEvents == "auto" || pointerEvents.startsWith("visible")
+        if (requiresVisible && !visible) return
         val bounds = localBounds(node, style, drawing.viewport) ?: return
         if (bounds.isEmpty || !bounds.left.isFinite() || !bounds.top.isFinite() ||
             !bounds.right.isFinite() || !bounds.bottom.isFinite()

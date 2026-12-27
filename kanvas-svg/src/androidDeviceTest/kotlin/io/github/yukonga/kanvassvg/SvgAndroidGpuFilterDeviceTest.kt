@@ -144,16 +144,13 @@ class SvgAndroidGpuFilterDeviceTest {
         val options = SvgRenderOptions { maxRasterScale = 1f }
         val t2Before = androidTier2FilterExecutions
 
-        val usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
-        val reader = ImageReader.newInstance(128, 128, PixelFormat.RGBA_8888, 2, usage)
         val renderer = HardwareRenderer().apply {
             isOpaque = false
-            setSurface(reader.surface)
         }
         val firstBitmap: AndroidBitmap
         val secondBitmap: AndroidBitmap
         try {
-            firstBitmap = renderFrame(renderer, reader, 128, 128) { composeCanvas ->
+            firstBitmap = renderFrame(renderer, 128, 128) { composeCanvas ->
                 val outcome = document.drawResult(composeCanvas, Size(128f, 128f), options)
                 assertTrue("First direct draw failed: $outcome", outcome is SvgResult.Success)
                 assertEquals(1, (outcome as SvgResult.Success).value.size)
@@ -163,7 +160,7 @@ class SvgAndroidGpuFilterDeviceTest {
             assertEquals("Direct draw should execute Tier 2 GPU filter once", 1, androidTier2FilterExecutions - t2Before)
 
             // Second frame on the same window HardwareRenderer must hit cached RenderNode display list.
-            secondBitmap = renderFrame(renderer, reader, 128, 128) { composeCanvas ->
+            secondBitmap = renderFrame(renderer, 128, 128) { composeCanvas ->
                 val links = document.draw(composeCanvas, Size(128f, 128f), options)
                 assertTrue("Second direct draw failed", links != null)
                 assertEquals("#btn", SvgLinkRegion.hitTest(links!!, 64f, 64f)?.href)
@@ -173,7 +170,7 @@ class SvgAndroidGpuFilterDeviceTest {
 
             // clearCache() must discard the cached RenderNode so the next draw re-records and executes Tier 2 again.
             document.clearCache()
-            val thirdBitmap = renderFrame(renderer, reader, 128, 128) { composeCanvas ->
+            val thirdBitmap = renderFrame(renderer, 128, 128) { composeCanvas ->
                 assertTrue(document.drawResult(composeCanvas, Size(128f, 128f), options).isSuccess)
             }
             thirdBitmap.recycle()
@@ -183,7 +180,6 @@ class SvgAndroidGpuFilterDeviceTest {
             assertEquals(SvgRect(16f, 16f, 96f, 96f), document.measureElementBounds("btn", options))
         } finally {
             renderer.destroy()
-            reader.close()
         }
 
         val software = document.render(
@@ -244,42 +240,114 @@ class SvgAndroidGpuFilterDeviceTest {
             half.recycle()
             tinted.recycle()
         }
+
+        // Verify XHTML double outline and SVG 2 §15.6 pointer-events="all" on hidden <a> on Android as well.
+        val boundarySvg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="60" height="60">
+              <a href="#hitHidden" visibility="hidden" pointer-events="all">
+                <rect x="0" y="0" width="20" height="20" fill="red"/>
+              </a>
+              <foreignObject x="0" y="0" width="60" height="60">
+                <div xmlns="http://www.w3.org/1999/xhtml"
+                     style="margin: 15px; width: 30px; height: 30px; outline: 9px double #0000ff;"></div>
+              </foreignObject>
+            </svg>
+        """.trimIndent()
+        val boundaryRaster = renderSvgImage(boundarySvg, renderOptions = SvgRenderOptions { maxRasterScale = 1f })!!
+        assertEquals("#hitHidden", boundaryRaster.hitTest(10f, 10f)?.href)
+        val boundaryBmp = boundaryRaster.bitmap.asAndroidBitmap()
+        assertEquals(Color.BLUE, boundaryBmp.getPixel(30, 7))
+        assertEquals(Color.TRANSPARENT, boundaryBmp.getPixel(30, 10))
+        assertEquals(Color.BLUE, boundaryBmp.getPixel(30, 13))
+
+        // Verify Android Minikin + Paint both respect font-synthesis: none / weight / style on a static 400 upright TTF.
+        val fontBytes = android.util.Base64.decode(ANDROID_SQUARE_PERIOD_FONT, android.util.Base64.DEFAULT)
+        val resolver = SvgFontResolver { family, _, _ ->
+            fontBytes.takeIf { family.equals("Kanvas Test", ignoreCase = true) }
+        }
+        fun renderGlyph(css: String): IntArray {
+            val glyphSvg = """
+                <svg xmlns="http://www.w3.org/2000/svg" width="32" height="32">
+                  <style>text { font-family: 'Kanvas Test'; font-size: 20px; $css }</style>
+                  <text x="6" y="26">.</text>
+                </svg>
+            """.trimIndent()
+            val bmp = renderSvgImage(
+                glyphSvg,
+                renderOptions = SvgRenderOptions { maxRasterScale = 1f; fontResolver = resolver },
+            )!!.bitmap.asAndroidBitmap()
+            val out = IntArray(32 * 32)
+            bmp.getPixels(out, 0, 32, 0, 0, 32, 32)
+            return out
+        }
+        val regular = renderGlyph("font-weight: 400; font-style: normal;")
+        val synthBoth = renderGlyph("font-weight: 700; font-style: italic;")
+        val synthNone = renderGlyph("font-weight: 700; font-style: italic; font-synthesis: none;")
+        val synthWeight = renderGlyph("font-weight: 700; font-style: italic; font-synthesis: weight;")
+        val regularBold = renderGlyph("font-weight: 700; font-style: normal;")
+        val synthStyle = renderGlyph("font-weight: 700; font-style: italic; font-synthesis: style;")
+        val regularItalic = renderGlyph("font-weight: 400; font-style: italic;")
+
+        assertTrue("Default auto synthesis must embolden/shear on Android", !regular.contentEquals(synthBoth))
+        assertTrue("font-synthesis: none must suppress Minikin & Paint synthesis on Android", regular.contentEquals(synthNone))
+        assertTrue("font-synthesis: weight must embolden without italic shear on Android", regularBold.contentEquals(synthWeight))
+        assertTrue("font-synthesis: style must shear without fake bold on Android", regularItalic.contentEquals(synthStyle))
     }
 
     private fun renderFrame(
         renderer: HardwareRenderer,
-        reader: ImageReader,
         width: Int,
         height: Int,
         draw: (ComposeCanvas) -> Unit,
     ): AndroidBitmap {
-        val root = RenderNode("TestDirectRoot").apply {
-            setPosition(0, 0, width, height)
-            setClipToBounds(true)
-        }
-        val recording = root.beginRecording(width, height)
+        val usage = HardwareBuffer.USAGE_GPU_SAMPLED_IMAGE or HardwareBuffer.USAGE_GPU_COLOR_OUTPUT
+        val reader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2, usage)
         try {
-            draw(ComposeCanvas(recording))
-        } finally {
-            root.endRecording()
-        }
-        renderer.setContentRoot(root)
-        renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
-        val image = reader.acquireNextImage()!!
-        try {
-            val hb = image.hardwareBuffer!!
+            val root = RenderNode("TestDirectRoot").apply {
+                setPosition(0, 0, width, height)
+                setClipToBounds(true)
+            }
+            val recording = root.beginRecording(width, height)
             try {
-                val hwBmp = AndroidBitmap.wrapHardwareBuffer(hb, ColorSpace.get(ColorSpace.Named.SRGB))!!
+                draw(ComposeCanvas(recording))
+            } finally {
+                root.endRecording()
+            }
+            renderer.setSurface(reader.surface)
+            renderer.setContentRoot(root)
+            renderer.createRenderRequest().setWaitForPresent(true).syncAndDraw()
+            val image = checkNotNull(reader.acquireNextImage()) { "HardwareRenderer produced no image frame" }
+            try {
+                val hb = checkNotNull(image.hardwareBuffer)
                 try {
-                    return hwBmp.copy(AndroidBitmap.Config.ARGB_8888, false)!!
+                    val hwBmp = checkNotNull(AndroidBitmap.wrapHardwareBuffer(hb, ColorSpace.get(ColorSpace.Named.SRGB)))
+                    try {
+                        return checkNotNull(hwBmp.copy(AndroidBitmap.Config.ARGB_8888, false))
+                    } finally {
+                        hwBmp.recycle()
+                    }
                 } finally {
-                    hwBmp.recycle()
+                    hb.close()
                 }
             } finally {
-                hb.close()
+                image.close()
             }
         } finally {
-            image.close()
+            renderer.setSurface(null)
+            reader.close()
         }
     }
 }
+
+private const val ANDROID_SQUARE_PERIOD_FONT =
+    "AAEAAAAKAIAAAwAgT1MvMkUORbIAAAEoAAAAYGNtYXAADACBAAABkAAAADRnbHlmJAOi+wAAAcwAAAAaaGVhZGL+Q84AAACs" +
+        "AAAANmhoZWEHCgOfAAAA5AAAACRobXR4BGUAAAAAAYgAAAAGbG9jYQANAAAAAAHEAAAABm1heHAABAAGAAABCAAAACBuYW1l" +
+        "Dj8kzgAAAegAAADScG9zdAADAAAAAAK8AAAAIAABAAAAAQAA2dvxG18PPPUAAwPoAAAAAAAAAAAAAAAAAAAAAAB9AAADawLu" +
+        "AAAAAwACAAAAAAAAAAEAAAMg/zgAAAPoAH0AfQNrAAEAAAAAAAAAAAAAAAAAAAABAAEAAAACAAQAAQAAAAAAAgAAAAAAAAAA" +
+        "AAAAAAAAAAAAAwPoAZAABQAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAPz8/PwAA" +
+        "AC4ALgMg/zgAAAMgAMgAAAAAAAAAAAAAAAAAAAAgAAAD6AAAAH0AAAAAAAIAAAADAAAAFAADAAEAAAAUAAQAIAAAAAQABAAB" +
+        "AAAALv//AAAALv///9MAAQAAAAAAAAAAAA0AAAABAH0AAANrAu4AAwAAMxEhEX0C7gLu/RIAAAAAAAAGAE4AAwABBAkAAQAW" +
+        "AAAAAwABBAkAAgAOABYAAwABBAkAAwAmACQAAwABBAkABAAmACQAAwABBAkABQAWAEoAAwABBAkABgAkAGAASwBhAG4AdgBh" +
+        "AHMAIABUAGUAcwB0AFIAZQBnAHUAbABhAHIASwBhAG4AdgBhAHMAIABUAGUAcwB0ACAAUgBlAGcAdQBsAGEAcgBWAGUAcgBz" +
+        "AGkAbwBuACAAMQAuADAASwBhAG4AdgBhAHMAVABlAHMAdAAtAFIAZQBnAHUAbABhAHIAAAADAAAAAAAAAAAAAAAAAAAAAAAA" +
+        "AAAAAAAAAAAAAAAA"

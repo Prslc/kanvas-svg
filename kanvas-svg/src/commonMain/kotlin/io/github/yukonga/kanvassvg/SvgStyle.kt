@@ -25,8 +25,11 @@ private val initialStyles = mapOf(
     "dominant-baseline" to "auto", "enable-background" to "accumulate", "fill" to "black",
     "fill-opacity" to "1", "fill-rule" to "nonzero", "filter" to "none", "flood-color" to "black",
     "flood-opacity" to "1", "font-family" to "sans-serif", "font-feature-settings" to "normal",
-    "font-kerning" to "auto", "font-size" to "16", "font-size-adjust" to "none",
-    "font-stretch" to "normal", "font-style" to "normal", "font-variant" to "normal", "font-variant-caps" to "normal",
+    "font-kerning" to "auto", "font-optical-sizing" to "auto", "font-size" to "16", "font-size-adjust" to "none",
+    "font-stretch" to "normal", "font-style" to "normal",
+    "font-synthesis-weight" to "auto", "font-synthesis-style" to "auto",
+    "font-synthesis-small-caps" to "auto", "font-synthesis-position" to "auto",
+    "font-variant" to "normal", "font-variant-caps" to "normal",
     "font-variant-ligatures" to "normal", "font-variant-numeric" to "normal", "font-variant-position" to "normal",
     "font-variant-east-asian" to "normal", "font-variation-settings" to "normal",
     "font-weight" to "400",
@@ -136,6 +139,7 @@ internal class SvgStyles(
     private val defaultFontFamily: String? = null,
     private val loadWebFont: ((SvgFontSource, String?, Int, Boolean) -> SvgResolvedFont?)? = null,
     private val defaultColor: String? = null,
+    private val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
 ) {
     var sourceDocument: SvgDocument? = null
         private set
@@ -163,7 +167,7 @@ internal class SvgStyles(
         private set
     private var nextRule = 0
     private val cssFontFaces = ArrayList<SvgFontFace>()
-    val documentFonts by lazy { SvgDocumentFonts(root, cssFontFaces) }
+    val documentFonts by lazy { SvgDocumentFonts(root, cssFontFaces, detachedSubtrees) }
     val fonts: SvgFontResources?
 
     fun updateViewport(viewport: SvgViewport) {
@@ -188,7 +192,11 @@ internal class SvgStyles(
         if (styleSheetPass != null) {
             styleSheets?.links?.forEach { readStyleSheet(it, null) }
         }
-        index(root)
+        index(root, detached = false)
+        for (detached in detachedSubtrees) {
+            links[detached.node] = NodeLinks(detached.parent, previous = null, last = false, position = 0)
+            index(detached.node, detached = true)
+        }
         styleSheets?.additionalCss?.let { readRules(it) }
         cssLayers.assignOrder(FIRST_CSS_LAYER)
         fonts = if (loadWebFont != null && cssFontFaces.any { it.webSources.isNotEmpty() }) {
@@ -232,7 +240,7 @@ internal class SvgStyles(
     var hasExternalNodeReferences = false
         private set
 
-    private fun index(node: SvgNode) {
+    private fun index(node: SvgNode, detached: Boolean) {
         if (!hasColorInterpolationDeclarations) {
             val inline = node["style"]
             hasColorInterpolationDeclarations = node["color-interpolation"] != null || inline != null &&
@@ -252,7 +260,7 @@ internal class SvgStyles(
             }
         }
         if (node["z-index"] != null || node["style"]?.contains("z-index", ignoreCase = true) == true) hasStackLevels = true
-        if (styleSheetPass != null && node.isXhtml && node.name == "link" && isCssMimeType(node["type"])) {
+        if (!detached && styleSheetPass != null && node.isXhtml && node.name == "link" && isCssMimeType(node["type"])) {
             val href = node["href"]?.takeIf(String::isNotBlank)
             val relation = node["rel"]?.lowercase()?.split(cssWhitespace).orEmpty()
             if (href != null && "stylesheet" in relation && "alternate" !in relation && node["disabled"] == null
@@ -260,7 +268,7 @@ internal class SvgStyles(
                 readStyleSheet(SvgStyleSheetLink(href, node["media"]?.takeIf(String::isNotBlank)), inlineSheetUri(node.xmlBase))
             }
         }
-        if (node.name == "style" && isCssMimeType(node["type"])) {
+        if (!detached && node.name == "style" && isCssMimeType(node["type"])) {
             val media = node["media"]
             if (media.isNullOrBlank() || matchesMedia(withoutCssComments(media, separateTokens = true))) {
                 readRules(buildString {
@@ -276,7 +284,7 @@ internal class SvgStyles(
             val element = child.name != "#text"
             links[child] = NodeLinks(node, previous, child === last, if (element) ++position else 0)
             if (element) {
-                index(child)
+                index(child, detached)
                 previous = child
             }
         }
@@ -621,7 +629,8 @@ internal class SvgStyles(
                 // SVG 2 §6.6 exposes only the text-decoration shorthand as a presentation attribute.
                 // CSS Transforms 2 individual properties (translate/rotate/scale) are CSS-only and collide with SVG attributes.
                 if (property in initialStyles && property !in xhtmlInitialStyles && property !in cssObjectStyles &&
-                    property !in cssFontSettingProperties && property !in cssOnlyTransformProperties &&
+                    property !in cssFontSettingProperties && property !in cssFontSynthesisProperties &&
+                    property !in cssOnlyTransformProperties &&
                     property != "text-decoration-style" && property != "text-decoration-color" &&
                     property != "text-decoration-thickness" && property != "text-underline-offset" && property != "font-variant-caps" &&
                     property != "text-transform" && property != "tab-size"
@@ -727,7 +736,9 @@ internal class SvgStyles(
                     "text-decoration-style", "alignment-baseline", "baseline-shift", "paint-order", "vector-effect", "mask-type", "direction", "unicode-bidi",
                     "line-break", "overflow-wrap", "word-break", "writing-mode", "text-orientation", "enable-background",
                     "text-overflow", "white-space-collapse", "text-wrap-mode", "line-increment", "text-align", "display-align",
-                    "text-transform", "font-variant-caps" -> value.lowercase()
+                    "text-transform", "font-variant-caps", "font-optical-sizing",
+                    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
+                    "pointer-events" -> value.lowercase()
                     else -> value
                 }
             }
@@ -1072,7 +1083,10 @@ private class CascadeRollback(winner: CascadedValue, alternatives: Collection<Ca
 
 private val cssFontSettingProperties = setOf(
     "font-variant-ligatures", "font-variant-numeric", "font-variant-position", "font-variant-east-asian",
-    "font-feature-settings", "font-variation-settings",
+    "font-feature-settings", "font-variation-settings", "font-optical-sizing",
+)
+private val cssFontSynthesisProperties = listOf(
+    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
 )
 private val firstLetterProperties = setOf(
     "font-family", "font-size", "font-size-adjust", "font-style", "font-variant", "font-weight", "font-stretch", "font-kerning",
@@ -1080,7 +1094,7 @@ private val firstLetterProperties = setOf(
     "stroke-linejoin", "stroke-miterlimit", "stroke-dasharray", "stroke-dashoffset", "paint-order", "opacity",
     "letter-spacing", "word-spacing", "kerning", "text-decoration", "text-decoration-style", "text-decoration-color",
     "line-height", "alignment-baseline", "baseline-shift",
-) + cssFontSettingProperties
+) + cssFontSettingProperties + cssFontSynthesisProperties
 private enum class SheetPreamble { Start, Imports, Namespaces, Body }
 private val preambleEndingRules = setOf("media", "supports", "font-face", "color-profile")
 private data class StyleRule(
@@ -1842,6 +1856,7 @@ private fun styleDeclarations(
         "font" -> fontShorthandProperties
         "font-width" -> if (presentation) return emptyList() else listOf("font-stretch")
         "font-variant" -> fontVariantProperties
+        "font-synthesis" -> if (presentation) return emptyList() else cssFontSynthesisProperties
         "white-space" -> whiteSpaceProperties
         "vertical-align" -> verticalAlignProperties
         "word-wrap" -> listOf("overflow-wrap")
@@ -1892,6 +1907,7 @@ private fun validatedStyleDeclarations(
         }
         "font" -> return fontDeclarations(value, important).orEmpty()
         "font-variant" -> return fontVariantDeclarations(value, important)
+        "font-synthesis" -> return fontSynthesisDeclarations(value, important).orEmpty()
         in xhtmlShorthands -> {
             val components = cssWideKeyword(value)?.let { keyword -> xhtmlShorthands.getValue(name).map { it to keyword } }
                 ?: expandXhtmlShorthand(name, value) ?: return emptyList()
@@ -2012,6 +2028,19 @@ private fun fontVariantDeclarations(value: String, important: Boolean): List<Dec
         Declaration("font-variant-numeric", components.numeric, important),
         Declaration("font-variant-position", components.position, important),
         Declaration("font-variant-east-asian", components.eastAsian, important),
+    )
+}
+
+private fun fontSynthesisDeclarations(value: String, important: Boolean): List<Declaration>? {
+    cssWideKeyword(value)?.let { keyword ->
+        return cssFontSynthesisProperties.map { Declaration(it, keyword, important) }
+    }
+    val components = svgFontSynthesisComponents(value) ?: return null
+    return listOf(
+        Declaration("font-synthesis-weight", components.weight, important),
+        Declaration("font-synthesis-style", components.style, important),
+        Declaration("font-synthesis-small-caps", components.smallCaps, important),
+        Declaration("font-synthesis-position", components.position, important),
     )
 }
 
@@ -2304,6 +2333,11 @@ private fun validStyleValue(property: String, value: String, substituted: Boolea
         }
         "text-rendering" -> keyword == "auto" || keyword == "optimizespeed" ||
             keyword == "optimizelegibility" || keyword == "geometricprecision"
+        "pointer-events" -> when (keyword) {
+            "auto", "bounding-box", "visiblepainted", "visiblefill", "visiblestroke", "visible",
+            "painted", "fill", "stroke", "all", "none" -> true
+            else -> false
+        }
         "paint-order" -> svgPaintOrder(value) != null
         "color-interpolation", "color-interpolation-filters" -> keyword == "auto" || keyword == "srgb" || keyword == "linearrgb"
         "filter" -> cssFilters(value) != null
@@ -2370,6 +2404,9 @@ private fun validStyleValue(property: String, value: String, substituted: Boolea
         }
         "letter-spacing", "word-spacing" -> keyword == "normal" || svgLength(value, 100f, Float.NaN, viewport = geometryValidationViewport).isFinite()
         "font-kerning" -> keyword == "auto" || keyword == "normal" || keyword == "none"
+        "font-optical-sizing",
+        "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position" ->
+            keyword == "auto" || keyword == "none"
         "font-variant-caps" -> svgCapsFeatures(value) != null
         "font-variant-ligatures" -> svgLigatureFeatures(value) != null
         "font-variant-numeric" -> svgNumericFeatures(value) != null

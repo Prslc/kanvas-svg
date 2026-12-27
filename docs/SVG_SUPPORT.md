@@ -12,7 +12,7 @@ Baseline: [W3C SVG 2 Candidate Recommendation](https://www.w3.org/TR/SVG2/) and 
 | Area | Status | Notes |
 | --- | --- | --- |
 | SVG / SVGZ & XML | Supported | UTF-8/UTF-16, SVGZ (`Static` only), unnamespaced root `<svg>`, `xml:base`, bounded internal `<!ENTITY>` & `ID` `<!ATTLIST>` (no external entities). `on*` attributes ignored in `Static`, rejected in `Readme`. |
-| Structural elements | Supported | `<svg>`, `<g>`, `<defs>`, `<symbol>`, `<use>` (shadow inheritance), `<a>` (`linkRegions` / `hitTest` honoring `pointer-events` & `visibility`), `<title>` / `<desc>` (exposed on `ParsedSvgDocument`), `<metadata>`. |
+| Structural elements | Supported | `<svg>`, `<g>`, `<defs>`, `<symbol>`, `<use>` (shadow inheritance & IDs inside unknown SVG containers), `<a>` (`linkRegions` / `hitTest` honoring all SVG 2 `pointer-events` visibility rules), `<title>` / `<desc>` (exposed on `ParsedSvgDocument`), `<metadata>`. |
 | Conditional processing | Supported | `<switch>`, `requiredFeatures` (SVG 1.1 static + `SVG-static`, Tiny 1.2 static), `requiredExtensions` (XHTML), `requiredFormats`, `requiredFonts`, `systemLanguage`. |
 | Views & overrides | Supported | `<view>`, `#id`, `#svgView(...)`, `xpointer(id(...))`, plus `SvgRenderOptions` overrides (`viewBox`, `preserveAspectRatio`, `targetId`, `renderDpi`). |
 | `SvgInput.Readme` | Supported | Sanitized subset rejecting SVGZ, `<!DOCTYPE>`, PIs, `on*`, `style`/`<style>`, `<image>`, `<foreignObject>`, and external callbacks. |
@@ -50,8 +50,8 @@ Baseline: [W3C SVG 2 Candidate Recommendation](https://www.w3.org/TR/SVG2/) and 
 | --- | --- | --- |
 | Text layout & BiDi | Supported | `<text>`, `<tspan>`, `<textPath>` (`startOffset`, `side`, `method="stretch"`), `<tref>`, `<altGlyph>`, per-glyph positioning/`rotate`, `textLength`/`lengthAdjust`, `inline-size` wrapping, Tiny 1.2 `<textArea>`/`<tbreak>`, BiDi (`plaintext`/isolates), vertical `writing-mode`/`text-orientation`, baselines. |
 | White space & wrapping | Supported | CSS Text 3–4 (`white-space`, `tab-size`, `text-transform`, `word-break`, `overflow-wrap`, `line-break`, CJK kinsoku), `text-overflow: clip \| ellipsis`. |
-| Fonts & decorations | Supported | System fonts, `SvgFontResolver`, `@font-face` (TTF/OTF/TTC/WOFF, platform-dependent WOFF2), SVG `<font>`, variable axes + `font-variation-settings`, OpenType features (`font-feature-settings`, `font-variant` `caps`/`ligatures`/`numeric`/`position`/`east-asian`), `font-size-adjust`, `font-stretch`/`font-width`, `text-rendering` (`optimizeSpeed` disables AA), `text-decoration-*`/`text-underline-offset` (painted with element `fill`/`stroke` per SVG 2 §11.11). |
-| `<foreignObject>` XHTML | Partial | Static block/inline, floats, tables, Flexbox, CSS Grid, `position` + `z-index`, `border-radius`, `box-shadow`, `outline` (solid), backgrounds, `<img>`/`<svg>`. Simplified multi-level stacking contexts. |
+| Fonts & decorations | Supported | System fonts, `SvgFontResolver`, `@font-face` (TTF/OTF/TTC/WOFF, platform-dependent WOFF2), SVG `<font>`, variable axes + `font-variation-settings` / `font-optical-sizing`, `font-synthesis`, OpenType features (`font-feature-settings`, `font-variant` `caps`/`ligatures`/`numeric`/`position`/`east-asian`), `font-size-adjust`, `font-stretch`/`font-width`, `text-rendering` (`optimizeSpeed` disables AA), `text-decoration-*`/`text-underline-offset` (painted with element `fill`/`stroke` per SVG 2 §11.11). |
+| `<foreignObject>` XHTML | Partial | Static block/inline, floats, tables, Flexbox, CSS Grid, `position` + `z-index`, `border-radius`, `box-shadow`, `outline`, backgrounds, `<img>`/`<svg>`. Simplified multi-level stacking contexts. |
 
 ## 6. Out of Scope
 

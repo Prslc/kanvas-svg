@@ -12,7 +12,11 @@ internal typealias SvgFontTargetLookup = (String, SvgNode, String?) -> SvgFontTa
 internal fun SvgStyles.passesFontConditions(node: SvgNode, target: SvgFontTargetLookup): Boolean =
     node.passesRenderingConditions(fonts) { documentFonts.supportsFamily(it, target) }
 
-internal class SvgDocumentFonts(private val root: SvgNode, cssFaces: List<SvgFontFace>) {
+internal class SvgDocumentFonts(
+    private val root: SvgNode,
+    cssFaces: List<SvgFontFace>,
+    detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
+) {
     private val fonts = HashMap<SvgNode, SvgDocumentFont>()
     private val glyphs = HashMap<SvgNode, SvgFontGlyph>()
     private val faces = HashMap<String, MutableList<SvgFontFace>>()
@@ -32,6 +36,7 @@ internal class SvgDocumentFonts(private val root: SvgNode, cssFaces: List<SvgFon
             for (child in node.children) index(child, node)
         }
         index(root, null)
+        for (detached in detachedSubtrees) index(detached.node, detached.parent)
         for (face in cssFaces) register(face)
     }
 
