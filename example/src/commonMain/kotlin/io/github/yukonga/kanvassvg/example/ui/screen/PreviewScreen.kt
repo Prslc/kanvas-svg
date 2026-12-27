@@ -1006,7 +1006,7 @@ private fun AnimationPlaybackCard(
     } else {
         "${formatOneDecimal(currentTime / 1000.0)}s · ∞"
     }
-    val speedIndex = SpeedOptions.indexOfFirst { abs(it - controller.speed) < 0.05f }.coerceAtLeast(1)
+    val speedIndex = SpeedOptions.indexOfFirst { abs(it - controller.speed) < 0.05f }.let { if (it >= 0) it else 1 }
 
     Card(
         modifier = modifier.fillMaxWidth(),
