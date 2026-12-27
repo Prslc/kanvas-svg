@@ -25,7 +25,7 @@ internal object SvgSampleCatalog {
             id = "shapes-gradients",
             title = "Gradients & Paths",
             category = "Painting",
-            description = "Linear and radial gradients, cubic Bezier paths, dashed strokes, and alpha layering.",
+            description = "Gradients, Bezier paths, and dashed strokes.",
             suggestedCssPresets = listOf(
                 CssPreset("Warm Accent", ".accent-ring { stroke: #f59e0b; }"),
                 CssPreset("Wireframe", "path, circle { fill-opacity: 0.15; stroke: #38bdf8; stroke-width: 2; }"),
@@ -68,7 +68,7 @@ internal object SvgSampleCatalog {
             id = "dark-mode-css",
             title = "Dark Mode & CSS",
             category = "Styling",
-            description = "Responds to prefers-color-scheme media queries and CSS custom properties when toggling Dark Mode.",
+            description = "CSS variables and prefers-color-scheme.",
             suggestedCssPresets = listOf(
                 CssPreset("Force Emerald", ":root { --accent: #10b981; --accent-soft: #064e3b; }"),
                 CssPreset("High Contrast", ".card { stroke-width: 4; }"),
@@ -123,7 +123,7 @@ internal object SvgSampleCatalog {
             id = "filters-effects",
             title = "Filters & Shadows",
             category = "Effects",
-            description = "SVG filter primitives including feDropShadow, feGaussianBlur, and feMerge.",
+            description = "feDropShadow, feGaussianBlur, and feMerge.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
                   <defs>
@@ -160,7 +160,7 @@ internal object SvgSampleCatalog {
             id = "clip-mask-pattern",
             title = "Clip, Mask & Pattern",
             category = "Compositing",
-            description = "Repeating pattern tile, clipPath window, luminance mask gradient, and <use> instances.",
+            description = "Pattern tiles, clipPath, mask, and <use>.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
                   <defs>
@@ -203,7 +203,7 @@ internal object SvgSampleCatalog {
             id = "typography",
             title = "Typography & Text",
             category = "Text",
-            description = "Text anchors, tspan styling, decorations, and textPath curved layout.",
+            description = "Text anchors, tspan styles, and textPath.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
                   <defs>
@@ -227,7 +227,7 @@ internal object SvgSampleCatalog {
             id = "fragments",
             title = "ViewBox & Fragments",
             category = "Linking",
-            description = "Named <view> fragments and svgView(...) viewport expressions inside a single sprite SVG.",
+            description = "Named <view> and svgView(...) fragments.",
             suggestedFragments = listOf("", "icon-sun", "icon-moon", "icon-star", "svgView(viewBox(120,0,120,120))"),
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 120" width="360" height="120">
@@ -256,7 +256,7 @@ internal object SvgSampleCatalog {
             id = "external-resources",
             title = "External Assets",
             category = "Resolvers",
-            description = "Loads sample://theme.css via SvgStyleSheetLoader and sample://badge.svg via SvgImageResolver.",
+            description = "In-memory CSS and image resolvers.",
             svg = """
                 <?xml-stylesheet type="text/css" href="$SAMPLE_THEME_CSS_URI"?>
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 160" width="360" height="160">
@@ -273,7 +273,7 @@ internal object SvgSampleCatalog {
             id = "smil-motion",
             title = "SMIL & Motion Path",
             category = "Animation",
-            description = "Declarative SMIL <animateMotion>, <mpath>, <animateTransform>, and <animate> — works in both Default and Readme modes.",
+            description = "SMIL motion, transforms, and Readme-safe animation.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
                   <defs>
@@ -322,7 +322,7 @@ internal object SvgSampleCatalog {
             id = "css-keyframes",
             title = "CSS Keyframes & Motion",
             category = "Animation",
-            description = "CSS @keyframes, cubic-bezier easing, CSS Motion Path 1 (offset-path / offset-distance), and theme variables.",
+            description = "CSS @keyframes, Motion Path, and theme vars.",
             suggestedCssPresets = listOf(
                 CssPreset("Emerald Accent", ":root { --accent: #10b981; --accent2: #34d399; }"),
                 CssPreset("Amber Accent", ":root { --accent: #f59e0b; --accent2: #fb7185; }"),
@@ -394,7 +394,7 @@ internal object SvgSampleCatalog {
             id = "interactive-controls",
             title = "Hover, Transition & Click",
             category = "Interactive",
-            description = "Exact pointer-events hit-testing driving :hover/:active CSS transitions and SMIL click events.",
+            description = ":hover/:active transitions and SMIL clicks.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 220" width="360" height="220">
                   <style>
@@ -451,7 +451,7 @@ internal object SvgSampleCatalog {
             id = "readme-restricted",
             title = "Default vs Readme",
             category = "Modes",
-            description = "Uses <style> and <foreignObject>: valid in SvgInput.Default, rejected with InvalidInput in SvgInput.Readme.",
+            description = "<style> and <foreignObject> mode check.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 160" width="360" height="160">
                   <style>

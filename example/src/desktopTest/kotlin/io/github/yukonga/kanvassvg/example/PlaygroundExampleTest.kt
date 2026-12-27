@@ -1,9 +1,21 @@
 package io.github.yukonga.kanvassvg.example
 
+import androidx.compose.ui.ExperimentalComposeUiApi
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.graphics.asComposeImageBitmap
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import io.github.yukonga.kanvassvg.example.ui.screen.OptionsScreen
+import io.github.yukonga.kanvassvg.example.ui.theme.AppColorMode
+import io.github.yukonga.kanvassvg.example.ui.theme.PageBackdropBox
+import io.github.yukonga.kanvassvg.example.ui.theme.PlaygroundTheme
 import io.github.yukonga.kanvassvg.SvgAnimationController
 import io.github.yukonga.kanvassvg.SvgFailureReason
 import io.github.yukonga.kanvassvg.SvgInput
@@ -306,6 +318,100 @@ class PlaygroundExampleTest {
         controller.advance(500_000_000L)
         val clicked = assertNotNull(interactiveDoc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f })))
         assertFalse(readAllPixels(hovered.bitmap).contentEquals(readAllPixels(clicked.bitmap)), "Click ripple should change pixels")
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun optionsScreenAndTabSwitchComposeAndRenderWithoutCrashing() {
+        // Test OptionsScreen directly in both wide (two-column) and narrow (single-column) layouts.
+        for ((w, h) in listOf(1280 to 820, 420 to 800)) {
+            val scene = ImageComposeScene(width = w, height = h, density = Density(1f)) {
+                PlaygroundTheme(colorMode = AppColorMode.Light, blurEnabled = true) {
+                    PageBackdropBox {
+                        OptionsScreen(
+                            config = PlaygroundRenderConfig(),
+                            effectiveRenderMode = RenderMode.GpuDirect,
+                            activeSample = SvgSampleCatalog.samples.first { it.id == "smil-motion" },
+                            sourceLabel = "SMIL & Motion Path",
+                            colorMode = AppColorMode.Light,
+                            blurEnabled = true,
+                            bottomInnerPadding = 0.dp,
+                            onConfigChange = {},
+                            onColorModeChange = {},
+                            onBlurEnabledChange = {},
+                            onResetSample = {},
+                        )
+                    }
+                }
+            }
+            try {
+                scene.render(0L)
+                scene.render(16_000_000L)
+            } finally {
+                scene.close()
+            }
+        }
+
+        // Test full Playground app and click the real Options & Source tabs across all layout breakpoints.
+        fun findNodeByLabel(node: SemanticsNode, label: String): SemanticsNode? {
+            val desc = node.config.getOrElse(SemanticsProperties.ContentDescription) { emptyList() }
+            val text = node.config.getOrElse(SemanticsProperties.Text) { emptyList() }.map { it.text }
+            if (label in desc || label in text) return node
+            for (child in node.children) {
+                findNodeByLabel(child, label)?.let { return it }
+            }
+            return null
+        }
+        for ((w, h) in listOf(1280 to 820, 720 to 820, 420 to 800)) {
+            val scene = ImageComposeScene(width = w, height = h, density = Density(1f)) {
+                KanvasSvgExampleApp()
+            }
+            try {
+                var t = 0L
+                fun pump(frames: Int = 10, sleepMs: Long = 0L) {
+                    if (sleepMs > 0L) Thread.sleep(sleepMs)
+                    repeat(frames) {
+                        scene.render(t)
+                        t += 16_000_000L
+                    }
+                }
+                pump(5, sleepMs = 150L)
+                // Open sample picker, select a dynamic sample, then switch to Options and Source!
+                val sampleCard = scene.semanticsOwners.firstNotNullOfOrNull { owner ->
+                    findNodeByLabel(owner.unmergedRootSemanticsNode, "Gradients & Paths")
+                }
+                if (sampleCard != null) {
+                    val c = sampleCard.boundsInRoot.center
+                    scene.sendPointerEvent(PointerEventType.Press, c)
+                    pump(2)
+                    scene.sendPointerEvent(PointerEventType.Release, c)
+                    pump(10)
+                    val smilItem = scene.semanticsOwners.firstNotNullOfOrNull { owner ->
+                        findNodeByLabel(owner.unmergedRootSemanticsNode, "SMIL & Motion Path")
+                    }
+                    if (smilItem != null) {
+                        val sc = smilItem.boundsInRoot.center
+                        scene.sendPointerEvent(PointerEventType.Press, sc)
+                        pump(2)
+                        scene.sendPointerEvent(PointerEventType.Release, sc)
+                        pump(10, sleepMs = 150L)
+                    }
+                }
+                for (tabLabel in listOf("Options", "Source", "Preview", "Options")) {
+                    val target = scene.semanticsOwners.firstNotNullOfOrNull { owner ->
+                        findNodeByLabel(owner.unmergedRootSemanticsNode, tabLabel)
+                    }
+                    assertNotNull(target, "Could not find tab '$tabLabel' at ${w}x$h")
+                    val center = target.boundsInRoot.center
+                    scene.sendPointerEvent(PointerEventType.Press, center)
+                    pump(2)
+                    scene.sendPointerEvent(PointerEventType.Release, center)
+                    pump(25, sleepMs = 50L)
+                }
+            } finally {
+                scene.close()
+            }
+        }
     }
 
     private fun readAllPixels(bitmap: ImageBitmap): IntArray {
