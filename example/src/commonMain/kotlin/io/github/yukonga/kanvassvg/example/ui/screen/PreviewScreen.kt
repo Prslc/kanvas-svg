@@ -81,7 +81,9 @@ import androidx.compose.ui.unit.sp
 import io.github.yukonga.kanvassvg.SvgAnimationController
 import io.github.yukonga.kanvassvg.SvgResult
 import io.github.yukonga.kanvassvg.rememberSvgAnimationController
+import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
+import top.yukonga.miuix.kmp.basic.Icon
 import top.yukonga.miuix.kmp.basic.Slider
 import top.yukonga.miuix.kmp.basic.TextButton
 import io.github.yukonga.kanvassvg.example.PlaygroundRenderConfig
@@ -1008,36 +1010,59 @@ private fun AnimationPlaybackCard(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
+                val controlHeight = 40.dp
+                val tabInnerCorner = 8.dp
+                val controlOuterCorner = tabInnerCorner + 5.dp
+                val controlTextStyle = MiuixTheme.textStyles.button.copy(fontSize = 14.sp)
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TextButton(
-                        text = if (controller.isPlaying) "Pause" else "Play",
+                    Button(
                         onClick = { if (controller.isPlaying) controller.pause() else controller.play() },
+                        modifier = Modifier.size(controlHeight),
+                        cornerRadius = controlOuterCorner,
+                        minWidth = controlHeight,
+                        minHeight = controlHeight,
                         colors = if (controller.isPlaying) {
-                            ButtonDefaults.textButtonColors()
+                            ButtonDefaults.buttonColors()
                         } else {
-                            ButtonDefaults.textButtonColorsPrimary()
+                            ButtonDefaults.buttonColorsPrimary()
                         },
-                        insideMargin = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-                    )
+                        insideMargin = PaddingValues(0.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (controller.isPlaying) PlaygroundSymbols.Pause else PlaygroundSymbols.Play,
+                            contentDescription = if (controller.isPlaying) "Pause" else "Play",
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                     TextButton(
                         text = "0s",
                         onClick = { controller.seekTo(0L) },
-                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                        modifier = Modifier.height(controlHeight),
+                        cornerRadius = controlOuterCorner,
+                        minWidth = controlHeight,
+                        minHeight = controlHeight,
+                        insideMargin = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                        textStyle = controlTextStyle,
                     )
                     if (finiteDuration != null) {
                         TextButton(
                             text = if (controller.loop) "Loop On" else "Loop Off",
                             onClick = { controller.loop = !controller.loop },
+                            modifier = Modifier.height(controlHeight),
+                            cornerRadius = controlOuterCorner,
+                            minHeight = controlHeight,
                             colors = if (controller.loop) {
                                 ButtonDefaults.textButtonColorsPrimary()
                             } else {
                                 ButtonDefaults.textButtonColors()
                             },
-                            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            insideMargin = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
+                            textStyle = controlTextStyle,
                         )
                     }
                     TabRowWithContour(
@@ -1045,9 +1070,9 @@ private fun AnimationPlaybackCard(
                         selectedTabIndex = speedIndex,
                         onTabSelected = { controller.speed = SpeedOptions[it] },
                         colors = TabRowDefaults.tabRowColors(),
-                        height = 36.dp,
+                        height = controlHeight,
                         minWidth = 40.dp,
-                        cornerRadius = 8.dp,
+                        cornerRadius = tabInnerCorner,
                         modifier = Modifier.weight(1f),
                     )
                 }

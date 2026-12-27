@@ -6,7 +6,9 @@ import top.yukonga.miuix.kmp.icon.symbol.Close1
 import top.yukonga.miuix.kmp.icon.symbol.ControlCenter
 import top.yukonga.miuix.kmp.icon.symbol.MoveFile
 import top.yukonga.miuix.kmp.icon.symbol.NotesFill
+import top.yukonga.miuix.kmp.icon.symbol.Pause
 import top.yukonga.miuix.kmp.icon.symbol.Photos
+import top.yukonga.miuix.kmp.icon.symbol.Play
 import top.yukonga.miuix.kmp.icon.symbol.Undo
 import top.yukonga.miuix.kmp.symbol.toImageVector
 
@@ -17,4 +19,6 @@ internal object PlaygroundSymbols {
     val OpenFile by lazy { MiuixIcons.Symbol.MoveFile.toImageVector(defaultSize = 28.dp) }
     val Reset by lazy { MiuixIcons.Symbol.Undo.toImageVector(defaultSize = 28.dp) }
     val Close by lazy { MiuixIcons.Symbol.Close1.toImageVector(defaultSize = 28.dp) }
+    val Play by lazy { MiuixIcons.Symbol.Play.toImageVector(defaultSize = 20.dp) }
+    val Pause by lazy { MiuixIcons.Symbol.Pause.toImageVector(defaultSize = 20.dp) }
 }
