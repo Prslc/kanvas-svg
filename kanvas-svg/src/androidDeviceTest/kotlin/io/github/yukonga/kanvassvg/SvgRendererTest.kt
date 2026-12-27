@@ -919,6 +919,32 @@ class SvgRendererTest {
         }
     }
 
+    @Test
+    fun smilDeclarativeAnimationsSampleCorrectlyOnAndroid() {
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="60" height="30">
+                <rect id="box" x="0" y="5" width="20" height="20" fill="#ff0000">
+                    <animate attributeName="x" from="0" to="40" dur="1s" fill="freeze"/>
+                    <animate attributeName="fill" values="#ff0000;#00ff00" dur="1s" fill="freeze"/>
+                </rect>
+            </svg>
+        """.trimIndent()
+        val doc = checkNotNull(parseSvgDocument(svg, SvgParseOptions { input = SvgInput.Readme }))
+        assertTrue(doc.isAnimated)
+        assertEquals(1000L, doc.animationDurationMillis)
+
+        val endBitmap = checkNotNull(doc.render(SvgRenderOptions {
+            maxRasterScale = 1f
+            sampleTimeMillis = 1000L
+        })).bitmap.asAndroidBitmap()
+        try {
+            assertEquals(Color.GREEN, endBitmap.getPixel(50, 15))
+            assertEquals(Color.TRANSPARENT, endBitmap.getPixel(10, 15))
+        } finally {
+            endBitmap.recycle()
+        }
+    }
+
     private fun render(body: String, input: SvgInput = SvgInput.Default, assertions: (Bitmap) -> Unit) {
         val bitmap = checkNotNull(decode(body, input)).bitmap.asAndroidBitmap()
         try {

@@ -204,21 +204,26 @@ private class SkikoTextLayout(
         if (area != null && node.name == "textPath") return
         val font = SkikoTextFont(style)
         val positioned = wrapWidth == null || node.name == "textPath" || parent?.onPath != null
-        val textLength = if (positioned) svgGeometrySize(node["textLength"], inlineExtent, Float.NaN, font.size, viewport) else Float.NaN
-        val positions = if (area == null) SvgTextPositions(node, viewport, font.size, parent?.positions, positioned).let {
+        val textLength = if (positioned) svgGeometrySize(styles.attr(node, "textLength"), inlineExtent, Float.NaN, font.size, viewport) else Float.NaN
+        val positions = if (area == null) SvgTextPositions(node, viewport, font.size, parent?.positions, positioned, styles::attr).let {
             if (it.isEmpty) it.parent else it
         } else null
         val initialBreaks = forcedBreaks
         val adjustment = if (textLength.isNaN()) null else {
-            SvgTextLengthAdjustment(textLength, node["lengthAdjust"] == "spacingAndGlyphs", parent?.adjustment)
+            SvgTextLengthAdjustment(textLength, styles.attr(node, "lengthAdjust") == "spacingAndGlyphs", parent?.adjustment)
         }
         val onPath = if (node.name == "textPath") {
             if (parent?.onPath != null) return
             val curve = curves.resolve(node) ?: return
             if (curve.length <= 0f) return
-            val offset = svgTextPathOffset(node["startOffset"], curve.length, curve.declaredLength, font.size, viewport)
+            val offset = svgTextPathOffset(styles.attr(node, "startOffset"), curve.length, curve.declaredLength, font.size, viewport)
             if (!offset.isFinite()) return
-            TextOnPath(curve, offset, node["side"] == "right", node["method"] == "stretch", node["spacing"] == "auto")
+            TextOnPath(
+                curve, offset,
+                styles.attr(node, "side") == "right",
+                styles.attr(node, "method") == "stretch",
+                styles.attr(node, "spacing") == "auto",
+            )
         } else parent?.onPath
         val scope = textScope(style, font, positions, adjustment ?: parent?.adjustment, onPath, parent)
         if (parent == null) {

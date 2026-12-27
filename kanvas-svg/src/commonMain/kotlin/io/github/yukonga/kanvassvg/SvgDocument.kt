@@ -14,7 +14,7 @@ private val readmeElements = setOf(
     "text", "tspan", "linearGradient", "radialGradient", "stop", "clipPath", "mask", "metadata", "symbol", "use", "pattern",
     "filter", "feGaussianBlur", "feOffset", "feMerge", "feMergeNode", "feColorMatrix", "feBlend", "feFlood",
     "feComposite", "feDropShadow",
-)
+) + smilAnimationElements
 private val defaultElements = readmeElements + svgFontDefinitionElements + setOf(
     "altGlyph",
     "a", "switch", "style", "image", "foreignObject", "marker", "textPath", "tref", "textArea", "tbreak", "view", "solidColor", "feComponentTransfer",
@@ -23,7 +23,7 @@ private val defaultElements = readmeElements + svgFontDefinitionElements + setOf
     "color-profile",
 )
 private val gradientElements = setOf("linearGradient", "radialGradient")
-private val readmeHrefElements = gradientElements + setOf("use", "pattern")
+private val readmeHrefElements = gradientElements + setOf("use", "pattern") + smilAnimationElements
 private val readmePaint = setOf("fill", "stroke", "clip-path", "mask", "filter", "pattern")
 private val conditionalSeparator = Regex("[ \\t\\r\\n]+")
 private const val SVG11_FEATURE = "http://www.w3.org/TR/SVG11/feature#"
@@ -32,13 +32,13 @@ private val svg11Features = setOf(
     "ViewportAttribute", "Shape", "Text", "BasicText", "PaintAttribute", "BasicPaintAttribute", "OpacityAttribute",
     "GraphicsAttribute", "BasicGraphicsAttribute", "Marker", "ColorProfile", "Gradient", "Pattern", "Clip",
     "BasicClip", "Mask", "Filter", "BasicFilter", "Font", "BasicFont", "Hyperlinking", "Extensibility", "View",
-    "XlinkAttribute", "SVG-static",
+    "XlinkAttribute", "SVG-static", "Animation", "SVG-animation",
 ).mapTo(HashSet()) { SVG11_FEATURE + it }
 private const val SVG_TINY_FEATURE = "http://www.w3.org/Graphics/SVG/feature/1.2/#"
 private val svgTinyFeatures = setOf(
     "CoreAttribute", "Structure", "ConditionalProcessing", "ConditionalProcessingAttribute", "Image", "Shape",
     "Text", "PaintAttribute", "OpacityAttribute", "GraphicsAttribute", "Gradient", "SolidColor", "Hyperlinking",
-    "XlinkAttribute", "ViewportAttribute", "TextFlow", "Font",
+    "XlinkAttribute", "ViewportAttribute", "TextFlow", "Font", "Animation",
 ).mapTo(HashSet()) { SVG_TINY_FEATURE + it }
 
 internal val svgRasterMimeTypes = setOf("image/png", "image/jpeg", "image/gif", "image/webp", "image/avif")
@@ -125,7 +125,10 @@ internal class SvgDocument(
     private val referenceText: String = "",
     private val textIds: Map<String, TextSpan> = emptyMap(),
     val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
+    val input: SvgInput = SvgInput.Default,
 ) {
+    val smilPlan: SmilDocumentPlan by lazy { compileSmilDocumentPlan(this, input) }
+
     class TextSpan(val start: Int) {
         var end = start
     }
@@ -358,14 +361,23 @@ private fun parseSvg(
                     readmeHref = id
                 }
                 readme && value.contains("url(", ignoreCase = true) -> {
-                    require(key in readmePaint)
-                    val paint = requireNotNull(localPaint.matchEntire(value))
-                    require(paint.groups[4] == null || key == "fill" || key == "stroke")
-                    refs.add(key to paint.localPaintId())
+                    if (name in smilAnimationElements && key in setOf("from", "to", "by", "values")) {
+                        // Validated comprehensively below in validateReadmeSmilElement.
+                    } else {
+                        require(key in readmePaint)
+                        val paint = requireNotNull(localPaint.matchEntire(value))
+                        require(paint.groups[4] == null || key == "fill" || key == "stroke")
+                        refs.add(key to paint.localPaintId())
+                    }
                 }
             }
             attributes[key] = value
             if (key == "id" && !xhtml) svgId = value
+        }
+        if (readme && name in smilAnimationElements) {
+            validateReadmeSmilElement(name, attributes) { refAttr, refId ->
+                if (refAttr != "href") refs.add(refAttr to refId)
+            }
         }
         readmeHref?.let { refs.add("href" to it) }
         val children = ArrayList<SvgNode>()
@@ -458,6 +470,7 @@ private fun parseSvg(
         referenceText?.toString().orEmpty(),
         textIds.orEmpty(),
         detachedSubtrees.orEmpty(),
+        input,
     ).also {
         if (readme) validateReadmeReferences(it, references)
     }
@@ -491,6 +504,8 @@ private fun validateReadmeReferences(document: SvgDocument, references: List<Tri
             "href" -> when (source.name) {
                 "use" -> true
                 "pattern" -> target.name == "pattern"
+                "mpath" -> target.name in setOf("path", "rect", "circle", "ellipse", "line", "polyline", "polygon")
+                in smilActiveAnimationElements -> target.name !in smilAnimationElements && !target.isXhtml
                 else -> target.name in gradientElements
             }
             else -> true

@@ -8,13 +8,18 @@ import io.github.yukonga.kanvassvg.graphics.RectF
 internal const val MAX_TEXT_CHARACTERS = 8_192
 
 internal class SvgTextPositions(
-    node: SvgNode, viewport: SvgViewport, fontSize: Float, val parent: SvgTextPositions?, positioned: Boolean,
+    node: SvgNode,
+    viewport: SvgViewport,
+    fontSize: Float,
+    val parent: SvgTextPositions?,
+    positioned: Boolean,
+    attrOf: (SvgNode, String) -> String? = { n, k -> n[k] },
 ) {
-    val x = textPositionList(node["x"], viewport.width, fontSize, viewport)
-    val y = textPositionList(node["y"], viewport.height, fontSize, viewport)
-    val dx = if (positioned) textPositionList(node["dx"], viewport.width, fontSize, viewport) else emptyTextPositionList
-    val dy = if (positioned) textPositionList(node["dy"], viewport.height, fontSize, viewport) else emptyTextPositionList
-    val rotate = if (positioned) textPositionList(node["rotate"], 0f, fontSize, viewport, unitless = true) else emptyTextPositionList
+    val x = textPositionList(attrOf(node, "x"), viewport.width, fontSize, viewport)
+    val y = textPositionList(attrOf(node, "y"), viewport.height, fontSize, viewport)
+    val dx = if (positioned) textPositionList(attrOf(node, "dx"), viewport.width, fontSize, viewport) else emptyTextPositionList
+    val dy = if (positioned) textPositionList(attrOf(node, "dy"), viewport.height, fontSize, viewport) else emptyTextPositionList
+    val rotate = if (positioned) textPositionList(attrOf(node, "rotate"), 0f, fontSize, viewport, unitless = true) else emptyTextPositionList
     val isEmpty: Boolean get() = x.isEmpty() && y.isEmpty() && dx.isEmpty() && dy.isEmpty() && rotate.isEmpty()
     var index = 0
 }

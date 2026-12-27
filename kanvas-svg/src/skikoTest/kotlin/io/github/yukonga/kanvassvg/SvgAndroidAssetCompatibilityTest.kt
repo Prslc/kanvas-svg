@@ -19,8 +19,8 @@ class SvgAndroidAssetCompatibilityTest {
         val feature = "http://www.w3.org/TR/SVG11/feature#"
         val bytes = svg("""
             <switch>
-                <rect width="8" height="8" fill="blue" requiredFeatures="${feature}Gradient ${feature}Animation"/>
-                <rect width="8" height="8" fill="lime" requiredFeatures="${feature}Gradient ${feature}Pattern ${feature}Marker ${feature}Mask ${feature}Filter ${feature}Text ${feature}Font ${feature}Extensibility ${feature}XlinkAttribute"/>
+                <rect width="8" height="8" fill="blue" requiredFeatures="${feature}Gradient ${feature}Script"/>
+                <rect width="8" height="8" fill="lime" requiredFeatures="${feature}Gradient ${feature}Pattern ${feature}Marker ${feature}Mask ${feature}Filter ${feature}Text ${feature}Font ${feature}Extensibility ${feature}XlinkAttribute ${feature}Animation"/>
                 <rect width="8" height="8" fill="red"/>
             </switch>
         """)

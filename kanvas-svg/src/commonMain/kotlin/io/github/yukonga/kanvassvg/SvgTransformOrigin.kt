@@ -8,13 +8,14 @@ internal fun elementTransform(
     style: SvgStyle,
     viewport: SvgViewport,
     shapeResolver: ((String) -> ResolvedMotionPath?)? = null,
+    xmlTransform: String? = node["transform"],
     bounds: (Boolean) -> RectF?,
 ): Matrix? {
     val translate = style["translate"]?.takeUnless { it.equals("none", true) }
     val rotate = style["rotate"]?.takeUnless { it.equals("none", true) }
     val scale = style["scale"]?.takeUnless { it.equals("none", true) }
     val hasMotionPath = style.hasActiveMotionPath()
-    val value = (style["transform"] ?: node["transform"])?.takeUnless { it.equals("none", true) }
+    val value = (style["transform"] ?: xmlTransform)?.takeUnless { it.equals("none", true) }
     if (translate == null && rotate == null && scale == null && !hasMotionPath && value == null) return null
     if (value != null && isSvgTransformReference(value)) return null
 

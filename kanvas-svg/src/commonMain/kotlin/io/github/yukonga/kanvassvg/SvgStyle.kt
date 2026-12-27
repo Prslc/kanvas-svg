@@ -141,6 +141,7 @@ internal class SvgStyles(
     private val defaultColor: String? = null,
     private val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
     private val rootCssVariables: Map<String, String> = emptyMap(),
+    private val smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty,
 ) {
     var sourceDocument: SvgDocument? = null
         private set
@@ -188,6 +189,7 @@ internal class SvgStyles(
 
     fun elementIccProfile(name: String): SvgColorProfile? = elementIccProfiles?.get(name)
     fun cssIccProfile(name: String): SvgColorProfile? = cssIccProfiles?.get(name)
+    fun attr(node: SvgNode, name: String): String? = smilSample.getOrNode(node, name)
 
     init {
         if (styleSheetPass != null) {
@@ -617,16 +619,18 @@ internal class SvgStyles(
                 if (number.toFloatOrNull()?.let { it.isFinite() && it >= 0f } == true) apply(Declaration(property, value), PRESENTATION_STYLE, 0)
             }
         } else {
+            val smilXml = smilSample.xmlAttributesFor(node)
+            val effectiveAttributes = if (smilXml == null) node.attributes else LinkedHashMap<String, String>(node.attributes).apply { putAll(smilXml) }
             // CSS Transforms §6.1: the paint-server aliases participate in the transform cascade.
-            node.paintTransformAttribute()?.let { value ->
+            node.paintTransformAttribute(effectiveAttributes)?.let { value ->
                 for (declaration in styleDeclarations("transform", value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 0)
             }
             for (property in presentationShorthands) {
-                node[property]?.let { value ->
+                effectiveAttributes[property]?.let { value ->
                     for (declaration in styleDeclarations(property, value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 0)
                 }
             }
-            for ((property, value) in node.attributes) {
+            for ((property, value) in effectiveAttributes) {
                 // SVG 2 §6.6 exposes only the text-decoration shorthand as a presentation attribute.
                 // CSS Transforms 2 individual properties (translate/rotate/scale) are CSS-only and collide with SVG attributes.
                 if (property in initialStyles && property !in xhtmlInitialStyles && property !in cssObjectStyles &&
@@ -668,6 +672,18 @@ internal class SvgStyles(
         }
         spendSelectorWork(inline.size)
         for (declaration in inline) apply(declaration, INLINE_STYLE, 0)
+        val smilCss = smilSample.cssOverridesFor(node)
+        if (smilCss != null) {
+            spendSelectorWork(smilCss.size)
+            var smilOrder = 0
+            for ((prop, rawVal) in smilCss) {
+                val propKey = if (prop.startsWith("--")) prop else prop.lowercase()
+                val decls = styleDeclarations(propKey, rawVal).ifEmpty { styleDeclarations(propKey, rawVal, presentation = true) }
+                for (declaration in decls) {
+                    apply(declaration, SMIL_ANIMATION_STYLE, smilOrder++)
+                }
+            }
+        }
         if (node === root && parent == null && rootCssVariables.isNotEmpty()) {
             spendSelectorWork(rootCssVariables.size)
             var varOrder = 1
@@ -1027,7 +1043,7 @@ private class StyleCascade(
         val property = declaration.property
         val priority = when {
             !declaration.important -> layer.toLong()
-            layer == INLINE_STYLE -> IMPORTANT_STYLE
+            layer >= INLINE_STYLE -> IMPORTANT_STYLE
             else -> IMPORTANT_STYLE - layer
         }
         val old = winners[property]
@@ -1077,7 +1093,7 @@ private class CascadeRollback(winner: CascadedValue, alternatives: Collection<Ca
     private val candidates = alternatives.sortedByDescending(CascadedValue::priority)
     private var index = 0
     private var beforeLayer = winner.layer
-    private var normalOnly = winner.layer != INLINE_STYLE
+    private var normalOnly = winner.layer < INLINE_STYLE
 
     fun next(): CascadedValue? {
         while (index < candidates.size) {
@@ -1217,8 +1233,9 @@ private data class AttributeSelector(
 private const val UA_STYLE = 0
 private const val PRESENTATION_STYLE = 1
 private const val FIRST_CSS_LAYER = 2
-private const val UNLAYERED_STYLE = Int.MAX_VALUE - 1
-private const val INLINE_STYLE = Int.MAX_VALUE
+private const val UNLAYERED_STYLE = Int.MAX_VALUE - 4
+private const val INLINE_STYLE = Int.MAX_VALUE - 3
+private const val SMIL_ANIMATION_STYLE = Int.MAX_VALUE - 2
 private const val IMPORTANT_STYLE = 2L * Int.MAX_VALUE
 private const val MAX_SELECTOR_NESTING = 48
 private val markerProperties = listOf("marker-start", "marker-mid", "marker-end")
@@ -2939,9 +2956,10 @@ internal fun svgGradient(
     find: (SvgNode) -> SvgNode?,
     styleOf: (SvgNode, SvgStyle?, SvgUseShadow?) -> SvgStyle,
     colorFor: (SvgStyle, String) -> Int?,
+    attrOf: (SvgNode, String) -> String? = { n, k -> n[k] },
 ): Shader? {
     val style = styleOf(node, null, null)
-    val gradient = gradientAttributes(node, style.declaredTransform(), find)
+    val gradient = gradientAttributes(node, style.declaredTransform(), find, attrOf)
     val objectBounds = gradient.values["gradientUnits"]?.trim() != "userSpaceOnUse"
     if (objectBounds && bounds.isEmpty) return null
     val coordinates = if (objectBounds) viewport.userCoordinates(1f, 1f) else viewport
@@ -2959,7 +2977,7 @@ internal fun svgGradient(
         val opacity = stopStyle["stop-opacity"]?.let { cssFraction(it) } ?: 1.0
         val alpha = (Color.alpha(stopColor) * opacity).roundToInt()
         colors[index] = (stopColor and 0xffffff) or (alpha shl 24)
-        val offset = stop["offset"]?.let { cssFraction(it.trim()) }?.toFloat() ?: 0f
+        val offset = attrOf(stop, "offset")?.let { cssFraction(it.trim()) }?.toFloat() ?: 0f
         previous = maxOf(previous, offset)
         offsets[index] = previous
     }
@@ -3120,15 +3138,20 @@ internal fun srgbToLinear(channel: Int): Double {
 private fun linearToSrgb(value: Double): Int =
     cssByte(if (value <= 0.0031308) value * 12.92 else 1.055 * value.pow(1.0 / 2.4) - 0.055)
 
-private fun SvgNode.paintTransformAttribute(): String? = when (name) {
-    "linearGradient", "radialGradient" -> this["gradientTransform"]
-    "pattern" -> this["patternTransform"]
+private fun SvgNode.paintTransformAttribute(attrs: Map<String, String> = attributes): String? = when (name) {
+    "linearGradient", "radialGradient" -> attrs["gradientTransform"]
+    "pattern" -> attrs["patternTransform"]
     else -> null
 }
 
 // SVG 2 §14.1.1 copies the template attribute, not the template's computed CSS property.
-internal fun templatePaintTransform(node: SvgNode): String? = node.paintTransformAttribute()?.let {
-    withoutCssComments(it, separateTokens = true).trim().takeIf(::validSvgTransform)
+internal fun templatePaintTransform(node: SvgNode, attrOf: (SvgNode, String) -> String? = { n, k -> n[k] }): String? {
+    val raw = when (node.name) {
+        "linearGradient", "radialGradient" -> attrOf(node, "gradientTransform")
+        "pattern" -> attrOf(node, "patternTransform")
+        else -> null
+    }
+    return raw?.let { withoutCssComments(it, separateTokens = true).trim().takeIf(::validSvgTransform) }
 }
 
 private data class GradientAttributes(val values: Map<String, String>, val contents: SvgNode?, val transform: String?)
@@ -3136,7 +3159,12 @@ private val sharedGradientAttributes = listOf("gradientUnits", "spreadMethod")
 private val linearGradientAttributes = listOf("x1", "y1", "x2", "y2")
 private val radialGradientAttributes = listOf("cx", "cy", "r", "fx", "fy", "fr")
 
-private fun gradientAttributes(node: SvgNode, declaredTransform: String?, find: (SvgNode) -> SvgNode?): GradientAttributes {
+private fun gradientAttributes(
+    node: SvgNode,
+    declaredTransform: String?,
+    find: (SvgNode) -> SvgNode?,
+    attrOf: (SvgNode, String) -> String? = { n, k -> n[k] },
+): GradientAttributes {
     val values = HashMap<String, String>()
     var contents: SvgNode? = null
     var transform = declaredTransform
@@ -3144,12 +3172,12 @@ private fun gradientAttributes(node: SvgNode, declaredTransform: String?, find: 
     val visited = HashSet<SvgNode>()
     var current: SvgNode? = node
     while (current != null && visited.size < SVG_MAX_REFERENCE_DEPTH && visited.add(current)) {
-        if (transform == null && current !== node) transform = templatePaintTransform(current)
+        if (transform == null && current !== node) transform = templatePaintTransform(current, attrOf)
         for (name in sharedGradientAttributes) {
-            if (name !in values) current[name]?.let { values[name] = it }
+            if (name !in values) attrOf(current, name)?.let { values[name] = it }
         }
         if (current.name == node.name) {
-            for (name in coordinates) if (name !in values) current[name]?.let { values[name] = it }
+            for (name in coordinates) if (name !in values) attrOf(current, name)?.let { values[name] = it }
         }
         if (contents == null && current.hasPaintTemplateContent()) contents = current
         val target = find(current)

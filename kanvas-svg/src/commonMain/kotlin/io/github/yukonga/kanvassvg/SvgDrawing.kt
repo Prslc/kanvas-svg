@@ -70,6 +70,7 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
         for ((id, element) in document.ids) if (element.name == "view") add(id)
     }
     val elementIds = buildSet { addAll(document.ids.keys) }
+    val smilPlan = document.smilPlan
     return SvgDocumentMetrics(
         intrinsicWidth = intrinsicWidth,
         intrinsicHeight = intrinsicHeight,
@@ -79,8 +80,8 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
         svgVersion = node["version"]?.takeIf(String::isNotEmpty),
         viewIds = viewIds,
         elementIds = elementIds,
-        isAnimated = false,
-        animationDurationMillis = 0L,
+        isAnimated = smilPlan.isAnimated,
+        animationDurationMillis = smilPlan.durationMillis,
     )
 }
 
@@ -533,19 +534,63 @@ private class SvgRenderer(
     private val input: SvgInput = SvgInput.Default,
     private val renderDpi: Float = 96f,
     private val softwareFiltering: Boolean = false,
-    @Suppress("unused") private val sampleTimeMillis: Long = 0L,
+    private val sampleTimeMillis: Long = 0L,
     private val cssVariables: Map<String, String> = emptyMap(),
 ) {
-    private var styles = SvgStyles(
-        document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
-        ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables,
-    )
     private val importedDocuments by lazy { HashMap<SvgDocument, String>() }
     private val resolvedBases by lazy { HashMap<SvgXmlBase, String?>() }
     private var importedStyles: MutableMap<SvgNode, SvgStyles>? = null
     private var contextPaint: ContextPaint? = null
     private val iccProfiles by lazy { HashMap<IccProfileKey, SvgIccProfile?>() }
     private val namedIccProfiles by lazy { HashMap<SvgColorProfile, SvgIccProfile?>() }
+    private val motionPathRefs = HashSet<SvgNode>()
+    private var smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty
+    private var styles: SvgStyles
+
+    init {
+        smilSample = if (document.smilPlan.isAnimated) {
+            evaluateSmilAnimations(
+                plan = document.smilPlan,
+                sampleTimeMillis = sampleTimeMillis,
+                viewport = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi),
+                shapeResolver = ::resolveSmilMpathReference,
+                chargeWork = { work ->
+                    budget.remaining -= work
+                    require(budget.remaining >= 0) { "SVG SMIL animation evaluation exceeds limits" }
+                },
+            )
+        } else SmilEvaluatedSample.Empty
+        styles = SvgStyles(
+            document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
+            ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample,
+        )
+    }
+
+    private fun nodeAttr(node: SvgNode, name: String): String? = smilSample.getOrNode(node, name)
+
+    private fun resolveSmilMpathReference(mpath: SvgNode): ResolvedMotionPath? {
+        val href = mpath["href"] ?: return null
+        val target = if (href.startsWith('#') && mpath.xmlBase == null) {
+            svgHref(href)?.let(document.ids::get)
+        } else {
+            resolveReference(href, null, mpath.xmlBase)
+        } ?: return null
+        if (!motionPathRefs.add(target)) return null
+        return try {
+            val ownerStyles = importedStyles?.get(target) ?: SvgStyles(
+                document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
+                detachedSubtrees = document.detachedSubtrees, rootCssVariables = cssVariables,
+            )
+            val targetStyle = ownerStyles.resolve(target)
+            val vp = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi)
+            val geometry = svgShape(target, vp, value = targetStyle::get) ?: return null
+            val path = geometry.path
+            elementTransform(target, targetStyle, vp) { path.svgBounds() }?.let(path::transform)
+            ResolvedMotionPath(path, geometry.singleClosedSubpath, targetStyle.authorPathLength())
+        } finally {
+            motionPathRefs.remove(target)
+        }
+    }
 
     private inline fun withContextPaint(style: SvgStyle, drawing: SvgDrawing, noinline bounds: () -> RectF, draw: () -> Unit) =
         withContextPaint(ContextPaint(style, drawing, contextPaint, bounds), draw)
@@ -619,7 +664,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -657,7 +702,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -696,7 +741,7 @@ private class SvgRenderer(
             val isTarget = node === target
             val shape = if (isTarget) svgShape(node, currentViewport, value = style::get) else null
             val text = if (isTarget && node.name in textBlocks) text(node, style, currentViewport) else null
-            val transform = style["transform"] ?: node["transform"]
+            val transform = style["transform"] ?: nodeAttr(node, "transform")
             val nodeMatrix = if (transform != null && isSvgTransformReference(transform)) {
                 val root = constrainedRootMatrix ?: run {
                     val rootNode = document.root
@@ -778,7 +823,7 @@ private class SvgRenderer(
     fun intrinsicViewport(): SvgViewport {
         val node = document.root
         val style = definition(node)
-        val viewBox = node["viewBox"]
+        val viewBox = nodeAttr(node, "viewBox")
         val parsedBox = readViewBox(viewBox)
         // SVG 2 §8.6 treats negative viewBox dimensions as if the attribute were absent.
         require(input != SvgInput.Readme || viewBox == null || parsedBox != null) { "Invalid SVG root viewBox" }
@@ -796,7 +841,7 @@ private class SvgRenderer(
 
     fun documentRootViewport(viewport: SvgViewport): SvgViewport {
         val node = document.root
-        val viewBox = node["viewBox"]
+        val viewBox = nodeAttr(node, "viewBox")
         require(input != SvgInput.Readme || viewBox == null || readViewBox(viewBox) != null) { "Invalid SVG root viewBox" }
         val style = definition(node)
         val width = imageDimension(style, "width", viewport.width, viewport) ?: viewport.width
@@ -865,7 +910,7 @@ private class SvgRenderer(
     }
 
     private fun uri(node: SvgNode): SvgNode? {
-        val href = node["href"] ?: return null
+        val href = nodeAttr(node, "href") ?: return null
         val use = node.name == "use"
         return resolveReference(href, stylesFor(node).sourceDocument, node.xmlBase, allowRoot = use, allowData = !use)
     }
@@ -1025,7 +1070,7 @@ private class SvgRenderer(
                 }
                 val shape = svgShape(node, drawing.viewport, includeMarkers = markers, value = style::get)
                 val text = if (node.name in textBlocks) text(node, style, drawing.viewport) else null
-                val transform = style["transform"] ?: node["transform"]
+                val transform = style["transform"] ?: nodeAttr(node, "transform")
                 if (transform != null && isSvgTransformReference(transform)) {
                     if (!applyTransformReference(drawing, svgTransformReference(transform))) return@saved
                     useTranslation(null, node, style, drawing.viewport)?.let(canvas::concat)
@@ -1292,7 +1337,7 @@ private class SvgRenderer(
 
     private fun recordLinkRegion(node: SvgNode, style: SvgStyle, drawing: SvgDrawing, visible: Boolean) {
         if (!drawing.collectLinks || !hasRootRasterInverse) return
-        val href = node["href"]?.takeIf(String::isNotEmpty) ?: return
+        val href = nodeAttr(node, "href")?.takeIf(String::isNotEmpty) ?: return
         val pointerEvents = style["pointer-events"]?.lowercase() ?: "visiblepainted"
         if (pointerEvents == "none") return
         val requiresVisible = pointerEvents == "auto" || pointerEvents.startsWith("visible")
@@ -1480,7 +1525,7 @@ private class SvgRenderer(
             val style = stylesFor(node).resolve(node, inherited, useRoot)
             if (style["display"] == "none") return@visit noBounds
             // Its position in parent space depends on the live transform, which may be singular.
-            if (isSvgTransformReference(style["transform"] ?: node["transform"])) return@visit null
+            if (isSvgTransformReference(style["transform"] ?: nodeAttr(node, "transform"))) return@visit null
             val bounds = localBounds(node, style, viewport, viewportOverride = override, painted = painted, strokeBox = strokeBox)
             if (bounds != null && bounds !== noBounds) {
                 drawingTransform(node, style, viewport) { stroked ->
@@ -1802,6 +1847,7 @@ private class SvgRenderer(
             "linearGradient", "radialGradient" -> svgGradient(
                 server, source?.bounds ?: bounds, paintDrawing.viewport, ::uri,
                 { node, parent, shadow -> stylesFor(node).resolve(node, parent, template = shadow) }, ::styleColor,
+                attrOf = ::nodeAttr,
             )
             // A referenced pattern is outside the marker or use subtree. Its tile
             // must not capture that subtree's context in the shared pattern cache.
@@ -1844,7 +1890,7 @@ private class SvgRenderer(
             next = uri(next)
         }
         if (next != null && next in chain) return@visit null
-        fun attr(key: String): String? = chain.firstNotNullOfOrNull { it[key] }
+        fun attr(key: String): String? = chain.firstNotNullOfOrNull { nodeAttr(it, key) }
         val box = readViewBox(attr("viewBox"))
         if (box?.isEmpty == true) return@visit solidGradient(Color.TRANSPARENT)
         val objectUnits = attr("patternUnits")?.trim() != "userSpaceOnUse"
@@ -1854,7 +1900,7 @@ private class SvgRenderer(
         val units = if (objectUnits) reference.userCoordinates(1f, 1f) else reference
         val style = definition(node)
         val value = style.declaredTransform() ?: chain.firstNotNullOfOrNull {
-            if (it === node) null else templatePaintTransform(it)
+            if (it === node) null else templatePaintTransform(it, ::nodeAttr)
         }
         val transform = svgPaintServerTransform(value, style, units) ?: return@visit null
         val font = fontSize(style)
@@ -1967,20 +2013,20 @@ private class SvgRenderer(
         fun prepare(target: SvgNode?): ((SvgMarkerVertex) -> Unit)? {
             if (target == null || target.name != "marker") return null
             val markerStyle = definition(target)
-            val userUnits = target["markerUnits"] == "userSpaceOnUse"
+            val userUnits = nodeAttr(target, "markerUnits") == "userSpaceOnUse"
             val stroke = if (userUnits) 1f else strokeWidth(style, drawing.viewport)
             val size = fontSize(markerStyle)
-            val width = svgGeometrySize(target["markerWidth"], drawing.viewport.width, 3f, size, drawing.viewport)
-            val height = svgGeometrySize(target["markerHeight"], drawing.viewport.height, 3f, size, drawing.viewport)
+            val width = svgGeometrySize(nodeAttr(target, "markerWidth"), drawing.viewport.width, 3f, size, drawing.viewport)
+            val height = svgGeometrySize(nodeAttr(target, "markerHeight"), drawing.viewport.height, 3f, size, drawing.viewport)
             if (stroke <= 0f || width <= 0f || height <= 0f) return null
             val viewport = RectF(0f, 0f, width, height)
-            val box = readViewBox(target["viewBox"])
+            val box = readViewBox(nodeAttr(target, "viewBox"))
             if (box?.isEmpty == true) return null
-            val matrix = viewportMatrix(viewport, box, SvgAspectRatio.parse(target["preserveAspectRatio"]))
+            val matrix = viewportMatrix(viewport, box, SvgAspectRatio.parse(nodeAttr(target, "preserveAspectRatio")))
             val inner = innerViewport(viewport, box, drawing.viewport)
             val reference = floatArrayOf(
-                viewportReference(target["refX"], inner, size, horizontal = true, default = 0f),
-                viewportReference(target["refY"], inner, size, horizontal = false, default = 0f),
+                viewportReference(nodeAttr(target, "refX"), inner, size, horizontal = true, default = 0f),
+                viewportReference(nodeAttr(target, "refY"), inner, size, horizontal = false, default = 0f),
             )
             matrix.mapPoints(reference)
             val clip = when (markerStyle["overflow"]) {
@@ -2000,7 +2046,7 @@ private class SvgRenderer(
                 }
             }
             matrix.postTranslate(-reference[0], -reference[1])
-            val orient = target["orient"]?.trim()
+            val orient = nodeAttr(target, "orient")?.trim()
             val fixed = when (orient) {
                 "auto", "auto-start-reverse" -> null
                 else -> orient?.let(::svgAngleDegrees)?.toFloat() ?: 0f
@@ -2097,7 +2143,7 @@ private class SvgRenderer(
     }
 
     private fun clipReference(node: SvgNode, viewport: SvgViewport, bounds: RectF?): SvgClip {
-        if (node["clipPathUnits"] != "objectBoundingBox") return clipGeometry(node, definition(node), viewport)
+        if (nodeAttr(node, "clipPathUnits") != "objectBoundingBox") return clipGeometry(node, definition(node), viewport)
         if (bounds == null || bounds.isEmpty) return SvgClip.Outline(Path())
         return clipGeometry(node, definition(node), viewport, contentBounds = bounds)
     }
@@ -2246,7 +2292,7 @@ private class SvgRenderer(
     }
 
     private fun effectApplies(node: SvgNode, bounds: RectF, units: String, contentUnits: String): Boolean =
-        !bounds.isEmpty || node[units] == "userSpaceOnUse" && node[contentUnits] != "objectBoundingBox"
+        !bounds.isEmpty || nodeAttr(node, units) == "userSpaceOnUse" && nodeAttr(node, contentUnits) != "objectBoundingBox"
 
     private fun drawEffects(
         drawing: SvgDrawing,
@@ -2577,28 +2623,38 @@ private class SvgRenderer(
     }
 
     private fun filterDefinition(node: SvgNode): SvgNode {
-        var target = uri(node)?.takeIf { it.name == "filter" } ?: return node
+        var target = uri(node)?.takeIf { it.name == "filter" }
+        val baseAttrs = smilSample.xmlAttributesFor(node)
+        val hasChildOverrides = !smilSample.isEmpty && node.children.any { smilSample.xmlAttributesFor(it) != null }
+        if (target == null && baseAttrs == null && !hasChildOverrides) return node
         val attributes = LinkedHashMap(node.attributes)
+        if (baseAttrs != null) attributes.putAll(baseAttrs)
         var children = node.children.takeIf { list -> list.any { filterPrimitiveArity(it.name) != null } }
         val visited = HashSet<SvgNode>().apply { add(node) }
-        while (visited.add(target)) {
+        while (target != null && visited.add(target)) {
             require(visited.size <= SVG_MAX_REFERENCE_DEPTH) { "SVG filter inheritance exceeds limits" }
             for ((name, value) in target.attributes) if (name !in attributes) attributes[name] = value
+            smilSample.xmlAttributesFor(target)?.forEach { (name, value) -> if (name !in attributes) attributes[name] = value }
             if (children == null) children = target.children.takeIf { list -> list.any { filterPrimitiveArity(it.name) != null } }
             target = uri(target)?.takeIf { it.name == "filter" } ?: break
         }
-        return SvgNode(node.name, attributes, children.orEmpty())
+        val mappedChildren = children.orEmpty().map { prim ->
+            val primOverrides = smilSample.xmlAttributesFor(prim)
+            if (primOverrides == null) prim
+            else SvgNode(prim.name, LinkedHashMap(prim.attributes).apply { putAll(primOverrides) }, prim.children, prim.text, prim.inTextSubtree, prim.xmlBase, prim.isXhtml, prim.namespace, prim.originalAttributes)
+        }
+        return SvgNode(node.name, attributes, mappedChildren)
     }
 
     private fun effectRegion(node: SvgNode, bounds: RectF, viewport: SvgViewport, units: String): RectF {
-        val user = node[units] == "userSpaceOnUse"
+        val user = nodeAttr(node, units) == "userSpaceOnUse"
         val font = fontSize(definition(node))
-        val x = coordinate(node["x"] ?: "-10%", bounds.left, bounds.width(), viewport.width, user, font, viewport)
-        val y = coordinate(node["y"] ?: "-10%", bounds.top, bounds.height(), viewport.height, user, font, viewport)
+        val x = coordinate(nodeAttr(node, "x") ?: "-10%", bounds.left, bounds.width(), viewport.width, user, font, viewport)
+        val y = coordinate(nodeAttr(node, "y") ?: "-10%", bounds.top, bounds.height(), viewport.height, user, font, viewport)
         return RectF(
             x, y,
-            x + size(node["width"] ?: "120%", bounds.width(), viewport.width, user, font, viewport),
-            y + size(node["height"] ?: "120%", bounds.height(), viewport.height, user, font, viewport),
+            x + size(nodeAttr(node, "width") ?: "120%", bounds.width(), viewport.width, user, font, viewport),
+            y + size(nodeAttr(node, "height") ?: "120%", bounds.height(), viewport.height, user, font, viewport),
         )
     }
 
@@ -2691,7 +2747,7 @@ private class SvgRenderer(
                     if (node == null) {
                         drawMaskImage(source, canvas, viewport, style)
                     } else visit(node, active, Unit) {
-                        val objectUnits = node["maskContentUnits"] == "objectBoundingBox"
+                        val objectUnits = nodeAttr(node, "maskContentUnits") == "objectBoundingBox"
                         if (objectUnits) canvas.concat(boundsMatrix(bounds))
                         val definition = definition(node)
                         if (layer.mode == "match-source") luminance = definition["mask-type"] != "alpha"
@@ -2934,7 +2990,7 @@ private class SvgRenderer(
         val left = x(node, style, "x", viewport)
         val top = y(node, style, "y", viewport)
         if (width != null && height != null) return RectF(left, top, left + width, top + height).takeUnless(RectF::isEmpty)
-        val href = node["href"] ?: return null
+        val href = nodeAttr(node, "href") ?: return null
         val image = loadImage(href, stylesFor(node).sourceDocument, node.xmlBase, rasterStyle = style) ?: return null
         val size = image.dimensions.resolve(width, height, 300f, 150f)
         require(size.width.isFinite() && size.height.isFinite()) { "Invalid SVG image size" }
@@ -2949,7 +3005,7 @@ private class SvgRenderer(
         bounds: RectF,
         objectUnits: Boolean,
     ): Bitmap? {
-        val href = node["href"] ?: return null
+        val href = nodeAttr(node, "href") ?: return null
         val nodeStyle = definition(node)
         val target = if ('#' in href && !href.startsWith("data:", ignoreCase = true)) uri(node) else null
         val embedded = if (target == null) {
@@ -2986,7 +3042,7 @@ private class SvgRenderer(
     }
 
     private fun drawSvgImage(image: EmbeddedImage, rect: RectF, node: SvgNode, canvas: Canvas, style: SvgStyle) {
-        val specified = SvgAspectRatio.parse(node["preserveAspectRatio"], allowDefer = true) ?: SvgAspectRatio.Default
+        val specified = SvgAspectRatio.parse(nodeAttr(node, "preserveAspectRatio"), allowDefer = true) ?: SvgAspectRatio.Default
         val aspect = if (image is EmbeddedImage.Vector && specified.defer) image.renderer.rootAspectRatio() ?: specified else specified
         val renderingRect = image.dimensions.svgImageRect(rect, aspect)
         drawEmbedded(image, renderingRect, canvas, style, stretchImage = true)
@@ -3126,24 +3182,24 @@ private class SvgRenderer(
         view?.takeIf { node === document.root && viewportOverride === rootViewportRect }
 
     private fun viewBox(node: SvgNode, viewportOverride: RectF?): RectF? =
-        activeView(node, viewportOverride)?.box ?: readViewBox(node["viewBox"])
+        activeView(node, viewportOverride)?.box ?: readViewBox(nodeAttr(node, "viewBox"))
             ?: imageViewBox?.takeIf { node === document.root && viewportOverride === rootViewportRect }
 
     private fun rootAspectRatio(): SvgAspectRatio? =
-        view?.aspectRatio ?: SvgAspectRatio.parse(document.root["preserveAspectRatio"])
+        view?.aspectRatio ?: SvgAspectRatio.parse(nodeAttr(document.root, "preserveAspectRatio"))
 
     private fun viewportAspectRatio(node: SvgNode, viewportOverride: RectF?): SvgAspectRatio? {
         // SVG 2 §12.3 overrides the inner aspect ratio for SVG <image>; CSS images keep it.
         if (stretchImageViewBox && node === document.root && viewportOverride === rootViewportRect) return SvgAspectRatio.Stretch
-        return activeView(node, viewportOverride)?.aspectRatio ?: SvgAspectRatio.parse(node["preserveAspectRatio"])
+        return activeView(node, viewportOverride)?.aspectRatio ?: SvgAspectRatio.parse(nodeAttr(node, "preserveAspectRatio"))
     }
 
     private fun viewport(node: SvgNode, style: SvgStyle, relative: SvgViewport): RectF {
         val left = x(node, style, "x", relative)
         val top = y(node, style, "y", relative)
         val size = fontSize(style)
-        val width = svgGeometrySize(node["width"], relative.width, relative.width, size, relative)
-        val height = svgGeometrySize(node["height"], relative.height, relative.height, size, relative)
+        val width = svgGeometrySize(nodeAttr(node, "width"), relative.width, relative.width, size, relative)
+        val height = svgGeometrySize(nodeAttr(node, "height"), relative.height, relative.height, size, relative)
         return RectF(left, top, left + width, top + height)
     }
 
@@ -3153,31 +3209,29 @@ private class SvgRenderer(
         val size = fontSize(style)
         val instanceStyle = stylesFor(target).resolve(target, style, useRoot = true)
         val instanceSize = fontSize(instanceStyle)
-        val width = svgGeometrySize(node["width"], relative.width, Float.NaN, size, relative).let {
-            if (it.isNaN()) svgGeometrySize(target["width"], relative.width, relative.width, instanceSize, relative) else it
+        val width = svgGeometrySize(nodeAttr(node, "width"), relative.width, Float.NaN, size, relative).let {
+            if (it.isNaN()) svgGeometrySize(nodeAttr(target, "width"), relative.width, relative.width, instanceSize, relative) else it
         }
-        val height = svgGeometrySize(node["height"], relative.height, Float.NaN, size, relative).let {
-            if (it.isNaN()) svgGeometrySize(target["height"], relative.height, relative.height, instanceSize, relative) else it
+        val height = svgGeometrySize(nodeAttr(node, "height"), relative.height, Float.NaN, size, relative).let {
+            if (it.isNaN()) svgGeometrySize(nodeAttr(target, "height"), relative.height, relative.height, instanceSize, relative) else it
         }
         val left = x(target, instanceStyle, "x", relative)
         val top = y(target, instanceStyle, "y", relative)
         val rect = RectF(left, top, left + width, top + height)
         if (target.name != "symbol") return rect
-        val refX = target["refX"]
-        val refY = target["refY"]
+        val refX = nodeAttr(target, "refX")
+        val refY = nodeAttr(target, "refY")
         if (rect.isEmpty || refX == null && refY == null) return rect
-        val box = readViewBox(target["viewBox"])
+        val box = readViewBox(nodeAttr(target, "viewBox"))
         if (box?.isEmpty == true) return rect
         val inner = innerViewport(rect, box, relative)
         val anchorX = viewportReference(refX, inner, instanceSize, horizontal = true, default = Float.NaN)
         val anchorY = viewportReference(refY, inner, instanceSize, horizontal = false, default = Float.NaN)
         val anchor = floatArrayOf(if (anchorX.isNaN()) 0f else anchorX, if (anchorY.isNaN()) 0f else anchorY)
-        viewportMatrix(rect, box, SvgAspectRatio.parse(target["preserveAspectRatio"])).mapPoints(anchor)
+        viewportMatrix(rect, box, SvgAspectRatio.parse(nodeAttr(target, "preserveAspectRatio"))).mapPoints(anchor)
         rect.offset(if (anchorX.isNaN()) 0f else left - anchor[0], if (anchorY.isNaN()) 0f else top - anchor[1])
         return rect
     }
-
-    private val motionPathRefs = HashSet<SvgNode>()
 
     private fun resolveOffsetPathReference(url: String, style: SvgStyle, viewport: SvgViewport): ResolvedMotionPath? {
         val target = paintServer(url, style, "offset-path") ?: return null
@@ -3195,19 +3249,26 @@ private class SvgRenderer(
         }
     }
 
-    private fun drawingTransform(node: SvgNode, style: SvgStyle, viewport: SvgViewport, bounds: (Boolean) -> RectF?): Matrix? =
-        useTranslation(
-            elementTransform(
-                node = node,
-                style = style,
-                viewport = viewport,
-                shapeResolver = if (style.hasActiveMotionPath()) { url -> resolveOffsetPathReference(url, style, viewport) } else null,
-                bounds = bounds,
-            ),
-            node,
-            style,
-            viewport,
+    private fun drawingTransform(node: SvgNode, style: SvgStyle, viewport: SvgViewport, bounds: (Boolean) -> RectF?): Matrix? {
+        val base = elementTransform(
+            node = node,
+            style = style,
+            viewport = viewport,
+            shapeResolver = if (style.hasActiveMotionPath()) { url -> resolveOffsetPathReference(url, style, viewport) } else null,
+            xmlTransform = nodeAttr(node, "transform"),
+            bounds = bounds,
         )
+        val smilSupplemental = smilSample.supplementalTransform(node)
+        val smilMotion = smilSample.motionMatrix(node)
+        var combined = base
+        if (smilMotion != null) {
+            combined = (combined ?: Matrix()).apply { preConcat(smilMotion) }
+        }
+        if (smilSupplemental != null) {
+            combined = (combined ?: Matrix()).apply { preConcat(smilSupplemental) }
+        }
+        return useTranslation(combined, node, style, viewport)
+    }
 
     // SVG 2 §5.5.2: the supplemental transform also applies to effects on the host.
     private fun useTranslation(matrix: Matrix?, node: SvgNode, style: SvgStyle, viewport: SvgViewport): Matrix? {
@@ -3219,10 +3280,10 @@ private class SvgRenderer(
     }
 
     private fun x(node: SvgNode, style: SvgStyle, key: String, viewport: SvgViewport, default: Float = 0f): Float =
-        svgLength(style[key] ?: node[key], viewport.width, default, fontSize(style), viewport)
+        svgLength(style[key] ?: nodeAttr(node, key), viewport.width, default, fontSize(style), viewport)
 
     private fun y(node: SvgNode, style: SvgStyle, key: String, viewport: SvgViewport, default: Float = 0f): Float =
-        svgLength(style[key] ?: node[key], viewport.height, default, fontSize(style), viewport)
+        svgLength(style[key] ?: nodeAttr(node, key), viewport.height, default, fontSize(style), viewport)
 
     private class Surface(val bitmap: Bitmap, val canvas: Canvas, val scaleX: Float, val scaleY: Float)
 
@@ -3336,7 +3397,7 @@ private sealed interface EmbeddedImage {
     class Vector(val renderer: SvgRenderer, override val dimensions: EmbeddedImageSize) : EmbeddedImage
 }
 
-private val nonDrawing = svgFontDefinitionElements + setOf(
+private val nonDrawing = svgFontDefinitionElements + smilAnimationElements + setOf(
     "#text", "defs", "title", "desc", "metadata", "style", "link", "linearGradient", "radialGradient", "stop", "symbol",
     "clipPath", "mask", "filter", "pattern", "marker", "view", "solidColor", "tbreak",
 )
