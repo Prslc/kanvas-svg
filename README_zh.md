@@ -62,7 +62,7 @@ Canvas(modifier = Modifier.size(240.dp)) {
 
 ### 外部资源注入
 
-在 `SvgInput.Static` 模式下，调用方通过 `SvgRenderOptions` 注入受控外部资源：
+在 `SvgInput.Default` 模式下，调用方通过 `SvgRenderOptions` 注入受控外部资源：
 
 - `imageResolver` — 光栅图（`png`/`jpeg`/`gif`/`webp`/`avif`）、外部 SVG、ICC 色彩配置与 `@font-face` Web 字体。
 - `fontResolver` — 按字体族名、字重（`1..1000`）与斜体标志提供 OpenType/TrueType 字体字节。
@@ -73,7 +73,7 @@ Canvas(modifier = Modifier.size(240.dp)) {
 
 ## 输入模式与默认限额
 
-- `SvgInput.Static`（默认）— 完整静态 SVG/SVGZ 支持（样式表、CSS 选择器/变量、嵌入图像、滤镜、字体、静态 `<foreignObject>` XHTML 子集）；静默忽略 `on*` 事件属性。
+- `SvgInput.Default`（默认）— 完整静态 SVG/SVGZ 支持（样式表、CSS 选择器/变量、嵌入图像、滤镜、字体、静态 `<foreignObject>` XHTML 子集）；静默忽略 `on*` 事件属性。
 - `SvgInput.Readme` — 面向 README/注册表资产的受限子集；拒绝 SVGZ、`<!DOCTYPE>`、处理指令、`on*` 属性、`style`/`<style>`、`<image>` 与 `<foreignObject>`，并忽略外部回调与 `additionalCss`。
 
 | 配置项 | 默认值 | 作用范围 |

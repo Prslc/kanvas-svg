@@ -15,7 +15,7 @@ private val readmeElements = setOf(
     "filter", "feGaussianBlur", "feOffset", "feMerge", "feMergeNode", "feColorMatrix", "feBlend", "feFlood",
     "feComposite", "feDropShadow",
 )
-private val staticElements = readmeElements + svgFontDefinitionElements + setOf(
+private val defaultElements = readmeElements + svgFontDefinitionElements + setOf(
     "altGlyph",
     "a", "switch", "style", "image", "foreignObject", "marker", "textPath", "tref", "textArea", "tbreak", "view", "solidColor", "feComponentTransfer",
     "feFuncR", "feFuncG", "feFuncB", "feFuncA", "feConvolveMatrix", "feDiffuseLighting", "feSpecularLighting",
@@ -109,8 +109,8 @@ internal data class SvgViewport(
 
 /** Selects the SVG features accepted by the parser. */
 public enum class SvgInput {
-    /** Static SVG including stylesheets and supported embedded image data. */
-    Static,
+    /** Full SVG/SVGZ support including stylesheets, declarative animations, embedded images, and caller-supplied resources. */
+    Default,
 
     /** Restricted subset used for sanitized README and registry assets. */
     Readme,
@@ -146,7 +146,7 @@ internal fun parseSvgInputResult(bytes: ByteArray, options: SvgParseOptions): Sv
             "SVG input (${bytes.size} bytes) exceeds maxBytes (${options.maxBytes})",
         )
     }
-    val xml = if (options.input == SvgInput.Static) {
+    val xml = if (options.input == SvgInput.Default) {
         try {
             svgXmlBytes(bytes, options.maxBytes)
         } catch (error: IllegalArgumentException) {
@@ -198,7 +198,7 @@ private fun parseSvg(
     maxDepth: Int,
 ): SvgDocument {
     val readme = input == SvgInput.Readme
-    val allowed = if (readme) readmeElements else staticElements
+    val allowed = if (readme) readmeElements else defaultElements
     val ids = LinkedHashMap<String, SvgNode>()
     val references = ArrayList<Triple<SvgNode, String, String>>()
     var count = 0

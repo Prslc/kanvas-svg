@@ -30,6 +30,8 @@ internal class SvgDocumentMetrics(
     val svgVersion: String?,
     val viewIds: Set<String>,
     val elementIds: Set<String>,
+    val isAnimated: Boolean,
+    val animationDurationMillis: Long?,
 )
 
 private fun imageDimension(style: SvgStyle, name: String, relative: Float, viewport: SvgViewport? = null): Float? =
@@ -77,6 +79,8 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
         svgVersion = node["version"]?.takeIf(String::isNotEmpty),
         viewIds = viewIds,
         elementIds = elementIds,
+        isAnimated = false,
+        animationDurationMillis = 0L,
     )
 }
 
@@ -132,22 +136,26 @@ private fun <T> withMeasuredRenderer(
     preserveAspectRatioOverride: String?,
     targetId: String?,
     softwareFiltering: Boolean,
+    sampleTimeMillis: Long,
+    cssVariables: Map<String, String>,
     block: (renderer: SvgRenderer, viewport: SvgViewport, layoutWidth: Float, layoutHeight: Float) -> T,
 ): SvgResult<T> = try {
     if (maxSide <= 0 || rasterSide <= 0 || !renderDpi.isFinite() || renderDpi <= 0f ||
+        sampleTimeMillis < 0L ||
         fragment != null && fragment.length > 65_536
     ) {
         throw SvgLimitException(SvgFailureReason.InvalidOptions, "Invalid SVG render options")
     }
-    val static = input == SvgInput.Static
+    val static = input == SvgInput.Default
     val view = resolveEffectiveView(document, fragment, viewBoxOverride, preserveAspectRatioOverride, targetId)
     val styleSheets = if (static && (styleSheetLoader != null || additionalCss != null)) {
         SvgStyleSheets(document.styleSheetLinks, styleSheetLoader, additionalCss, maxBytes)
     } else null
+    val effectiveCssVars = if (static) cssVariables else emptyMap()
     val renderer = SvgRenderer(document, rasterSide, maxBytes, SvgBudget(rasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
-        softwareFiltering = softwareFiltering)
+        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -192,10 +200,12 @@ internal fun measureSvgLayoutSizeResult(
     preserveAspectRatioOverride: String? = null,
     targetId: String? = null,
     softwareFiltering: Boolean = false,
+    sampleTimeMillis: Long = 0L,
+    cssVariables: Map<String, String> = emptyMap(),
 ): SvgResult<SvgSize> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
     darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
-    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering,
+    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables,
 ) { _, _, width, height -> SvgSize(width.roundToInt(), height.roundToInt()) }
 
 internal fun measureSvgElementBoundsResult(
@@ -219,10 +229,12 @@ internal fun measureSvgElementBoundsResult(
     preserveAspectRatioOverride: String? = null,
     targetId: String? = null,
     softwareFiltering: Boolean = false,
+    sampleTimeMillis: Long = 0L,
+    cssVariables: Map<String, String> = emptyMap(),
 ): SvgResult<SvgRect?> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
     darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
-    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering,
+    viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables,
 ) { renderer, viewport, _, _ ->
     val target = document.ids[id] ?: return@withMeasuredRenderer null
     renderer.measureElementBounds(target, viewport)
@@ -249,22 +261,25 @@ internal fun renderSvgRasterResult(
     preserveAspectRatioOverride: String? = null,
     targetId: String? = null,
     softwareFiltering: Boolean = false,
+    sampleTimeMillis: Long = 0L,
+    cssVariables: Map<String, String> = emptyMap(),
 ): SvgResult<SvgImageRaster> = try {
     if (maxSide <= 0 || rasterSide <= 0 || !maxRasterScale.isFinite() || maxRasterScale <= 0f ||
-        !renderDpi.isFinite() || renderDpi <= 0f ||
+        !renderDpi.isFinite() || renderDpi <= 0f || sampleTimeMillis < 0L ||
         fragment != null && fragment.length > 65_536
     ) {
         throw SvgLimitException(SvgFailureReason.InvalidOptions, "Invalid SVG render options")
     }
-    val static = input == SvgInput.Static
+    val static = input == SvgInput.Default
     val view = resolveEffectiveView(document, fragment, viewBoxOverride, preserveAspectRatioOverride, targetId)
     val styleSheets = if (static && (styleSheetLoader != null || additionalCss != null)) {
         SvgStyleSheets(document.styleSheetLinks, styleSheetLoader, additionalCss, maxBytes)
     } else null
+    val effectiveCssVars = if (static) cssVariables else emptyMap()
     val renderer = SvgRenderer(document, rasterSide, maxBytes, SvgBudget(rasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
-        softwareFiltering = softwareFiltering)
+        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -334,11 +349,13 @@ internal fun drawSvgToCanvasResult(
     preserveAspectRatioOverride: String? = null,
     targetId: String? = null,
     softwareFiltering: Boolean = false,
+    sampleTimeMillis: Long = 0L,
+    cssVariables: Map<String, String> = emptyMap(),
     cache: SvgDisplayListCache? = null,
     cacheKey: DisplayListCacheKey? = null,
     canCache: (() -> Boolean)? = null,
 ): SvgResult<List<SvgLinkRegion>> = try {
-    if (maxSide <= 0 || rasterSide <= 0 || !renderDpi.isFinite() || renderDpi <= 0f ||
+    if (maxSide <= 0 || rasterSide <= 0 || !renderDpi.isFinite() || renderDpi <= 0f || sampleTimeMillis < 0L ||
         !targetWidth.isFinite() || !targetHeight.isFinite() || targetWidth <= 0f || targetHeight <= 0f ||
         fragment != null && fragment.length > 65_536
     ) {
@@ -349,11 +366,12 @@ internal fun drawSvgToCanvasResult(
             return SvgResult.Success(links)
         }
     }
-    val static = input == SvgInput.Static
+    val static = input == SvgInput.Default
     val view = resolveEffectiveView(document, fragment, viewBoxOverride, preserveAspectRatioOverride, targetId)
     val styleSheets = if (static && (styleSheetLoader != null || additionalCss != null)) {
         SvgStyleSheets(document.styleSheetLinks, styleSheetLoader, additionalCss, maxBytes)
     } else null
+    val effectiveCssVars = if (static) cssVariables else emptyMap()
     val targetMaxSide = ceil(maxOf(targetWidth.toDouble(), targetHeight.toDouble()))
         .coerceAtMost(maxSide.toDouble() * 4.0)
         .toInt()
@@ -361,7 +379,7 @@ internal fun drawSvgToCanvasResult(
     val renderer = SvgRenderer(document, effectiveRasterSide, maxBytes, SvgBudget(effectiveRasterSide, maxBytes), 0, view,
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
-        softwareFiltering = softwareFiltering)
+        softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -512,13 +530,15 @@ private class SvgRenderer(
     private val fonts: SvgFontResources? = null,
     private val defaultFontFamily: String? = null,
     private val defaultColor: String? = null,
-    private val input: SvgInput = SvgInput.Static,
+    private val input: SvgInput = SvgInput.Default,
     private val renderDpi: Float = 96f,
     private val softwareFiltering: Boolean = false,
+    @Suppress("unused") private val sampleTimeMillis: Long = 0L,
+    private val cssVariables: Map<String, String> = emptyMap(),
 ) {
     private var styles = SvgStyles(
         document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
-        ::loadWebFont, defaultColor, document.detachedSubtrees,
+        ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables,
     )
     private val importedDocuments by lazy { HashMap<SvgDocument, String>() }
     private val resolvedBases by lazy { HashMap<SvgXmlBase, String?>() }
@@ -599,7 +619,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -637,7 +657,7 @@ private class SvgRenderer(
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees,
+                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -959,7 +979,7 @@ private class SvgRenderer(
                 budget.remainingSvgXmlBytes -= bytes
             }
             val expandedLimit = minOf(maxBytes.toLong(), xml.size.toLong() + budget.remainingSvgXmlBytes).toInt()
-            parseSvg(xml, SvgInput.Static, expandedLimit, chargeExpandedBytes = { expandedBytes ->
+            parseSvg(xml, SvgInput.Default, expandedLimit, chargeExpandedBytes = { expandedBytes ->
                 val extra = (expandedBytes - xml.size).coerceAtLeast(0)
                 require(extra <= budget.remainingSvgXmlBytes) { "SVG resource XML exceeds limits" }
                 budget.remainingSvgXmlBytes -= extra
@@ -1329,7 +1349,7 @@ private class SvgRenderer(
                 val targetStyle = definition(target)
                 svgShape(target, viewport, value = targetStyle::get)?.let { geometry ->
                     val path = geometry.path
-                    elementTransform(target, targetStyle, viewport) { stroked ->
+                    drawingTransform(target, targetStyle, viewport) { stroked ->
                         if (stroked) strokeReferenceBounds(geometry, targetStyle, viewport, budget) else path.svgBounds()
                     }?.let(path::transform)
                     SvgTextPath(path, targetStyle.authorPathLength(), geometry.singleClosedSubpath)
@@ -1611,7 +1631,7 @@ private class SvgRenderer(
             val inner = glyphViewport(graphics, viewport)
             val bounds = localBounds(glyph, style, inner, painted = painted) ?: return@visit null
             if (bounds === noBounds) return@visit noBounds
-            elementTransform(glyph, style, inner) { bounds }?.mapRect(bounds)
+            drawingTransform(glyph, style, inner) { bounds }?.mapRect(bounds)
             graphics.transform.mapRect(bounds)
             bounds
         }
@@ -3157,8 +3177,37 @@ private class SvgRenderer(
         return rect
     }
 
+    private val motionPathRefs = HashSet<SvgNode>()
+
+    private fun resolveOffsetPathReference(url: String, style: SvgStyle, viewport: SvgViewport): ResolvedMotionPath? {
+        val target = paintServer(url, style, "offset-path") ?: return null
+        if (!motionPathRefs.add(target)) return null
+        return try {
+            val targetStyle = definition(target)
+            val geometry = svgShape(target, viewport, value = targetStyle::get) ?: return null
+            val path = geometry.path
+            drawingTransform(target, targetStyle, viewport) { stroked ->
+                if (stroked) strokeReferenceBounds(geometry, targetStyle, viewport, budget) else path.svgBounds()
+            }?.let(path::transform)
+            ResolvedMotionPath(path, geometry.singleClosedSubpath, targetStyle.authorPathLength())
+        } finally {
+            motionPathRefs.remove(target)
+        }
+    }
+
     private fun drawingTransform(node: SvgNode, style: SvgStyle, viewport: SvgViewport, bounds: (Boolean) -> RectF?): Matrix? =
-        useTranslation(elementTransform(node, style, viewport, bounds), node, style, viewport)
+        useTranslation(
+            elementTransform(
+                node = node,
+                style = style,
+                viewport = viewport,
+                shapeResolver = if (style.hasActiveMotionPath()) { url -> resolveOffsetPathReference(url, style, viewport) } else null,
+                bounds = bounds,
+            ),
+            node,
+            style,
+            viewport,
+        )
 
     // SVG 2 §5.5.2: the supplemental transform also applies to effects on the host.
     private fun useTranslation(matrix: Matrix?, node: SvgNode, style: SvgStyle, viewport: SvgViewport): Matrix? {

@@ -62,7 +62,7 @@ Set `SvgRenderOptions { softwareFiltering = true }` to force deterministic CPU s
 
 ### External resources
 
-In `SvgInput.Static` mode, callers inject approved assets via `SvgRenderOptions`:
+In `SvgInput.Default` mode, callers inject approved assets via `SvgRenderOptions`:
 
 - `imageResolver` — raster images (`png`/`jpeg`/`gif`/`webp`/`avif`), external SVGs, ICC profiles, and `@font-face` web fonts.
 - `fontResolver` — OpenType/TrueType font bytes by family, weight (`1..1000`), and italic flag.
@@ -73,7 +73,7 @@ Per SVG 2 secure static mode, SVGs embedded via `<image>` never inherit the pare
 
 ## Input Modes & Default Limits
 
-- `SvgInput.Static` (default) — full static SVG/SVGZ support (stylesheets, CSS selectors/variables, embedded images, filters, fonts, static `<foreignObject>` XHTML subset); `on*` event attributes are ignored.
+- `SvgInput.Default` (default) — full static SVG/SVGZ support (stylesheets, CSS selectors/variables, embedded images, filters, fonts, static `<foreignObject>` XHTML subset); `on*` event attributes are ignored.
 - `SvgInput.Readme` — strict subset for README/registry assets; rejects SVGZ, `<!DOCTYPE>`, processing instructions, `on*` attributes, `style`/`<style>`, `<image>`, and `<foreignObject>`, and ignores external callbacks and `additionalCss`.
 
 | Option | Default | Scope |

@@ -229,7 +229,7 @@ class SvgCssCascadeTest {
     }
 
     private class ParsedStyles(svg: String, loader: ((String) -> String?)? = null) {
-        private val document = parseSvg(svg.trimIndent().encodeToByteArray(), SvgInput.Static)
+        private val document = parseSvg(svg.trimIndent().encodeToByteArray(), SvgInput.Default)
         private val styles = SvgStyles(document.root, styleSheets = SvgStyleSheets(document.styleSheetLinks, loader, null, 4096))
 
         operator fun get(id: String): SvgStyle = styles.resolve(document.ids.getValue(id))

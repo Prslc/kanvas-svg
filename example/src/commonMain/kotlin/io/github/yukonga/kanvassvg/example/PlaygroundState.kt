@@ -55,7 +55,7 @@ internal sealed interface PlaygroundSource {
 
 internal data class PlaygroundRenderConfig(
     val renderMode: RenderMode = RenderMode.GpuDirect,
-    val inputMode: SvgInput = SvgInput.Static,
+    val inputMode: SvgInput = SvgInput.Default,
     val darkMode: Boolean = false,
     val maxBytes: Int = SvgParseOptions.DEFAULT_MAX_BYTES,
     val maxRasterSide: Int = SvgRenderOptions.DEFAULT_MAX_RASTER_SIDE,

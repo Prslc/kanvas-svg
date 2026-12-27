@@ -223,7 +223,7 @@ internal fun KanvasSvgExampleAppInternal(
     val resetSample: () -> Unit = {
         source = originalSource
         config = config.copy(
-            inputMode = activeSample?.defaultInput ?: SvgInput.Static,
+            inputMode = activeSample?.defaultInput ?: SvgInput.Default,
             darkMode = activeSample?.defaultDarkMode ?: false,
             viewportWidthText = "",
             viewportHeightText = "",

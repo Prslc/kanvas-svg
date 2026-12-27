@@ -646,7 +646,7 @@ class SvgRendererTest {
         assertEquals(0xff808080.toInt(), bitmap.at(12, 4))
     }
 
-    private fun decode(body: String, input: SvgInput = SvgInput.Static): SvgImageRaster? = renderSvgImage(
+    private fun decode(body: String, input: SvgInput = SvgInput.Default): SvgImageRaster? = renderSvgImage(
         """<svg xmlns="http://www.w3.org/2000/svg" width="64" height="40">$body</svg>""".encodeToByteArray(),
         SvgParseOptions {
             this.input = input
@@ -895,7 +895,31 @@ class SvgRendererTest {
         }
     }
 
-    private fun render(body: String, input: SvgInput = SvgInput.Static, assertions: (Bitmap) -> Unit) {
+    @Test
+    fun motionPathAndRootCssVariablesRenderOnAndroid() {
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="64" height="40">
+                <defs><path id="track" d="M 10 8 V 32"/></defs>
+                <rect width="10" height="4" fill="var(--ink)"
+                    style="transform-box: fill-box; transform-origin: center; offset-path: url(#track); offset-distance: var(--dist); offset-rotate: auto;"/>
+            </svg>
+        """.trimIndent()
+        val raster = checkNotNull(renderSvgImage(svg, renderOptions = SvgRenderOptions {
+            maxRasterScale = 1f
+            cssVariables = mapOf("--ink" to "#ff0000", "--dist" to "50%")
+        }))
+        val bitmap = raster.bitmap.asAndroidBitmap()
+        try {
+            assertEquals(Color.RED, bitmap.getPixel(10, 20))
+            assertEquals(Color.RED, bitmap.getPixel(10, 16))
+            assertEquals(Color.RED, bitmap.getPixel(10, 24))
+            assertEquals(Color.TRANSPARENT, bitmap.getPixel(14, 20))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    private fun render(body: String, input: SvgInput = SvgInput.Default, assertions: (Bitmap) -> Unit) {
         val bitmap = checkNotNull(decode(body, input)).bitmap.asAndroidBitmap()
         try {
             assertions(bitmap)

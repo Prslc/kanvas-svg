@@ -126,8 +126,8 @@ internal fun expandSvgXmlEntities(source: String, input: SvgInput, maxBytes: Int
     }
     prolog.skipSpace()
     if (!prolog.consume("[")) return null
-    require(input == SvgInput.Static && (root == "svg" || root.endsWith(":svg"))) {
-        "Internal SVG DTD declarations require static input"
+    require(input == SvgInput.Default && (root == "svg" || root.endsWith(":svg"))) {
+        "Internal SVG DTD declarations require default input"
     }
     val definitions = HashMap<String, String>()
     val declaredIdAttributes = HashMap<String, String>()

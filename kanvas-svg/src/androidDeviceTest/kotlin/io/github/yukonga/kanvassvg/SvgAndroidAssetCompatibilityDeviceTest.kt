@@ -183,7 +183,7 @@ class SvgAndroidAssetCompatibilityDeviceTest {
                 <text><tref href="#label"/></text>
             </svg>
         """.trimIndent().encodeToByteArray()
-        val document = checkNotNull(parseSvgInput(svg, svg.size, SvgInput.Static))
+        val document = checkNotNull(parseSvgInput(svg, svg.size, SvgInput.Default))
         assertEquals("AB&C", document.textById("label"))
         assertNull(document.textById("other"))
         assertNull(parseSvgInput(svg, svg.size, SvgInput.Readme))

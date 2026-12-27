@@ -7,25 +7,118 @@ internal fun elementTransform(
     node: SvgNode,
     style: SvgStyle,
     viewport: SvgViewport,
+    shapeResolver: ((String) -> ResolvedMotionPath?)? = null,
     bounds: (Boolean) -> RectF?,
 ): Matrix? {
     val translate = style["translate"]?.takeUnless { it.equals("none", true) }
     val rotate = style["rotate"]?.takeUnless { it.equals("none", true) }
     val scale = style["scale"]?.takeUnless { it.equals("none", true) }
+    val hasMotionPath = style.hasActiveMotionPath()
     val value = (style["transform"] ?: node["transform"])?.takeUnless { it.equals("none", true) }
-    if (translate == null && rotate == null && scale == null && value == null) return null
+    if (translate == null && rotate == null && scale == null && !hasMotionPath && value == null) return null
     if (value != null && isSvgTransformReference(value)) return null
-    val combined = combineTransformList(translate, rotate, scale, value) ?: return null
+
     val boxKeyword = style["transform-box"]?.lowercase()
     val explicitElementBox = boxKeyword == "fill-box" || boxKeyword == "content-box" ||
         boxKeyword == "stroke-box" || boxKeyword == "border-box"
-    return styleTransform(combined, style, viewport, applyBoxOriginWhenOmitted = explicitElementBox) {
+
+    val origin = style["transform-origin"]?.let(::svgTransformOrigin)
+    val font = svgLength(style["font-size"], 16f, 16f)
+    val depth = origin?.z?.let { svgLength(it, 0f, fontSize = font, viewport = viewport) } ?: 0f
+
+    var cachedFillBounds: RectF? = null
+    var fillBoundsQueried = false
+    var cachedStrokeBounds: RectF? = null
+    var strokeBoundsQueried = false
+
+    fun fillBounds(): RectF? {
+        if (!fillBoundsQueried) {
+            fillBoundsQueried = true
+            cachedFillBounds = bounds(false)
+        }
+        return cachedFillBounds
+    }
+
+    fun strokeBounds(): RectF? {
+        if (!strokeBoundsQueried) {
+            strokeBoundsQueried = true
+            cachedStrokeBounds = bounds(true)
+        }
+        return cachedStrokeBounds
+    }
+
+    val transformRefBox by lazy {
         when (boxKeyword) {
-            "fill-box", "content-box" -> bounds(false)
-            "stroke-box", "border-box" -> bounds(true)
+            "fill-box", "content-box" -> fillBounds()
+            "stroke-box", "border-box" -> strokeBounds()
             else -> viewport.transformReferenceBox()
         }
     }
+
+    val originX: Float
+    val originY: Float
+    if (origin == null && !explicitElementBox) {
+        originX = 0f
+        originY = 0f
+    } else {
+        val ref = transformRefBox
+        if (ref == null) {
+            originX = 0f
+            originY = 0f
+        } else {
+            originX = ref.left + (origin?.let { svgLength(it.x, ref.width(), fontSize = font, viewport = viewport) } ?: 0f)
+            originY = ref.top + (origin?.let { svgLength(it.y, ref.height(), fontSize = font, viewport = viewport) } ?: 0f)
+        }
+    }
+
+    // CSS Transforms 2 §7 + CSS Motion Path 1 §2:
+    // CTM = Translate(ox, oy) * Translate_prop * Rotate_prop * Scale_prop * Offset_transform * Transform_prop * Translate(-ox, -oy)
+    val outerStr = combineTransformList(translate, rotate, scale, null)
+    val outerMatrix = outerStr?.let { str ->
+        svgTransform(str, font, depth, viewport) { vertical ->
+            val ref = transformRefBox
+            (if (vertical) ref?.height() else ref?.width()) ?: 0f
+        }
+    }
+    val offsetMatrix = if (hasMotionPath) {
+        computeMotionPathMatrix(
+            node = node,
+            style = style,
+            viewport = viewport,
+            fontSize = font,
+            originX = originX,
+            originY = originY,
+            elementBox = { if (node.isXhtml) strokeBounds() ?: fillBounds() else fillBounds() },
+            coordBoxBounds = { coordKey ->
+                when (coordKey) {
+                    "fill-box", "content-box" -> fillBounds()
+                    "stroke-box", "border-box", "padding-box", "margin-box" -> strokeBounds() ?: fillBounds()
+                    else -> viewport.transformReferenceBox()
+                }
+            },
+            shapeResolver = shapeResolver,
+        )
+    } else null
+    val innerMatrix = value?.let { str ->
+        svgTransform(str, font, depth, viewport) { vertical ->
+            val ref = transformRefBox
+            (if (vertical) ref?.height() else ref?.width()) ?: 0f
+        }
+    }
+
+    if (outerMatrix == null && offsetMatrix == null && innerMatrix == null) return null
+
+    val result = Matrix()
+    if (originX != 0f || originY != 0f) {
+        result.setTranslate(originX, originY)
+    }
+    if (outerMatrix != null) result.preConcat(outerMatrix)
+    if (offsetMatrix != null) result.preConcat(offsetMatrix)
+    if (innerMatrix != null) result.preConcat(innerMatrix)
+    if (originX != 0f || originY != 0f) {
+        result.preTranslate(-originX, -originY)
+    }
+    return result
 }
 
 internal fun svgPaintServerTransform(value: String?, style: SvgStyle, units: SvgViewport): Matrix? {

@@ -11,7 +11,7 @@ Baseline: [W3C SVG 2 Candidate Recommendation](https://www.w3.org/TR/SVG2/) and 
 
 | Area | Status | Notes |
 | --- | --- | --- |
-| SVG / SVGZ & XML | Supported | UTF-8/UTF-16, SVGZ (`Static` only), unnamespaced root `<svg>`, `xml:base`, bounded internal `<!ENTITY>` & `ID` `<!ATTLIST>` (no external entities). `on*` attributes ignored in `Static`, rejected in `Readme`. |
+| SVG / SVGZ & XML | Supported | UTF-8/UTF-16, SVGZ (`Default` only), unnamespaced root `<svg>`, `xml:base`, bounded internal `<!ENTITY>` & `ID` `<!ATTLIST>` (no external entities). `on*` attributes ignored in `Default`, rejected in `Readme`. |
 | Structural elements | Supported | `<svg>`, `<g>`, `<defs>`, `<symbol>`, `<use>` (shadow inheritance & IDs inside unknown SVG containers), `<a>` (`linkRegions` / `hitTest` honoring all SVG 2 `pointer-events` visibility rules), `<title>` / `<desc>` (exposed on `ParsedSvgDocument`), `<metadata>`. |
 | Conditional processing | Supported | `<switch>`, `requiredFeatures` (SVG 1.1 static + `SVG-static`, Tiny 1.2 static), `requiredExtensions` (XHTML), `requiredFormats`, `requiredFonts`, `systemLanguage`. |
 | Views & overrides | Supported | `<view>`, `#id`, `#svgView(...)`, `xpointer(id(...))`, plus `SvgRenderOptions` overrides (`viewBox`, `preserveAspectRatio`, `targetId`, `renderDpi`). |

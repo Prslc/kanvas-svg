@@ -2026,6 +2026,11 @@ internal class SvgForeignContent(
                 "translate" to style["translate"],
                 "rotate" to style["rotate"],
                 "scale" to style["scale"],
+                "offset-path" to style["offset-path"],
+                "offset-distance" to style["offset-distance"],
+                "offset-rotate" to style["offset-rotate"],
+                "offset-anchor" to style["offset-anchor"],
+                "offset-position" to style["offset-position"],
                 "transform-origin" to (style["transform-origin"] ?: "50% 50%"),
                 "transform-box" to (if (style.hasDeclared("transform-box")) style["transform-box"] else "border-box"),
             ), style)
@@ -2483,7 +2488,8 @@ internal class SvgForeignContent(
         this["transform"]?.equals("none", true) == false ||
             this["translate"]?.equals("none", true) == false ||
             this["rotate"]?.equals("none", true) == false ||
-            this["scale"]?.equals("none", true) == false
+            this["scale"]?.equals("none", true) == false ||
+            hasActiveMotionPath()
 
     private fun SvgStyle.position() = this["position"].orEmpty().lowercase()
 

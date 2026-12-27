@@ -15,7 +15,7 @@ internal data class SvgSample(
     val svg: String,
     val suggestedFragments: List<String> = emptyList(),
     val suggestedCssPresets: List<CssPreset> = emptyList(),
-    val defaultInput: SvgInput = SvgInput.Static,
+    val defaultInput: SvgInput = SvgInput.Default,
     val defaultDarkMode: Boolean = false,
 )
 
@@ -271,9 +271,9 @@ internal object SvgSampleCatalog {
         ),
         SvgSample(
             id = "readme-restricted",
-            title = "Static vs Readme",
+            title = "Default vs Readme",
             category = "Modes",
-            description = "Uses <style> and <foreignObject>: valid in SvgInput.Static, rejected with InvalidInput in SvgInput.Readme.",
+            description = "Uses <style> and <foreignObject>: valid in SvgInput.Default, rejected with InvalidInput in SvgInput.Readme.",
             svg = """
                 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 160" width="360" height="160">
                   <style>
@@ -282,7 +282,7 @@ internal object SvgSampleCatalog {
                   <rect class="frame" x="8" y="8" width="344" height="144" rx="16"/>
                   <foreignObject x="24" y="24" width="312" height="112">
                     <div xmlns="http://www.w3.org/1999/xhtml" style="font-family: sans-serif; color: #0f172a; padding: 8px;">
-                      <div style="font-size: 16px; font-weight: 700; margin-bottom: 6px;">Static Mode Only</div>
+                      <div style="font-size: 16px; font-weight: 700; margin-bottom: 6px;">Default Mode Only</div>
                       <div style="font-size: 13px; color: #475569;">
                         Switch Input Mode to <b>Readme</b> to inspect SvgResult.Failure(InvalidInput).
                       </div>

@@ -2,12 +2,12 @@
 
 ## 项目边界
 
-Kanvas SVG 是 Kotlin Multiplatform 静态光栅化库。入口：`parseSvgDocument` / `parseSvgDocumentResult`、`ParsedSvgDocument.render` / `renderResult`、`renderSvgImage` / `renderSvgImageResult`（配置使用 `SvgParseOptions`、`SvgRenderOptions` Builder/DSL）。输出包含 CSS 像素布局尺寸和独立限幅的 Compose `ImageBitmap`。Android 使用独立图形后端；Desktop、Apple、JS、Wasm 共享 Skiko。目标与源集见 [`kanvas-svg/build.gradle.kts`](kanvas-svg/build.gradle.kts)。
+Kanvas SVG 是面向 Compose 的 Kotlin Multiplatform SVG/SVGZ 渲染库（支持限幅 `ImageBitmap` 光栅化、Compose `Canvas` / `DrawScope` / `SvgPainter` 矢量直绘，以及无脚本声明式动画与交互状态）。入口：`parseSvgDocument` / `parseSvgDocumentResult`、`ParsedSvgDocument.render` / `renderResult` / `draw` / `drawResult`、`renderSvgImage` / `renderSvgImageResult`、`SvgPainter` / `rememberSvgPainter`（配置使用 `SvgParseOptions`、`SvgRenderOptions` Builder/DSL）。Android 使用独立图形后端；Desktop、Apple、JS、Wasm 共享 Skiko。目标与源集见 [`kanvas-svg/build.gradle.kts`](kanvas-svg/build.gradle.kts)。
 
-- `SvgInput.Static` 接受 SVG/SVGZ，覆盖部分 CSS、文本、图像、引用和效果。`foreignObject` 限于部分 XHTML 布局。浏览器 DOM、脚本、交互和动画超出项目范围。接受无命名空间 SVG 属于项目兼容行为；独立 SVG 文件须遵循[命名空间要求](https://www.w3.org/TR/SVG2/conform.html#ConformingSVGStandAloneFiles)。
-- `SvgInput.Readme` 是项目为 README 和 registry 资产定义的受限模式。分别维护两种模式的允许范围与错误处理。
+- `SvgInput.Default` 接受 SVG/SVGZ，覆盖 CSS、声明式动画（SMIL、CSS `@keyframes`、Motion Path、过渡与指针状态）、文本、图像、引用和效果。`foreignObject` 限于部分静态 XHTML 布局。浏览器实时 DOM API 与脚本执行（`<script>`、`on*`）超出项目范围。接受无命名空间 SVG 属于项目兼容行为；独立 SVG 文件须遵循[命名空间要求](https://www.w3.org/TR/SVG2/conform.html#ConformingSVGStandAloneFiles)。
+- `SvgInput.Readme` 是项目为 README 和 registry 资产定义的受限安全模式（允许受严格本地引用、属性白名单与工作量预算约束的无脚本声明式 SMIL 动画，禁止样式表、外部回调、`<image>` 与 `<foreignObject>`）。分别维护两种模式的允许范围与错误处理。
 - 外部资源由调用方通过 `SvgImageResolver`、`styleSheetLoader` 等提供。库不主动访问文件或网络；`<image>` 中的 SVG 不继承父文档的外部资源解析器。变更资源策略前查 [SVG 2 §2.2–2.3](https://www.w3.org/TR/SVG2/conform.html#processing-modes)。
-- 保留 SVGZ/XML、实体、资源、递归、工作量和像素限制。复用解析树时，保持每次渲染的样式、资源缓存和预算相互独立。
+- 保留 SVGZ/XML、实体、资源、递归、动画求值、工作量和像素限制。复用解析树时，保持每次渲染采样的样式、资源缓存和预算相互独立。
 
 ## 规范优先
 

@@ -128,7 +128,7 @@ class PlaygroundExampleTest {
         val sample = SvgSampleCatalog.samples.first { it.id == "readme-restricted" }
         val source = PlaygroundSource.Text(sample.title, sample.svg)
 
-        val staticResult = evaluatePlaygroundRender(source, PlaygroundRenderConfig(renderMode = RenderMode.Raster, inputMode = SvgInput.Static))
+        val staticResult = evaluatePlaygroundRender(source, PlaygroundRenderConfig(renderMode = RenderMode.Raster, inputMode = SvgInput.Default))
         assertNull(staticResult.failure)
         assertNotNull(staticResult.raster)
 

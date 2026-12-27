@@ -843,7 +843,7 @@ class SvgForeignObjectRasterTest {
 
     @Test
     fun xhtmlRemainsSubjectToAdmissionAndXmlWorkCaps() {
-        fun parse(content: String, mode: SvgInput = SvgInput.Static): SvgDocument? {
+        fun parse(content: String, mode: SvgInput = SvgInput.Default): SvgDocument? {
             val bytes = """<svg xmlns="http://www.w3.org/2000/svg"><foreignObject width="20" height="20">
                 <div xmlns="http://www.w3.org/1999/xhtml">$content</div>
             </foreignObject></svg>""".encodeToByteArray()

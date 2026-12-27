@@ -261,7 +261,7 @@ public class SvgParseOptions private constructor(
         "SvgParseOptions(input=$input, maxBytes=$maxBytes, maxElements=$maxElements, maxDepth=$maxDepth)"
 
     public class Builder() {
-        public var input: SvgInput = SvgInput.Static
+        public var input: SvgInput = SvgInput.Default
         public var maxBytes: Int = DEFAULT_MAX_BYTES
         public var maxElements: Int = DEFAULT_MAX_ELEMENTS
         public var maxDepth: Int = DEFAULT_MAX_DEPTH
@@ -313,6 +313,8 @@ public class SvgRenderOptions private constructor(
     public val targetId: String?,
     public val softwareFiltering: Boolean,
     public val displayListCachePolicy: SvgDisplayListCachePolicy,
+    public val sampleTimeMillis: Long,
+    public val cssVariables: Map<String, String>,
 ) {
     /** Creates a mutable [Builder] pre-populated with this instance's values. */
     public fun newBuilder(): Builder = Builder(this)
@@ -336,7 +338,9 @@ public class SvgRenderOptions private constructor(
             preserveAspectRatio == other.preserveAspectRatio &&
             targetId == other.targetId &&
             softwareFiltering == other.softwareFiltering &&
-            displayListCachePolicy == other.displayListCachePolicy
+            displayListCachePolicy == other.displayListCachePolicy &&
+            sampleTimeMillis == other.sampleTimeMillis &&
+            cssVariables == other.cssVariables
 
     override fun hashCode(): Int {
         var result = viewport.hashCode()
@@ -357,6 +361,8 @@ public class SvgRenderOptions private constructor(
         result = 31 * result + (targetId?.hashCode() ?: 0)
         result = 31 * result + softwareFiltering.hashCode()
         result = 31 * result + displayListCachePolicy.hashCode()
+        result = 31 * result + sampleTimeMillis.hashCode()
+        result = 31 * result + cssVariables.hashCode()
         return result
     }
 
@@ -365,7 +371,8 @@ public class SvgRenderOptions private constructor(
             "maxRasterScale=$maxRasterScale, darkMode=$darkMode, fragment=$fragment, " +
             "defaultFontFamily=$defaultFontFamily, currentColor=$currentColor, renderDpi=$renderDpi, viewBox=$viewBox, " +
             "preserveAspectRatio=$preserveAspectRatio, targetId=$targetId, " +
-            "softwareFiltering=$softwareFiltering, displayListCachePolicy=$displayListCachePolicy)"
+            "softwareFiltering=$softwareFiltering, displayListCachePolicy=$displayListCachePolicy, " +
+            "sampleTimeMillis=$sampleTimeMillis, cssVariables=$cssVariables)"
 
     public class Builder() {
         /** Explicit CSS layout viewport. Percentages and media queries use this viewport when set. */
@@ -386,16 +393,16 @@ public class SvgRenderOptions private constructor(
         /** Optional fragment ID or `svgView(...)` expression selecting the rendered view. */
         public var fragment: String? = null
 
-        /** Supplies external images, SVG definitions, ICC profiles, and CSS web fonts in [SvgInput.Static] mode. */
+        /** Supplies external images, SVG definitions, ICC profiles, and CSS web fonts in [SvgInput.Default] mode. */
         public var imageResolver: SvgImageResolver? = null
 
-        /** Supplies OpenType/TrueType font bytes by family name in [SvgInput.Static] mode. */
+        /** Supplies OpenType/TrueType font bytes by family name in [SvgInput.Default] mode. */
         public var fontResolver: SvgFontResolver? = null
 
-        /** Supplies external CSS stylesheets in [SvgInput.Static] mode. */
+        /** Supplies external CSS stylesheets in [SvgInput.Default] mode. */
         public var styleSheetLoader: SvgStyleSheetLoader? = null
 
-        /** CSS appended to the root document's author stylesheets in [SvgInput.Static] mode. */
+        /** CSS appended to the root document's author stylesheets in [SvgInput.Default] mode. */
         public var additionalCss: String? = null
 
         /** Font family inherited by the root document when it supplies none. Use `serif` for the AndroidSVG default. */
@@ -403,7 +410,7 @@ public class SvgRenderOptions private constructor(
 
         /**
          * Default root CSS `color` inherited by `currentColor` references when the SVG does not specify `color`.
-         * Applies in both [SvgInput.Static] and [SvgInput.Readme] modes; leave [ComposeColor.Unspecified] for standard CSS defaults.
+         * Applies in both [SvgInput.Default] and [SvgInput.Readme] modes; leave [ComposeColor.Unspecified] for standard CSS defaults.
          */
         public var currentColor: ComposeColor = ComposeColor.Unspecified
 
@@ -425,6 +432,15 @@ public class SvgRenderOptions private constructor(
         /** Controls GPU/native display-list caching during [ParsedSvgDocument.drawResult] and [ParsedSvgDocument.draw]. */
         public var displayListCachePolicy: SvgDisplayListCachePolicy = SvgDisplayListCachePolicy.Auto
 
+        /** Non-negative document timeline timestamp in milliseconds sampled for declarative SMIL and CSS animations. */
+        public var sampleTimeMillis: Long = 0L
+
+        /**
+         * Root CSS custom properties (`--*`) injected on the root `<svg>` element in [SvgInput.Default] mode.
+         * Keys must start with `"--"` and have length at least 3.
+         */
+        public var cssVariables: Map<String, String> = emptyMap()
+
         internal constructor(source: SvgRenderOptions) : this() {
             viewport = source.viewport
             maxLayoutSide = source.maxLayoutSide
@@ -444,6 +460,8 @@ public class SvgRenderOptions private constructor(
             targetId = source.targetId
             softwareFiltering = source.softwareFiltering
             displayListCachePolicy = source.displayListCachePolicy
+            sampleTimeMillis = source.sampleTimeMillis
+            cssVariables = source.cssVariables
         }
 
         public fun build(): SvgRenderOptions {
@@ -454,6 +472,28 @@ public class SvgRenderOptions private constructor(
             }
             require(renderDpi.isFinite() && renderDpi > 0f) {
                 "renderDpi must be finite and positive: $renderDpi"
+            }
+            require(sampleTimeMillis >= 0L) {
+                "sampleTimeMillis must be non-negative: $sampleTimeMillis"
+            }
+            val copiedVars = if (cssVariables.isEmpty()) emptyMap() else {
+                var totalBytes = 0
+                val result = LinkedHashMap<String, String>(cssVariables.size)
+                for ((rawKey, value) in cssVariables) {
+                    val key = rawKey.trim()
+                    require(isValidCssCustomPropertyName(key)) {
+                        "Invalid CSS custom property name '$rawKey' (must match --<ident>)"
+                    }
+                    require(value.length <= 65_536) {
+                        "CSS custom property '$key' value exceeds 65536 characters"
+                    }
+                    totalBytes += key.length + value.length
+                    require(totalBytes <= MAX_CSS_VARIABLES_TOTAL_CHARS) {
+                        "cssVariables total size exceeds $MAX_CSS_VARIABLES_TOTAL_CHARS characters"
+                    }
+                    result[key] = value
+                }
+                result
             }
             return SvgRenderOptions(
                 viewport = viewport,
@@ -474,6 +514,8 @@ public class SvgRenderOptions private constructor(
                 targetId = targetId,
                 softwareFiltering = softwareFiltering,
                 displayListCachePolicy = displayListCachePolicy,
+                sampleTimeMillis = sampleTimeMillis,
+                cssVariables = copiedVars,
             )
         }
     }
@@ -524,6 +566,17 @@ public class ParsedSvgDocument internal constructor(
     /** IDs of all elements indexed in the root SVG document, in document order. */
     public val elementIds: Set<String> get() = metrics.elementIds
 
+    /** True when this document declares at least one active declarative SMIL or CSS `@keyframes` animation. */
+    public val isAnimated: Boolean get() = metrics.isAnimated
+
+    /**
+     * Total finite duration of declarative animations in milliseconds:
+     * - `0L` when [isAnimated] is `false`,
+     * - a positive duration in milliseconds when all animations terminate at a finite timestamp,
+     * - `null` when any animation repeats indefinitely (`indefinite` / `infinite`) or waits for interactive events.
+     */
+    public val animationDurationMillis: Long? get() = metrics.animationDurationMillis
+
     /** Returns true when the root SVG document contains an element with [id]. */
     public fun hasElement(id: String): Boolean = id in document.ids
 
@@ -549,7 +602,7 @@ public class ParsedSvgDocument internal constructor(
             }
             SvgViewport(size.width.toFloat(), size.height.toFloat(), dpi = options.renderDpi)
         }
-        val fonts = if (parseOptions.input == SvgInput.Static) {
+        val fonts = if (parseOptions.input == SvgInput.Default) {
             options.fontResolver?.let { SvgFontResources(it, parseOptions.maxBytes) }
         } else null
         return try {
@@ -585,6 +638,8 @@ public class ParsedSvgDocument internal constructor(
                 preserveAspectRatioOverride = options.preserveAspectRatio,
                 targetId = options.targetId,
                 softwareFiltering = options.softwareFiltering,
+                sampleTimeMillis = options.sampleTimeMillis,
+                cssVariables = options.cssVariables,
             )
         }
 
@@ -623,6 +678,8 @@ public class ParsedSvgDocument internal constructor(
             preserveAspectRatioOverride = options.preserveAspectRatio,
             targetId = options.targetId,
             softwareFiltering = options.softwareFiltering,
+            sampleTimeMillis = options.sampleTimeMillis,
+            cssVariables = options.cssVariables,
         )
     }
 
@@ -660,6 +717,8 @@ public class ParsedSvgDocument internal constructor(
                 preserveAspectRatioOverride = options.preserveAspectRatio,
                 targetId = options.targetId,
                 softwareFiltering = options.softwareFiltering,
+                sampleTimeMillis = options.sampleTimeMillis,
+                cssVariables = options.cssVariables,
             )
         }
 
@@ -690,7 +749,8 @@ public class ParsedSvgDocument internal constructor(
             SvgViewport(explicitViewport.width.toFloat(), explicitViewport.height.toFloat(), dpi = options.renderDpi)
         }
         val cachePolicy = options.displayListCachePolicy
-        val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled
+        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto && isAnimated && options.sampleTimeMillis != 0L
+        val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled && !skipAutoDynamicFrame
         val cacheKey = if (useCache) DisplayListCacheKey(options, size.width.toBits(), size.height.toBits()) else null
         if (cacheKey != null && size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
             displayListCache.tryReplay(cacheKey, canvas, size.width, size.height)?.let { links ->
@@ -716,7 +776,7 @@ public class ParsedSvgDocument internal constructor(
                 loader.load(href)
             }
         }
-        val fonts = if (parseOptions.input == SvgInput.Static) {
+        val fonts = if (parseOptions.input == SvgInput.Default) {
             trackedFontResolver?.let { SvgFontResources(it, parseOptions.maxBytes) }
         } else null
         return try {
@@ -743,6 +803,8 @@ public class ParsedSvgDocument internal constructor(
                 preserveAspectRatioOverride = options.preserveAspectRatio,
                 targetId = options.targetId,
                 softwareFiltering = options.softwareFiltering,
+                sampleTimeMillis = options.sampleTimeMillis,
+                cssVariables = options.cssVariables,
                 cache = if (useCache) displayListCache else null,
                 cacheKey = cacheKey,
                 canCache = {
@@ -776,7 +838,7 @@ public fun DrawScope.drawSvg(
 ): SvgResult<List<SvgLinkRegion>> = document.drawResult(drawContext.canvas, size, options)
 
 /**
- * Parses SVG, or SVGZ in [SvgInput.Static] mode, returning a detailed [SvgResult].
+ * Parses SVG, or SVGZ in [SvgInput.Default] mode, returning a detailed [SvgResult].
  * [SvgParseOptions.maxBytes] bounds both the encoded input and inflated XML and supplies the resource byte limits for each render.
  */
 public fun parseSvgDocumentResult(
@@ -875,4 +937,12 @@ private fun ComposeColor.toCssColorString(): String? {
         append(hex[a ushr 4])
         append(hex[a and 0xf])
     }
+}
+
+private const val MAX_CSS_VARIABLES_TOTAL_CHARS = 256 * 1024
+
+private fun isValidCssCustomPropertyName(name: String): Boolean {
+    if (!name.startsWith("--") || name.length < 3 || name.length > 1024) return false
+    val cursor = CssCursor(name)
+    return cursor.name() == name && cursor.ended
 }

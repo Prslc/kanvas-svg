@@ -296,7 +296,7 @@ private fun ParsingCard(
     OptionsCard(bottomPadding = bottomPadding) {
         GlassDropdownPreference(
             title = "Input Mode",
-            summary = if (inputMode == SvgInput.Static) {
+            summary = if (inputMode == SvgInput.Default) {
                 "Full SVG/SVGZ with CSS, resolvers & foreignObject"
             } else {
                 "Restricted subset; external CSS & resolvers disabled"
@@ -458,7 +458,7 @@ private fun AdditionalCssCard(
     OptionsCard(bottomPadding = bottomPadding) {
         InlineEditPreference(
             title = "Custom CSS",
-            summary = "Static mode only",
+            summary = "Default mode only",
             value = additionalCss,
             onValueChange = onAdditionalCssChange,
             textHint = "None",

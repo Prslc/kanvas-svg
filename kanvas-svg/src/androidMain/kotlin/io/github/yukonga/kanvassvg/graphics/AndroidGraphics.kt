@@ -23,6 +23,8 @@ import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
+import kotlin.math.PI
+import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -296,6 +298,67 @@ internal actual class Path(internal val native: AndroidPath) {
         var length = 0.0
         do { length += measure.length } while (measure.nextContour())
         return length
+    }
+
+    @Suppress("DEPRECATION")
+    actual fun sampleAtDistance(distance: Double, closedLoop: Boolean): PathSample? {
+        if (!distance.isFinite()) return null
+        val measure = android.graphics.PathMeasure(native, false)
+        var total = 0.0
+        var contours = 0
+        var closed = false
+        do {
+            val len = measure.length
+            if (len > 0f) {
+                total += len
+                contours++
+                closed = measure.isClosed
+            }
+        } while (measure.nextContour())
+        if (!total.isFinite() || total <= 0.0) {
+            val bounds = AndroidRectF()
+            native.computeBounds(bounds, true)
+            if (native.isEmpty && bounds.left == 0f && bounds.top == 0f && bounds.right == 0f && bounds.bottom == 0f) {
+                val pos = FloatArray(2)
+                measure.setPath(native, false)
+                return if (measure.getPosTan(0f, pos, null)) PathSample(pos[0], pos[1], 0f) else null
+            }
+            return PathSample(bounds.left, bounds.top, 0f)
+        }
+        val loop = closedLoop || (contours == 1 && closed)
+        val target = if (loop) {
+            val rem = distance % total
+            if (rem < 0.0) rem + total else rem
+        } else {
+            distance.coerceIn(0.0, total)
+        }
+        measure.setPath(native, false)
+        val pos = FloatArray(2)
+        val tan = FloatArray(2)
+        var contourStart = 0.0
+        var hasLast = false
+        val lastPos = FloatArray(2)
+        val lastTan = FloatArray(2)
+        do {
+            val len = measure.length.toDouble()
+            if (len > 0.0) {
+                if (target <= contourStart + len) {
+                    val local = (target - contourStart).coerceIn(0.0, len).toFloat()
+                    if (!measure.getPosTan(local, pos, tan)) return null
+                    val angle = if (tan[0] != 0f || tan[1] != 0f) {
+                        (atan2(tan[1].toDouble(), tan[0].toDouble()) * (180.0 / PI)).toFloat()
+                    } else 0f
+                    return PathSample(pos[0], pos[1], angle)
+                }
+                if (measure.getPosTan(len.toFloat(), lastPos, lastTan)) hasLast = true
+                contourStart += len
+            }
+        } while (measure.nextContour())
+        if (!hasLast) return null
+        val angle = if (lastTan[0] != 0f || lastTan[1] != 0f) {
+            (atan2(lastTan[1].toDouble(), lastTan[0].toDouble()) * (180.0 / PI)).toFloat()
+        } else 0f
+        return PathSample(lastPos[0], lastPos[1], angle)
     }
 
     @Suppress("DEPRECATION")

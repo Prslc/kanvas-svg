@@ -60,7 +60,7 @@ class SvgStaticCompletenessAndGpuTest {
                 </svg>
                 """.trimIndent().encodeToByteArray(),
                 8192,
-                SvgInput.Static,
+                SvgInput.Default,
             ),
         )
         val styles = SvgStyles(parsed.root)
@@ -608,12 +608,13 @@ class SvgStaticCompletenessAndGpuTest {
             <svg xmlns="http://www.w3.org/2000/svg" width="50" height="20" style="--accent: #00ff00;">
               <style>
                 svg > rect { fill: #ff0000 !important; }
-                svg customContainer > #innerGroup > .item:last-child { fill: var(--accent); }
+                #innerGroup > .item:last-child { fill: var(--accent); }
+                svg customContainer > linearGradient > stop:last-child { stop-color: #00ff00; }
               </style>
               <customContainer xml:base="https://example.org/assets/">
                 <linearGradient id="innerGrad" x1="0" y1="0" x2="1" y2="0">
                   <stop offset="0" stop-color="#00ff00"/>
-                  <stop offset="1" stop-color="#00ff00"/>
+                  <stop offset="1" stop-color="#ff0000"/>
                 </linearGradient>
                 <rect id="innerShape" width="10" height="20" fill="url(#innerGrad)"/>
                 <g id="innerGroup">

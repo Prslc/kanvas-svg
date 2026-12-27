@@ -11,7 +11,7 @@
 
 | 范围 | 状态 | 说明 |
 | --- | --- | --- |
-| SVG / SVGZ 与 XML | 支持 | UTF-8/UTF-16、SVGZ（仅 `Static`）、无命名空间根 `<svg>`、`xml:base`、有界内部 `<!ENTITY>` 与 `ID` `<!ATTLIST>`（拒绝外部实体）。`on*` 属性在 `Static` 忽略、在 `Readme` 拒绝。 |
+| SVG / SVGZ 与 XML | 支持 | UTF-8/UTF-16、SVGZ（仅 `Default`）、无命名空间根 `<svg>`、`xml:base`、有界内部 `<!ENTITY>` 与 `ID` `<!ATTLIST>`（拒绝外部实体）。`on*` 属性在 `Default` 忽略、在 `Readme` 拒绝。 |
 | 结构元素 | 支持 | `<svg>`、`<g>`、`<defs>`、`<symbol>`、`<use>`（阴影树继承及引用未知 SVG 容器内 ID）、`<a>`（`linkRegions`/`hitTest`，遵循全部 SVG 2 `pointer-events` 可见性规则）、`<title>`/`<desc>`（暴露于 `ParsedSvgDocument`）、`<metadata>`。 |
 | 条件处理 | 支持 | `<switch>`、`requiredFeatures`（SVG 1.1 静态集含 `SVG-static`、Tiny 1.2 静态集）、`requiredExtensions`（XHTML）、`requiredFormats`、`requiredFonts`、`systemLanguage`。 |
 | 视图与覆盖 | 支持 | `<view>`、`#id`、`#svgView(...)`、`xpointer(id(...))`，以及 `SvgRenderOptions` 类型化覆盖（`viewBox`、`preserveAspectRatio`、`targetId`、`renderDpi`）。 |

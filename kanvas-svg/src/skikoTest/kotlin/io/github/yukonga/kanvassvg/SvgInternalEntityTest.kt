@@ -150,7 +150,7 @@ class SvgInternalEntityTest {
                 <text id="after">After</text>
             </svg>
         """.trimIndent().encodeToByteArray()
-        val parsed = assertNotNull(parseSvgInput(source, source.size, SvgInput.Static))
+        val parsed = assertNotNull(parseSvgInput(source, source.size, SvgInput.Default))
         assertEquals("ABC", parsed.textById("declared"))
         assertEquals("B", parsed.textById("nested"))
         assertEquals("After", parsed.textById("after"))
@@ -172,7 +172,7 @@ class SvgInternalEntityTest {
                 <foo xmlns="http://example.org/foo"><bar key="ok">Indexed</bar></foo>
             </svg>
         """.trimIndent().encodeToByteArray()
-        assertEquals("Indexed", assertNotNull(parseSvgInput(impliedForeign, impliedForeign.size, SvgInput.Static)).textById("ok"))
+        assertEquals("Indexed", assertNotNull(parseSvgInput(impliedForeign, impliedForeign.size, SvgInput.Default)).textById("ok"))
         for (declaration in listOf(
             "<!ATTLIST rect fill CDATA 'red'>",
             "<!ATTLIST rect id ID 'default'>",

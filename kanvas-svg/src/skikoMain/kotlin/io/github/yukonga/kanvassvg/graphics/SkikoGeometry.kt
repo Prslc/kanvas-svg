@@ -8,6 +8,8 @@ import org.jetbrains.skia.PathFillMode
 import org.jetbrains.skia.PathOp
 import org.jetbrains.skia.Rect as SkRect
 import org.jetbrains.skia.impl.use
+import kotlin.math.PI
+import kotlin.math.atan2
 
 internal actual class Path(native: SkPath?) {
     actual constructor() : this(null)
@@ -82,6 +84,68 @@ internal actual class Path(native: SkPath?) {
             var length = 0.0
             do { length += measure.length } while (measure.nextContour())
             return length
+        } finally {
+            measure.close()
+        }
+    }
+
+    actual fun sampleAtDistance(distance: Double, closedLoop: Boolean): PathSample? {
+        if (!distance.isFinite()) return null
+        val skPath = native
+        val measure = org.jetbrains.skia.PathMeasure(skPath)
+        try {
+            var total = 0.0
+            var contours = 0
+            var closed = false
+            do {
+                val len = measure.length
+                if (len > 0f) {
+                    total += len
+                    contours++
+                    closed = measure.isClosed
+                }
+            } while (measure.nextContour())
+            val loop = closedLoop || (contours == 1 && closed)
+            if (!total.isFinite() || total <= 0.0) {
+                if (skPath.pointsCount > 0) {
+                    val first = skPath.getPoint(0)
+                    return PathSample(first.x, first.y, 0f)
+                }
+                return null
+            }
+            val target = if (loop) {
+                val rem = distance % total
+                if (rem < 0.0) rem + total else rem
+            } else {
+                distance.coerceIn(0.0, total)
+            }
+            measure.setPath(skPath, false)
+            var contourStart = 0.0
+            var lastPositivePoint: org.jetbrains.skia.Point? = null
+            var lastPositiveTangent: org.jetbrains.skia.Point? = null
+            do {
+                val len = measure.length.toDouble()
+                if (len > 0.0) {
+                    if (target <= contourStart + len) {
+                        val local = (target - contourStart).coerceIn(0.0, len).toFloat()
+                        val pos = measure.getPosition(local) ?: return null
+                        val tan = measure.getTangent(local)
+                        val angle = if (tan != null && (tan.x != 0f || tan.y != 0f)) {
+                            (atan2(tan.y.toDouble(), tan.x.toDouble()) * (180.0 / PI)).toFloat()
+                        } else 0f
+                        return PathSample(pos.x, pos.y, angle)
+                    }
+                    lastPositivePoint = measure.getPosition(len.toFloat())
+                    lastPositiveTangent = measure.getTangent(len.toFloat())
+                    contourStart += len
+                }
+            } while (measure.nextContour())
+            val pos = lastPositivePoint ?: return null
+            val tan = lastPositiveTangent
+            val angle = if (tan != null && (tan.x != 0f || tan.y != 0f)) {
+                (atan2(tan.y.toDouble(), tan.x.toDouble()) * (180.0 / PI)).toFloat()
+            } else 0f
+            return PathSample(pos.x, pos.y, angle)
         } finally {
             measure.close()
         }

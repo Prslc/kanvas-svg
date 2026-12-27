@@ -90,6 +90,7 @@ internal expect class Path() {
     fun reset()
     fun computeBounds(bounds: RectF, exact: Boolean)
     fun measuredLength(): Double
+    fun sampleAtDistance(distance: Double, closedLoop: Boolean): PathSample?
     fun computeStrokeBounds(paint: Paint, bounds: RectF)
     fun transform(matrix: Matrix)
     fun transform(matrix: Matrix, destination: Path)
@@ -99,6 +100,12 @@ internal expect class Path() {
     enum class FillType { WINDING, EVEN_ODD }
     enum class Op { INTERSECT, UNION, DIFFERENCE }
 }
+
+internal class PathSample(
+    val x: Float,
+    val y: Float,
+    val tangentDegrees: Float,
+)
 
 internal expect class Matrix() {
     constructor(other: Matrix)
