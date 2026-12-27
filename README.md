@@ -2,9 +2,9 @@
 
 English | [简体中文](README_zh.md)
 
-KanvasSVG is a Kotlin Multiplatform SVG/SVGZ renderer for Compose, supporting `ImageBitmap` rasterization, direct vector drawing onto Compose `Canvas` / `DrawScope` / `SvgPainter`, and no-script declarative animation & interaction (SMIL, CSS `@keyframes`, Motion Path 1, `:hover`/`:active`, CSS `transition`, and SVG 2 `pointer-events` hit-testing).
+KanvasSVG is a Kotlin Multiplatform SVG/SVGZ renderer for Compose. It supports bounded `ImageBitmap` rasterization, direct vector drawing onto Compose `Canvas` / `DrawScope` / `SvgPainter` / `AnimatedSvgPainter`, and no-script declarative animation and pointer interaction.
 
-Built for untrusted or caller-supplied graphics, parsing, animation evaluation, and rendering enforce explicit byte, DOM complexity, recursion, work, and pixel budgets without executing `<script>` or performing any network or filesystem I/O.
+KanvasSVG is designed for untrusted or caller-supplied graphics: parsing, animation evaluation, and rendering enforce explicit byte, DOM complexity, recursion, work, and pixel budgets. It never executes `<script>` and performs no network or filesystem I/O.
 
 ## Targets
 
@@ -32,18 +32,15 @@ when (val result = renderSvgImageResult(svgBytes)) {
 }
 ```
 
-Nullable and `String` overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`, `draw`, `measureLayoutSize`, `measureElementBounds`, `hitTest`) and `SvgResult` helpers (`getOrThrow`, `map`, `onSuccess`, `onFailure`, `getOrElse`) are also available.
+Nullable and `String` overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`, `draw`, `measureLayoutSize`, `measureElementBounds`, `hitTest`) and `SvgResult` helpers (`getOrThrow`, `map`, `onSuccess`, `onFailure`, `getOrElse`) are also provided.
 
-### Parse once, reuse across renders or draw directly on GPU
+### Parse once, reuse or draw directly on GPU
 
 ```kotlin
 val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
-// Inspection: doc.intrinsicWidth, doc.intrinsicHeight, doc.viewBox, doc.title, doc.viewIds,
-// doc.elementIds, doc.isAnimated, doc.animationDurationMillis, doc.isInteractive,
-// doc.measureLayoutSize(), doc.measureElementBounds("hero"), doc.hitTest(x, y)
 
-// 1) Rasterize to ImageBitmap at any timestamp or with root CSS custom properties
-val dark = doc.renderResult(SvgRenderOptions {
+// 1) Rasterize at any viewport, timestamp, or root CSS variable override
+val raster = doc.renderResult(SvgRenderOptions {
     viewport = SvgSize(360, 240)
     darkMode = true
     currentColor = Color.White
@@ -52,15 +49,16 @@ val dark = doc.renderResult(SvgRenderOptions {
     targetId = "hero"
 })
 
-// 2) Static Compose Painter (reuses GPU display-list cache, supports alpha & ColorFilter tint)
+// 2) Static Compose Painter (caches display lists, supports alpha & ColorFilter)
 val painter = rememberSvgPainter(doc, SvgRenderOptions { currentColor = Color.White })
-// Image(painter = painter, contentDescription = doc.title)
 
-// 3) Or draw vectors & eligible filters directly onto Compose's GPU Canvas (no output bitmap)
+// 3) Direct vector drawing onto Compose Canvas (no output bitmap)
 Canvas(modifier = Modifier.size(240.dp)) {
     drawSvg(doc)
 }
 ```
+
+`ParsedSvgDocument` exposes metadata and layout queries (`intrinsicWidth`, `intrinsicHeight`, `viewBox`, `title`, `description`, `viewIds`, `elementIds`, `isAnimated`, `animationDurationMillis`, `isInteractive`, `measureLayoutSize`, `measureElementBounds`, `hitTest`). Use `softwareFiltering = true` for CPU-only filtering, configure `displayListCachePolicy` (`Auto` / `Always` / `Disabled`), and call `doc.clearCache()` to release cached GPU display lists.
 
 ### Declarative animation & pointer interaction
 
@@ -77,29 +75,26 @@ Image(
         .size(360.dp, 220.dp)
         .svgPointerInteraction(controller, contentScale = ContentScale.Fit),
 )
-// Control playback imperatively: controller.play(), controller.pause(), controller.seekTo(500L), controller.speed = 2f
 ```
 
-`rememberSvgAnimationController` / `AnimatedSvgPainter` subscribe the draw phase to `controller.revision` without recomposing the caller and stop requesting Compose frames automatically whenever `controller.needsFrames` is false (static SVGs, paused timelines without active CSS transitions, or finished finite animations).
-
-Set `SvgRenderOptions { softwareFiltering = true }` to force deterministic CPU software filtering, configure `displayListCachePolicy` (`Auto` / `Always` / `Disabled`), and call `doc.clearCache()` to release cached GPU display lists explicitly.
+`AnimatedSvgPainter` invalidates only the draw phase without recomposing the caller, and `rememberSvgAnimationController` stops requesting frames automatically whenever `controller.needsFrames` is `false` (static SVGs, paused timelines without active CSS transitions, or finished finite animations). Playback can also be controlled imperatively via `play()`, `pause()`, `seekTo(millis)`, and `speed`.
 
 ### External resources
 
-In `SvgInput.Default` mode, callers inject approved assets via `SvgRenderOptions`:
+In `SvgInput.Default` mode, callers supply external assets explicitly through `SvgRenderOptions`:
 
-- `imageResolver` — raster images (`png`/`jpeg`/`gif`/`webp`/`avif`), external SVGs, ICC profiles, and `@font-face` web fonts.
+- `imageResolver` — raster images, nested SVGs, ICC profiles, and `@font-face` web fonts.
 - `fontResolver` — OpenType/TrueType font bytes by family, weight (`1..1000`), and italic flag.
-- `styleSheetLoader` — external CSS referenced by `<?xml-stylesheet?>`, `<link>`, or `@import`.
-- `additionalCss` — extra author-level CSS appended to the root document.
-- `cssVariables` — typed root-level `--*` CSS custom properties injected at the document root.
+- `styleSheetLoader` — external CSS for `<?xml-stylesheet?>`, `<link>`, and `@import`.
+- `additionalCss` — author-level CSS appended to the root document.
+- `cssVariables` — root-level `--*` CSS custom properties.
 
 Per SVG 2 secure static mode, SVGs embedded via `<image>` never inherit the parent document's external resolvers.
 
 ## Input Modes & Default Limits
 
-- `SvgInput.Default` (default) — full no-script SVG/SVGZ support: CSS stylesheets/selectors/variables, SMIL (`<animate*>`/`<set>`/`<mpath>`), CSS `@keyframes` & Motion Path 1, `:hover`/`:active`, CSS `transition`, SMIL pointer events, embedded images, filters, fonts, and static `<foreignObject>` XHTML subset. `<script>` and `on*` event attributes are ignored.
-- `SvgInput.Readme` — strict sandboxed subset for README/registry assets: allows bounded, local-only declarative SMIL animations constrained by a strict attribute allowlist and work budgets (clock/syncbase timing only; no event triggers, no mutating `href`/`style`/`on*`/external `url()`), while rejecting SVGZ, `<!DOCTYPE>`, processing instructions, `on*` attributes, `style`/`<style>`, `<image>`, and `<foreignObject>`, and ignoring external callbacks, `additionalCss`, `cssVariables`, and `interactionState`.
+- `SvgInput.Default` (default) — full no-script SVG/SVGZ rendering, CSS, declarative SMIL & CSS animation, Motion Path 1, `:hover`/`:active` transitions, filters, fonts, and a static `<foreignObject>` XHTML subset (see [docs/SVG_SUPPORT.md](docs/SVG_SUPPORT.md)). `<script>` and `on*` attributes are ignored.
+- `SvgInput.Readme` — sandboxed subset for untrusted README/registry assets: allows bounded local-only SMIL animations under a strict attribute allowlist and work budgets (clock/syncbase timing only; no event triggers or mutating `href`/`style`/`on*`/external `url()`). Rejects SVGZ, `<!DOCTYPE>`, processing instructions, `on*` attributes, `style`/`<style>`, `<image>`, `<foreignObject>`, and invalid root `viewBox`; ignores external callbacks, `additionalCss`, `defaultFontFamily`, `cssVariables`, and `interactionState`.
 
 | Option | Default | Scope |
 | --- | --- | --- |
@@ -110,8 +105,8 @@ Per SVG 2 secure static mode, SVGs embedded via `<image>` never inherit the pare
 
 ## Documentation & Tests
 
-- Full W3C SVG 2 / CSS / SMIL capability matrix & backend details: [docs/SVG_SUPPORT.md](docs/SVG_SUPPORT.md)
-- Modules: `:kanvas-svg` (core library), `:example` / `:example:android` (playground app), `tools/` (reference suite audit)
+- Capability matrix & backend details: [docs/SVG_SUPPORT.md](docs/SVG_SUPPORT.md)
+- Modules: `:kanvas-svg` (library), `:example` / `:example:android` (playground), `tools/` (reference suite audit)
 
 ```sh
 ./gradlew :kanvas-svg:desktopTest
