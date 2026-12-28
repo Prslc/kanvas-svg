@@ -53,7 +53,7 @@ internal actual fun recordSvgDisplayList(
     var complete = false
     val recording = node.beginRecording(intW, intH)
     try {
-        val canvas = Canvas(androidx.compose.ui.graphics.Canvas(recording), intW, intH)
+        val canvas = Canvas(recording, intW, intH, ownsCanvas = true)
         draw(canvas)
         complete = true
     } finally {

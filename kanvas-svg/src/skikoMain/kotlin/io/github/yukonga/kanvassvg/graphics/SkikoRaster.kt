@@ -124,27 +124,30 @@ internal actual class Bitmap(internal val native: SkBitmap) {
 internal actual class Canvas private constructor(
     internal val native: SkCanvas,
     private val ownsBitmap: Boolean,
+    private val ownsIdentityBase: Boolean,
     private val canvasWidth: Int,
     private val canvasHeight: Int,
 ) {
-    private val baseMatrix: Matrix33 = if (ownsBitmap) Matrix33.IDENTITY else native.localToDeviceAsMatrix33
-    private val baseInverse: Matrix33 = if (ownsBitmap) Matrix33.IDENTITY else {
+    private val baseMatrix: Matrix33 = if (ownsIdentityBase) Matrix33.IDENTITY else native.localToDeviceAsMatrix33
+    private val baseInverse: Matrix33 = if (ownsIdentityBase) Matrix33.IDENTITY else {
         val inverse = Matrix()
         if (Matrix(baseMatrix).invert(inverse)) inverse.native else Matrix33.IDENTITY
     }
 
-    actual constructor(bitmap: Bitmap) : this(bitmap.newCanvas(), true, bitmap.width, bitmap.height)
+    actual constructor(bitmap: Bitmap) : this(bitmap.newCanvas(), true, true, bitmap.width, bitmap.height)
 
     actual constructor(composeCanvas: ComposeCanvas, width: Int, height: Int) : this(
         composeCanvas.skiaCanvas,
         ownsBitmap = false,
+        ownsIdentityBase = false,
         canvasWidth = width,
         canvasHeight = height,
     )
 
-    internal constructor(skCanvas: SkCanvas, width: Int, height: Int) : this(
+    internal constructor(skCanvas: SkCanvas, width: Int, height: Int, ownsIdentityBase: Boolean = false) : this(
         skCanvas,
         ownsBitmap = false,
+        ownsIdentityBase = ownsIdentityBase,
         canvasWidth = width,
         canvasHeight = height,
     )
@@ -186,11 +189,11 @@ internal actual class Canvas private constructor(
 
     actual fun getMatrix(matrix: Matrix) {
         val current = native.localToDeviceAsMatrix33
-        matrix.native = if (ownsBitmap) current else baseInverse.makeConcat(current)
+        matrix.native = if (ownsIdentityBase) current else baseInverse.makeConcat(current)
     }
 
     actual fun setMatrix(matrix: Matrix?) {
-        if (ownsBitmap) {
+        if (ownsIdentityBase) {
             if (matrix == null) native.resetMatrix()
             else native.setMatrix(matrix.native)
         } else {

@@ -68,7 +68,9 @@ internal actual class Canvas private constructor(
 ) {
     private val baseSaveCount: Int = native.saveCount
     private val currentMatrix: AndroidMatrix = AndroidMatrix()
-    private val matrixStack: ArrayList<AndroidMatrix> = ArrayList(8)
+    private val matrixPool: ArrayList<AndroidMatrix> = ArrayList(16)
+    private var matrixDepth: Int = 0
+    private val scratchInverse: AndroidMatrix = AndroidMatrix()
 
     actual constructor(bitmap: Bitmap) : this(AndroidCanvas(bitmap.native), true, bitmap.width, bitmap.height)
 
@@ -79,35 +81,49 @@ internal actual class Canvas private constructor(
         canvasHeight = height,
     )
 
+    internal constructor(nativeCanvas: AndroidCanvas, width: Int, height: Int, ownsCanvas: Boolean) : this(
+        nativeCanvas,
+        ownsCanvas = ownsCanvas,
+        canvasWidth = width,
+        canvasHeight = height,
+    )
+
     actual val width: Int get() = canvasWidth
     actual val height: Int get() = canvasHeight
     actual val isHardwareAccelerated: Boolean get() = native.isHardwareAccelerated
     actual val saveCount: Int get() = native.saveCount
     actual val clipBounds: Rect get() = native.clipBounds.let { Rect(it.left, it.top, it.right, it.bottom) }
 
+    private fun pushMatrix() {
+        val depth = matrixDepth++
+        if (depth < matrixPool.size) {
+            matrixPool[depth].set(currentMatrix)
+        } else {
+            matrixPool.add(AndroidMatrix(currentMatrix))
+        }
+    }
+
     actual fun save(): Int {
-        matrixStack.add(AndroidMatrix(currentMatrix))
+        pushMatrix()
         return native.save()
     }
 
     actual fun saveLayer(bounds: RectF?, paint: Paint?): Int {
-        matrixStack.add(AndroidMatrix(currentMatrix))
+        pushMatrix()
         return native.saveLayer(bounds?.native, paint?.native)
     }
 
     actual fun saveLayerAlpha(bounds: RectF?, alpha: Int): Int {
-        matrixStack.add(AndroidMatrix(currentMatrix))
+        pushMatrix()
         return native.saveLayerAlpha(bounds?.native, alpha)
     }
 
     actual fun restoreToCount(count: Int) {
         native.restoreToCount(count)
         val targetDepth = (native.saveCount - baseSaveCount).coerceAtLeast(0)
-        if (targetDepth < matrixStack.size) {
-            currentMatrix.set(matrixStack[targetDepth])
-            while (matrixStack.size > targetDepth) {
-                matrixStack.removeAt(matrixStack.lastIndex)
-            }
+        if (targetDepth < matrixDepth) {
+            currentMatrix.set(matrixPool[targetDepth])
+            matrixDepth = targetDepth
         }
     }
 
@@ -155,10 +171,9 @@ internal actual class Canvas private constructor(
             native.setMatrix(matrix?.native)
         } else {
             // Preserve the caller's Compose outer transform by concatenating the relative delta.
-            val inverse = AndroidMatrix()
-            if (currentMatrix.invert(inverse)) {
-                if (matrix != null) inverse.preConcat(matrix.native)
-                native.concat(inverse)
+            if (currentMatrix.invert(scratchInverse)) {
+                if (matrix != null) scratchInverse.preConcat(matrix.native)
+                native.concat(scratchInverse)
                 if (matrix == null) currentMatrix.reset() else currentMatrix.set(matrix.native)
             }
         }
@@ -214,7 +229,7 @@ internal actual class Canvas private constructor(
     )
 }
 
-internal actual class Paint(internal val native: AndroidPaint) {
+internal actual class Paint private constructor(internal val native: AndroidPaint) {
     actual constructor(flags: Int) : this(AndroidPaint(flags).also {
         // Android Q and later enable bitmap filtering even when the constructor flag is absent.
         if (flags and FILTER_BITMAP_FLAG == 0) it.isFilterBitmap = false
@@ -227,17 +242,45 @@ internal actual class Paint(internal val native: AndroidPaint) {
         get() = native.color
         set(value) { native.color = value }
     actual var style: Style
-        get() = Style.valueOf(native.style.name)
-        set(value) { native.style = AndroidPaint.Style.valueOf(value.name) }
+        get() = when (native.style) {
+            AndroidPaint.Style.STROKE -> Style.STROKE
+            else -> Style.FILL
+        }
+        set(value) {
+            native.style = when (value) {
+                Style.FILL -> AndroidPaint.Style.FILL
+                Style.STROKE -> AndroidPaint.Style.STROKE
+            }
+        }
     actual var strokeWidth: Float
         get() = native.strokeWidth
         set(value) { native.strokeWidth = value }
     actual var strokeCap: Cap
-        get() = Cap.valueOf(native.strokeCap.name)
-        set(value) { native.strokeCap = AndroidPaint.Cap.valueOf(value.name) }
+        get() = when (native.strokeCap) {
+            AndroidPaint.Cap.ROUND -> Cap.ROUND
+            AndroidPaint.Cap.SQUARE -> Cap.SQUARE
+            else -> Cap.BUTT
+        }
+        set(value) {
+            native.strokeCap = when (value) {
+                Cap.BUTT -> AndroidPaint.Cap.BUTT
+                Cap.ROUND -> AndroidPaint.Cap.ROUND
+                Cap.SQUARE -> AndroidPaint.Cap.SQUARE
+            }
+        }
     actual var strokeJoin: Join
-        get() = Join.valueOf(native.strokeJoin.name)
-        set(value) { native.strokeJoin = AndroidPaint.Join.valueOf(value.name) }
+        get() = when (native.strokeJoin) {
+            AndroidPaint.Join.ROUND -> Join.ROUND
+            AndroidPaint.Join.BEVEL -> Join.BEVEL
+            else -> Join.MITER
+        }
+        set(value) {
+            native.strokeJoin = when (value) {
+                Join.MITER -> AndroidPaint.Join.MITER
+                Join.ROUND -> AndroidPaint.Join.ROUND
+                Join.BEVEL -> AndroidPaint.Join.BEVEL
+            }
+        }
     actual var strokeMiter: Float
         get() = native.strokeMiter
         set(value) { native.strokeMiter = value }
@@ -251,9 +294,13 @@ internal actual class Paint(internal val native: AndroidPaint) {
             field = value
             native.pathEffect = value?.native
         }
-    actual var blendMode: BlendMode?
-        get() = native.blendMode?.let { BlendMode.valueOf(it.name) }
-        set(value) { native.blendMode = value?.android }
+    actual var blendMode: BlendMode? = null
+        set(value) {
+            field = value
+            native.blendMode = value?.android
+        }
+
+    actual fun close() = Unit
 
     actual enum class Style { FILL, STROKE }
     actual enum class Cap { BUTT, ROUND, SQUARE }
@@ -271,8 +318,16 @@ internal actual class Path(internal val native: AndroidPath) {
 
     actual val isEmpty: Boolean get() = native.isEmpty
     actual var fillType: FillType
-        get() = FillType.valueOf(native.fillType.name)
-        set(value) { native.fillType = AndroidPath.FillType.valueOf(value.name) }
+        get() = when (native.fillType) {
+            AndroidPath.FillType.EVEN_ODD -> FillType.EVEN_ODD
+            else -> FillType.WINDING
+        }
+        set(value) {
+            native.fillType = when (value) {
+                FillType.WINDING -> AndroidPath.FillType.WINDING
+                FillType.EVEN_ODD -> AndroidPath.FillType.EVEN_ODD
+            }
+        }
 
     actual fun moveTo(x: Float, y: Float) = native.moveTo(x, y)
     actual fun lineTo(x: Float, y: Float) = native.lineTo(x, y)
@@ -282,10 +337,10 @@ internal actual class Path(internal val native: AndroidPath) {
         native.arcTo(left, top, right, bottom, start, sweep, forceMoveTo)
 
     actual fun addRect(left: Float, top: Float, right: Float, bottom: Float, direction: Direction) =
-        native.addRect(left, top, right, bottom, AndroidPath.Direction.valueOf(direction.name))
+        native.addRect(left, top, right, bottom, AndroidPath.Direction.CW)
 
     actual fun addOval(left: Float, top: Float, right: Float, bottom: Float, direction: Direction) =
-        native.addOval(left, top, right, bottom, AndroidPath.Direction.valueOf(direction.name))
+        native.addOval(left, top, right, bottom, AndroidPath.Direction.CW)
 
     actual fun addPath(path: Path, matrix: Matrix) = native.addPath(path.native, matrix.native)
     actual fun close() = native.close()
@@ -397,7 +452,14 @@ internal actual class Path(internal val native: AndroidPath) {
 
     actual fun transform(matrix: Matrix) = native.transform(matrix.native)
     actual fun transform(matrix: Matrix, destination: Path) = native.transform(matrix.native, destination.native)
-    actual fun op(other: Path, op: Op): Boolean = native.op(other.native, AndroidPath.Op.valueOf(op.name))
+    actual fun op(other: Path, op: Op): Boolean = native.op(
+        other.native,
+        when (op) {
+            Op.INTERSECT -> AndroidPath.Op.INTERSECT
+            Op.UNION -> AndroidPath.Op.UNION
+            Op.DIFFERENCE -> AndroidPath.Op.DIFFERENCE
+        },
+    )
 
     actual enum class Direction { CW }
     actual enum class FillType { WINDING, EVEN_ODD }
@@ -494,8 +556,34 @@ internal actual class Shader(
 
 internal actual class PathEffect(internal val native: AndroidPathEffect)
 
-private val Shader.TileMode.android: AndroidShader.TileMode get() = AndroidShader.TileMode.valueOf(name)
-private val BlendMode.android: AndroidBlendMode get() = AndroidBlendMode.valueOf(name)
+private val Shader.TileMode.android: AndroidShader.TileMode
+    get() = when (this) {
+        Shader.TileMode.CLAMP -> AndroidShader.TileMode.CLAMP
+        Shader.TileMode.REPEAT -> AndroidShader.TileMode.REPEAT
+        Shader.TileMode.MIRROR -> AndroidShader.TileMode.MIRROR
+    }
+
+private val BlendMode.android: AndroidBlendMode
+    get() = when (this) {
+        BlendMode.SRC -> AndroidBlendMode.SRC
+        BlendMode.SRC_OVER -> AndroidBlendMode.SRC_OVER
+        BlendMode.DST_IN -> AndroidBlendMode.DST_IN
+        BlendMode.MULTIPLY -> AndroidBlendMode.MULTIPLY
+        BlendMode.SCREEN -> AndroidBlendMode.SCREEN
+        BlendMode.OVERLAY -> AndroidBlendMode.OVERLAY
+        BlendMode.DARKEN -> AndroidBlendMode.DARKEN
+        BlendMode.LIGHTEN -> AndroidBlendMode.LIGHTEN
+        BlendMode.COLOR_DODGE -> AndroidBlendMode.COLOR_DODGE
+        BlendMode.COLOR_BURN -> AndroidBlendMode.COLOR_BURN
+        BlendMode.HARD_LIGHT -> AndroidBlendMode.HARD_LIGHT
+        BlendMode.SOFT_LIGHT -> AndroidBlendMode.SOFT_LIGHT
+        BlendMode.DIFFERENCE -> AndroidBlendMode.DIFFERENCE
+        BlendMode.EXCLUSION -> AndroidBlendMode.EXCLUSION
+        BlendMode.HUE -> AndroidBlendMode.HUE
+        BlendMode.SATURATION -> AndroidBlendMode.SATURATION
+        BlendMode.COLOR -> AndroidBlendMode.COLOR
+        BlendMode.LUMINOSITY -> AndroidBlendMode.LUMINOSITY
+    }
 
 internal actual fun BitmapShader(bitmap: Bitmap, tileX: Shader.TileMode, tileY: Shader.TileMode): Shader =
     Shader(AndroidBitmapShader(bitmap.native, tileX.android, tileY.android))

@@ -44,17 +44,45 @@ internal actual class Paint private constructor(
         get() = paint.color
         set(value) { paint.color = value }
     actual var style: Style
-        get() = Style.valueOf(paint.mode.name)
-        set(value) { paint.mode = PaintMode.valueOf(value.name) }
+        get() = when (paint.mode) {
+            PaintMode.STROKE -> Style.STROKE
+            else -> Style.FILL
+        }
+        set(value) {
+            paint.mode = when (value) {
+                Style.FILL -> PaintMode.FILL
+                Style.STROKE -> PaintMode.STROKE
+            }
+        }
     actual var strokeWidth: Float
         get() = paint.strokeWidth
         set(value) { paint.strokeWidth = value }
     actual var strokeCap: Cap
-        get() = Cap.valueOf(paint.strokeCap.name)
-        set(value) { paint.strokeCap = PaintStrokeCap.valueOf(value.name) }
+        get() = when (paint.strokeCap) {
+            PaintStrokeCap.ROUND -> Cap.ROUND
+            PaintStrokeCap.SQUARE -> Cap.SQUARE
+            else -> Cap.BUTT
+        }
+        set(value) {
+            paint.strokeCap = when (value) {
+                Cap.BUTT -> PaintStrokeCap.BUTT
+                Cap.ROUND -> PaintStrokeCap.ROUND
+                Cap.SQUARE -> PaintStrokeCap.SQUARE
+            }
+        }
     actual var strokeJoin: Join
-        get() = Join.valueOf(paint.strokeJoin.name)
-        set(value) { paint.strokeJoin = PaintStrokeJoin.valueOf(value.name) }
+        get() = when (paint.strokeJoin) {
+            PaintStrokeJoin.ROUND -> Join.ROUND
+            PaintStrokeJoin.BEVEL -> Join.BEVEL
+            else -> Join.MITER
+        }
+        set(value) {
+            paint.strokeJoin = when (value) {
+                Join.MITER -> PaintStrokeJoin.MITER
+                Join.ROUND -> PaintStrokeJoin.ROUND
+                Join.BEVEL -> PaintStrokeJoin.BEVEL
+            }
+        }
     actual var strokeMiter: Float
         get() = paint.strokeMiter
         set(value) { paint.strokeMiter = value }
@@ -69,6 +97,10 @@ internal actual class Paint private constructor(
             field = value
             paint.blendMode = value?.skia ?: SkBlendMode.SRC_OVER
         }
+
+    actual fun close() {
+        if (!paint.isClosed) paint.close()
+    }
 
     actual enum class Style { FILL, STROKE }
     actual enum class Cap { BUTT, ROUND, SQUARE }
@@ -110,9 +142,34 @@ internal actual class Shader(private val base: SkShader) {
 
 internal actual class PathEffect(internal val native: SkPathEffect)
 
-private val BlendMode.skia: SkBlendMode get() = SkBlendMode.valueOf(name)
+private val BlendMode.skia: SkBlendMode
+    get() = when (this) {
+        BlendMode.SRC -> SkBlendMode.SRC
+        BlendMode.SRC_OVER -> SkBlendMode.SRC_OVER
+        BlendMode.DST_IN -> SkBlendMode.DST_IN
+        BlendMode.MULTIPLY -> SkBlendMode.MULTIPLY
+        BlendMode.SCREEN -> SkBlendMode.SCREEN
+        BlendMode.OVERLAY -> SkBlendMode.OVERLAY
+        BlendMode.DARKEN -> SkBlendMode.DARKEN
+        BlendMode.LIGHTEN -> SkBlendMode.LIGHTEN
+        BlendMode.COLOR_DODGE -> SkBlendMode.COLOR_DODGE
+        BlendMode.COLOR_BURN -> SkBlendMode.COLOR_BURN
+        BlendMode.HARD_LIGHT -> SkBlendMode.HARD_LIGHT
+        BlendMode.SOFT_LIGHT -> SkBlendMode.SOFT_LIGHT
+        BlendMode.DIFFERENCE -> SkBlendMode.DIFFERENCE
+        BlendMode.EXCLUSION -> SkBlendMode.EXCLUSION
+        BlendMode.HUE -> SkBlendMode.HUE
+        BlendMode.SATURATION -> SkBlendMode.SATURATION
+        BlendMode.COLOR -> SkBlendMode.COLOR
+        BlendMode.LUMINOSITY -> SkBlendMode.LUMINOSITY
+    }
 
-private val Shader.TileMode.skia: FilterTileMode get() = FilterTileMode.valueOf(name)
+private val Shader.TileMode.skia: FilterTileMode
+    get() = when (this) {
+        Shader.TileMode.CLAMP -> FilterTileMode.CLAMP
+        Shader.TileMode.REPEAT -> FilterTileMode.REPEAT
+        Shader.TileMode.MIRROR -> FilterTileMode.MIRROR
+    }
 
 internal actual fun BitmapShader(bitmap: Bitmap, tileX: Shader.TileMode, tileY: Shader.TileMode): Shader =
     Shader(bitmap.freeze().makeShader(tileX.skia, tileY.skia, SamplingMode.LINEAR))

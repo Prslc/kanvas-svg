@@ -42,9 +42,15 @@ internal actual class Path(native: SkPath?) {
 
     actual val isEmpty: Boolean get() = native.isEmpty
     actual var fillType: FillType
-        get() = FillType.valueOf(native.fillMode.name)
+        get() = when (native.fillMode) {
+            PathFillMode.EVEN_ODD -> FillType.EVEN_ODD
+            else -> FillType.WINDING
+        }
         set(value) {
-            val fill = PathFillMode.valueOf(value.name)
+            val fill = when (value) {
+                FillType.WINDING -> PathFillMode.WINDING
+                FillType.EVEN_ODD -> PathFillMode.EVEN_ODD
+            }
             val path = snapshot
             if (path == null) edit().setFillType(fill)
             else path.fillMode = fill
@@ -182,7 +188,12 @@ internal actual class Path(native: SkPath?) {
     }
 
     actual fun op(other: Path, op: Op): Boolean {
-        val result = SkPath.makeCombining(native, other.native, PathOp.valueOf(op.name)) ?: return false
+        val skOp = when (op) {
+            Op.INTERSECT -> PathOp.INTERSECT
+            Op.UNION -> PathOp.UNION
+            Op.DIFFERENCE -> PathOp.DIFFERENCE
+        }
+        val result = SkPath.makeCombining(native, other.native, skOp) ?: return false
         replace(result)
         return true
     }
@@ -216,8 +227,22 @@ internal actual class Matrix(internal var native: Matrix33) {
     // Android pre-concatenation multiplies on the right of the current matrix.
     actual fun preConcat(other: Matrix) { native = native.makeConcat(other.native) }
     actual fun postConcat(other: Matrix) { native = other.native.makeConcat(native) }
-    actual fun preTranslate(dx: Float, dy: Float) { native = native.makeConcat(Matrix33.makeTranslate(dx, dy)) }
-    actual fun postTranslate(dx: Float, dy: Float) { native = Matrix33.makeTranslate(dx, dy).makeConcat(native) }
+    actual fun preTranslate(dx: Float, dy: Float) {
+        val m = native.mat
+        native = Matrix33(
+            m[0], m[1], m[0] * dx + m[1] * dy + m[2],
+            m[3], m[4], m[3] * dx + m[4] * dy + m[5],
+            m[6], m[7], m[6] * dx + m[7] * dy + m[8],
+        )
+    }
+    actual fun postTranslate(dx: Float, dy: Float) {
+        val m = native.mat
+        native = Matrix33(
+            m[0] + dx * m[6], m[1] + dx * m[7], m[2] + dx * m[8],
+            m[3] + dy * m[6], m[4] + dy * m[7], m[5] + dy * m[8],
+            m[6], m[7], m[8],
+        )
+    }
     actual fun preScale(sx: Float, sy: Float) { native = native.makePreScale(sx, sy) }
     actual fun preRotate(degrees: Float) { native = native.makeConcat(Matrix33.makeRotate(degrees)) }
     actual fun preRotate(degrees: Float, px: Float, py: Float) {

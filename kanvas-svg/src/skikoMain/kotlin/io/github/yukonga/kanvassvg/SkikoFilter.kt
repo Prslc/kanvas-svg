@@ -639,4 +639,23 @@ private fun buildSvgImageFilter(
     return results[graph.outputIndex]
 }
 
-private fun BlendMode.skiaBlendMode(): SkBlendMode = SkBlendMode.valueOf(name)
+private fun BlendMode.skiaBlendMode(): SkBlendMode = when (this) {
+    BlendMode.SRC -> SkBlendMode.SRC
+    BlendMode.SRC_OVER -> SkBlendMode.SRC_OVER
+    BlendMode.DST_IN -> SkBlendMode.DST_IN
+    BlendMode.MULTIPLY -> SkBlendMode.MULTIPLY
+    BlendMode.SCREEN -> SkBlendMode.SCREEN
+    BlendMode.OVERLAY -> SkBlendMode.OVERLAY
+    BlendMode.DARKEN -> SkBlendMode.DARKEN
+    BlendMode.LIGHTEN -> SkBlendMode.LIGHTEN
+    BlendMode.COLOR_DODGE -> SkBlendMode.COLOR_DODGE
+    BlendMode.COLOR_BURN -> SkBlendMode.COLOR_BURN
+    BlendMode.HARD_LIGHT -> SkBlendMode.HARD_LIGHT
+    BlendMode.SOFT_LIGHT -> SkBlendMode.SOFT_LIGHT
+    BlendMode.DIFFERENCE -> SkBlendMode.DIFFERENCE
+    BlendMode.EXCLUSION -> SkBlendMode.EXCLUSION
+    BlendMode.HUE -> SkBlendMode.HUE
+    BlendMode.SATURATION -> SkBlendMode.SATURATION
+    BlendMode.COLOR -> SkBlendMode.COLOR
+    BlendMode.LUMINOSITY -> SkBlendMode.LUMINOSITY
+}

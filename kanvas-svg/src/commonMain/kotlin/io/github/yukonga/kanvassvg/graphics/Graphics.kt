@@ -63,6 +63,8 @@ internal expect class Paint(flags: Int = 0) {
     var pathEffect: PathEffect?
     var blendMode: BlendMode?
 
+    fun close()
+
     enum class Style { FILL, STROKE }
     enum class Cap { BUTT, ROUND, SQUARE }
     enum class Join { MITER, ROUND, BEVEL }
