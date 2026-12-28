@@ -22,32 +22,214 @@ import kotlin.math.truncate
 
 private val lengthPattern = Regex("([+-]?(?:[0-9]*\\.[0-9]+|[0-9]+\\.?)(?:[eE][+-]?[0-9]+)?)([%a-z]*)", RegexOption.IGNORE_CASE)
 
+private val fastPow10 = doubleArrayOf(
+    1.0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+)
+
+/**
+ * Zero-allocation parser for decimal numbers in `[start, end)` of [source].
+ * Uses exact `Long` accumulation for up to 15 significant digits and small exponents,
+ * falling back to `substring().toDoubleOrNull()` for longer or extreme exponents.
+ */
+internal fun parseFastDouble(source: String, start: Int, end: Int): Double {
+    var i = start
+    if (i >= end) return Double.NaN
+    var negative = false
+    when (source[i]) {
+        '-' -> { negative = true; i++ }
+        '+' -> i++
+    }
+    var mantissa = 0L
+    var sigDigits = 0
+    var fracDigits = 0
+    var hasDigit = false
+    while (i < end) {
+        val c = source[i]
+        if (c in '0'..'9') {
+            hasDigit = true
+            val d = c.code - '0'.code
+            if (mantissa != 0L || d != 0) {
+                sigDigits++
+                if (sigDigits > 15) return source.substring(start, end).toDoubleOrNull() ?: Double.NaN
+                mantissa = mantissa * 10L + d
+            }
+            i++
+        } else break
+    }
+    if (i < end && source[i] == '.') {
+        i++
+        while (i < end) {
+            val c = source[i]
+            if (c in '0'..'9') {
+                hasDigit = true
+                val d = c.code - '0'.code
+                if (mantissa != 0L || d != 0) {
+                    sigDigits++
+                    if (sigDigits > 15) return source.substring(start, end).toDoubleOrNull() ?: Double.NaN
+                    mantissa = mantissa * 10L + d
+                }
+                fracDigits++
+                i++
+            } else break
+        }
+    }
+    if (!hasDigit) return Double.NaN
+    var exp = -fracDigits
+    if (i < end && (source[i] == 'e' || source[i] == 'E')) {
+        i++
+        var expNeg = false
+        if (i < end) {
+            when (source[i]) {
+                '-' -> { expNeg = true; i++ }
+                '+' -> i++
+            }
+        }
+        var expVal = 0
+        var hasExpDigit = false
+        while (i < end) {
+            val c = source[i]
+            if (c in '0'..'9') {
+                hasExpDigit = true
+                if (expVal < 1000) expVal = expVal * 10 + (c.code - '0'.code)
+                i++
+            } else break
+        }
+        if (!hasExpDigit) return Double.NaN
+        exp += if (expNeg) -expVal else expVal
+    }
+    if (i != end) return Double.NaN
+    if (mantissa == 0L) return if (negative) -0.0 else 0.0
+    val absVal = when {
+        exp == 0 -> mantissa.toDouble()
+        exp in 1..15 -> mantissa.toDouble() * fastPow10[exp]
+        exp in -15..-1 -> mantissa.toDouble() / fastPow10[-exp]
+        else -> return source.substring(start, end).toDoubleOrNull() ?: Double.NaN
+    }
+    return if (negative) -absVal else absVal
+}
+
+internal fun parseFastFloat(source: String, start: Int, end: Int): Float {
+    val d = parseFastDouble(source, start, end)
+    return if (d.isNaN()) Float.NaN else d.toFloat()
+}
+
+private fun scanNumberEnd(source: String, start: Int, end: Int): Int {
+    var i = start
+    if (i < end && (source[i] == '+' || source[i] == '-')) i++
+    val intStart = i
+    while (i < end && source[i] in '0'..'9') i++
+    val hasInt = i > intStart
+    var hasFrac = false
+    if (i < end && source[i] == '.') {
+        i++
+        val fracStart = i
+        while (i < end && source[i] in '0'..'9') i++
+        hasFrac = i > fracStart
+    }
+    if (!hasInt && !hasFrac) return -1
+    if (i < end && (source[i] == 'e' || source[i] == 'E')) {
+        val save = i
+        i++
+        if (i < end && (source[i] == '+' || source[i] == '-')) i++
+        val expStart = i
+        while (i < end && source[i] in '0'..'9') i++
+        if (i == expStart) i = save
+    }
+    return i
+}
+
+private fun Char.asciiLower(): Char = if (this in 'A'..'Z') (this.code + 32).toChar() else this
+
+private fun resolveLengthSlice(
+    number: Float, source: String, unitStart: Int, unitEnd: Int, relative: Float, fontSize: Float, viewport: SvgViewport?,
+): Float? {
+    val len = unitEnd - unitStart
+    if (len == 0) return number
+    if (len == 1) {
+        return when (source[unitStart].asciiLower()) {
+            '%' -> (number.toDouble() * relative / 100.0).toFloat()
+            'q' -> number * ((viewport?.dpi ?: 96f) / 101.6f)
+            else -> null
+        }
+    }
+    if (len == 2) {
+        val c0 = source[unitStart].asciiLower()
+        val c1 = source[unitStart + 1].asciiLower()
+        return when (c0) {
+            'p' -> when (c1) {
+                'x' -> number
+                't' -> number * ((viewport?.dpi ?: 96f) / 72f)
+                'c' -> number * ((viewport?.dpi ?: 96f) / 6f)
+                else -> null
+            }
+            'e' -> when (c1) {
+                'm' -> number * fontSize
+                'x' -> number * fontSize * 0.5f
+                else -> null
+            }
+            'c' -> when (c1) {
+                'h' -> number * fontSize * 0.5f
+                'm' -> number * ((viewport?.dpi ?: 96f) / 2.54f)
+                else -> null
+            }
+            'i' -> when (c1) {
+                'n' -> number * (viewport?.dpi ?: 96f)
+                'c' -> number * fontSize
+                else -> null
+            }
+            'm' -> if (c1 == 'm') number * ((viewport?.dpi ?: 96f) / 25.4f) else null
+            'l' -> if (c1 == 'h') number * fontSize * 1.2f else null
+            'v' -> when (c1) {
+                'w', 'i' -> number / 100f * (viewport?.cssWidth ?: Float.NaN)
+                'h', 'b' -> number / 100f * (viewport?.cssHeight ?: Float.NaN)
+                else -> null
+            }
+            else -> null
+        }
+    }
+    return resolveLength(number, source.substring(unitStart, unitEnd), relative, fontSize, viewport)
+}
+
 internal fun svgLength(
     value: String?, relative: Float, default: Float = 0f, fontSize: Float = 16f, viewport: SvgViewport? = null,
 ): Float {
-    val source = value?.trim() ?: return default
-    if (source.endsWith(')')) {
+    if (value == null) return default
+    var start = 0
+    var end = value.length
+    while (start < end && value[start] <= ' ') start++
+    while (end > start && value[end - 1] <= ' ') end--
+    if (start >= end) return default
+    if (value[end - 1] == ')') {
+        val source = if (start == 0 && end == value.length) value else value.substring(start, end)
         val math = svgLengthMath(source, relative, fontSize, viewport) ?: return default
         return math.toFloat().takeIf(Float::isFinite) ?: default
     }
-    val match = lengthPattern.matchEntire(source) ?: return default
-    val number = match.groupValues[1].toFloatOrNull() ?: return default
-    val result = resolveLength(number, match.groupValues[2], relative, fontSize, viewport) ?: return default
+    val numEnd = scanNumberEnd(value, start, end)
+    if (numEnd < 0) return default
+    val number = parseFastFloat(value, start, numEnd)
+    if (number.isNaN()) return default
+    val result = resolveLengthSlice(number, value, numEnd, end, relative, fontSize, viewport) ?: return default
     return result.takeIf(Float::isFinite) ?: default
 }
 
 internal val geometryValidationViewport = SvgViewport(100f, 100f)
 
 internal fun validGeometryLength(value: String, nonNegative: Boolean, cssUnits: Boolean = false): Boolean {
-    val source = value.trim()
-    if (source.endsWith(')')) {
+    var start = 0
+    var end = value.length
+    while (start < end && value[start] <= ' ') start++
+    while (end > start && value[end - 1] <= ' ') end--
+    if (start >= end) return false
+    if (value[end - 1] == ')') {
+        val source = if (start == 0 && end == value.length) value else value.substring(start, end)
         return svgLengthMath(source, 100f, 16f, geometryValidationViewport, requireLength = cssUnits) != null
     }
-    val match = lengthPattern.matchEntire(source) ?: return false
-    val number = match.groupValues[1].toFloatOrNull() ?: return false
-    val unit = match.groupValues[2]
-    if (cssUnits && (match.groupValues[1].endsWith('.') || unit.isEmpty() && number != 0f)) return false
-    val length = resolveLength(number, unit, 100f, 16f, geometryValidationViewport) ?: return false
+    val numEnd = scanNumberEnd(value, start, end)
+    if (numEnd < 0) return false
+    val number = parseFastFloat(value, start, numEnd)
+    if (number.isNaN()) return false
+    if (cssUnits && (value[numEnd - 1] == '.' || numEnd == end && number != 0f)) return false
+    val length = resolveLengthSlice(number, value, numEnd, end, 100f, 16f, geometryValidationViewport) ?: return false
     return length.isFinite() && (!nonNegative || length >= 0f)
 }
 
