@@ -294,6 +294,113 @@ class SvgAndroidGpuFilterDeviceTest {
         assertTrue("font-synthesis: style must shear without fake bold on Android", regularItalic.contentEquals(synthStyle))
     }
 
+    @Test
+    fun rotatedFilteredGroupAndReusableAgslTemplatesMatchSoftwareOnHardwareCanvas() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+
+        // Exercises:
+        // 1. Rotated & flipped Tier 1 SVG filter + CSS filter via drawDirectLocalOnHardwareCanvas
+        // 2. Two distinct feColorMatrix (linearRGB) & anisotropic feMorphology (radiusX != radiusY)
+        //    in the same display list verifying zero uniform clobbering across reusable RuntimeShader templates
+        // 3. Repeated Tier 2 offscreen passes reusing SharedOffscreenHardwareRenderer across different sizes
+        val svg = """
+            <svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">
+              <defs>
+                <filter id="rotBlur" x="-25%" y="-25%" width="150%" height="150%">
+                  <feGaussianBlur stdDeviation="2"/>
+                </filter>
+                <filter id="cmRed" x="0" y="0" width="100%" height="100%">
+                  <feColorMatrix type="matrix" values="1 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 1 0"/>
+                </filter>
+                <filter id="cmBlue" x="0" y="0" width="100%" height="100%">
+                  <feColorMatrix type="matrix" values="0 0 0 0 0  0 0 0 0 0  0 0 1 0 0  0 0 0 1 0"/>
+                </filter>
+                <filter id="morphAniso" x="-20%" y="-20%" width="140%" height="140%" color-interpolation-filters="sRGB">
+                  <feMorphology operator="dilate" radius="4 1"/>
+                </filter>
+              </defs>
+              <g transform="rotate(45 40 40)" filter="url(#rotBlur)">
+                <rect x="20" y="20" width="40" height="40" fill="#ff0000"/>
+              </g>
+              <g transform="translate(160 0) scale(-1 1)" style="filter: blur(1.5px)">
+                <rect x="20" y="20" width="40" height="40" fill="#00c040"/>
+              </g>
+              <rect x="10" y="90" width="40" height="40" fill="#ffffff" filter="url(#cmRed)"/>
+              <rect x="60" y="90" width="40" height="40" fill="#ffffff" filter="url(#cmBlue)"/>
+              <rect x="122" y="102" width="16" height="16" fill="#2040e0" filter="url(#morphAniso)"/>
+            </svg>
+        """.trimIndent().encodeToByteArray()
+
+        val document = parseSvgDocument(svg)
+        assertNotNull(document)
+        val software = document!!.render(
+            SvgRenderOptions { maxRasterScale = 1f; softwareFiltering = true },
+        )!!.bitmap.asAndroidBitmap()
+
+        val hwRenderer = HardwareRenderer().apply { isOpaque = false }
+        try {
+            val t1Before = androidTier1FilterExecutions
+            val hardware = renderFrame(hwRenderer, 160, 160) { composeCanvas ->
+                val result = document.drawResult(
+                    composeCanvas,
+                    Size(160f, 160f),
+                    SvgRenderOptions { softwareFiltering = false },
+                )
+                assertTrue("Direct hardware draw must succeed: $result", result is SvgResult.Success)
+            }
+            val t1Delta = androidTier1FilterExecutions - t1Before
+            assertTrue("Expected rotated/anisotropic Tier 1 GPU executions, got $t1Delta", t1Delta >= 4)
+
+            try {
+                // Check solid centers of rotated blur, flipped blur, distinct color matrices, and anisotropic dilate.
+                for ((label, pt) in listOf(
+                    "rotBlurCenter" to (40 to 40),
+                    "flippedBlurCenter" to (120 to 40),
+                    "cmRedCenter" to (30 to 110),
+                    "cmBlueCenter" to (80 to 110),
+                    "morphAnisoHorizontalExpansion" to (119 to 110),
+                    "morphAnisoVerticalNotExpandedByX" to (130 to 99),
+                )) {
+                    val a = hardware.getPixel(pt.first, pt.second)
+                    val s = software.getPixel(pt.first, pt.second)
+                    for (diff in listOf(
+                        abs(Color.alpha(a) - Color.alpha(s)),
+                        abs(Color.red(a) - Color.red(s)),
+                        abs(Color.green(a) - Color.green(s)),
+                        abs(Color.blue(a) - Color.blue(s)),
+                    )) {
+                        assertTrue(
+                            "Mismatch at $label (${pt.first},${pt.second}): hw=0x${a.toUInt().toString(16)} sw=0x${s.toUInt().toString(16)}",
+                            diff <= 12,
+                        )
+                    }
+                }
+            } finally {
+                hardware.recycle()
+            }
+        } finally {
+            hwRenderer.destroy()
+        }
+
+        // Stress SharedOffscreenHardwareRenderer reuse across multiple different filter dimensions.
+        for (size in listOf(64, 96, 80)) {
+            val multiPassSvg = """
+                <svg xmlns="http://www.w3.org/2000/svg" width="$size" height="$size">
+                  <defs>
+                    <filter id="arith" x="0" y="0" width="100%" height="100%">
+                      <feOffset in="SourceGraphic" dx="4" dy="4" result="s"/>
+                      <feComposite in="SourceGraphic" in2="s" operator="arithmetic" k1="0" k2="0.5" k3="0.5" k4="0"/>
+                    </filter>
+                  </defs>
+                  <rect x="4" y="4" width="${size - 8}" height="${size - 8}" fill="#40a0e0" filter="url(#arith)"/>
+                </svg>
+            """.trimIndent().encodeToByteArray()
+            val bmp = renderSvgImage(multiPassSvg, renderOptions = SvgRenderOptions { maxRasterScale = 1f })!!.bitmap.asAndroidBitmap()
+            val center = bmp.getPixel(size / 2, size / 2)
+            assertTrue("Expected opaque filtered output for size $size, got 0x${center.toUInt().toString(16)}", Color.alpha(center) > 240)
+        }
+    }
+
     private fun renderFrame(
         renderer: HardwareRenderer,
         width: Int,
