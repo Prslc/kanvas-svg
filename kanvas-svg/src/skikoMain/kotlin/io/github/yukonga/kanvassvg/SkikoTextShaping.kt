@@ -1,3 +1,5 @@
+@file:OptIn(kotlin.concurrent.atomics.ExperimentalAtomicApi::class)
+
 package io.github.yukonga.kanvassvg
 
 import org.jetbrains.skia.Data
@@ -20,16 +22,138 @@ import org.jetbrains.skia.shaper.RunInfo
 import org.jetbrains.skia.shaper.Shaper
 import org.jetbrains.skia.shaper.ShapingOptions
 import org.jetbrains.skia.shaper.TrivialBidiRunIterator
+import org.jetbrains.skia.shaper.TrivialFontRunIterator
 import org.jetbrains.skia.shaper.TrivialLanguageRunIterator
+import org.jetbrains.skia.shaper.TrivialScriptRunIterator
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 private const val MAX_TEXT_FONT_SIZE = 16_384f
+private const val MAX_CACHED_SYSTEM_TYPEFACES = 64
+private const val MAX_CACHED_FONT_FAMILIES = 128
+private const val MAX_CACHED_VARIATION_AXES = 64
+private const val MAX_CACHED_VARIATION_TYPEFACES = 64
 
 private val sansFamilies = arrayOf<String?>("sans-serif", "Arial", "Helvetica", "Roboto")
 private val serifFamilies = arrayOf<String?>("serif", "Times New Roman", "Times")
 private val monospaceFamilies = arrayOf<String?>("monospace", "Consolas", "Menlo", "Courier New")
 
-internal actual fun svgHasFontFamily(family: String): Boolean =
-    FontMgr.default.matchFamilyStyle(family, FontStyle.NORMAL)?.use { it.familyName.equals(family, ignoreCase = true) } == true
+private data class SystemTypefaceKey(
+    val family: String?,
+    val quoted: Boolean,
+    val weight: Int,
+    val width: Int,
+    val slant: FontSlant,
+)
+
+private class CachedTypefaceEntry(val typeface: Typeface?)
+
+private class CachedVariationAxis(
+    val tag: String,
+    val rawTag: Int,
+    val minValue: Float,
+    val maxValue: Float,
+)
+
+@OptIn(ExperimentalAtomicApi::class)
+private val systemTypefaceCache = AtomicReference<Map<SystemTypefaceKey, CachedTypefaceEntry>>(emptyMap())
+
+@OptIn(ExperimentalAtomicApi::class)
+private val fontFamilyExistsCache = AtomicReference<Map<String, Boolean>>(emptyMap())
+
+@OptIn(ExperimentalAtomicApi::class)
+private val typefaceVariationAxesCache = AtomicReference<Map<Int, List<CachedVariationAxis>>>(emptyMap())
+
+private data class VariedTypefaceKey(
+    val baseUniqueId: Int,
+    val coordinates: List<Long>,
+)
+
+@OptIn(ExperimentalAtomicApi::class)
+private val variedTypefaceCache = AtomicReference<Map<VariedTypefaceKey, CachedTypefaceEntry>>(emptyMap())
+
+@OptIn(ExperimentalAtomicApi::class)
+private inline fun <K, V> AtomicReference<Map<K, V>>.getOrPutBounded(
+    key: K,
+    maxEntries: Int,
+    resetWhenFull: Boolean = false,
+    onDiscard: (V) -> Unit = {},
+    create: () -> V,
+): Pair<V, Boolean> {
+    load()[key]?.let { return it to true }
+    val created = create()
+    while (true) {
+        val current = load()
+        current[key]?.let { existing ->
+            onDiscard(created)
+            return existing to true
+        }
+        val next = if (current.size >= maxEntries) {
+            if (!resetWhenFull) return created to false
+            HashMap<K, V>(1).apply { put(key, created) }
+        } else {
+            HashMap<K, V>(current.size + 1).apply {
+                putAll(current)
+                put(key, created)
+            }
+        }
+        if (compareAndSet(current, next)) return created to true
+    }
+}
+
+private fun variationAxesOf(face: Typeface, cacheable: Boolean): List<CachedVariationAxis> {
+    if (!cacheable) {
+        return face.variationAxes?.map { axis ->
+            CachedVariationAxis(axis.tag, axis._tag, axis.minValue, axis.maxValue)
+        }.orEmpty()
+    }
+    val id = face.uniqueId
+    val (axes, _) = typefaceVariationAxesCache.getOrPutBounded(id, MAX_CACHED_VARIATION_AXES, resetWhenFull = true) {
+        face.variationAxes?.map { axis ->
+            CachedVariationAxis(axis.tag, axis._tag, axis.minValue, axis.maxValue)
+        }.orEmpty()
+    }
+    return axes
+}
+
+private fun matchSystemTypeface(key: SystemTypefaceKey): Pair<Typeface?, Boolean> {
+    val (entry, cached) = systemTypefaceCache.getOrPutBounded(
+        key,
+        MAX_CACHED_SYSTEM_TYPEFACES,
+        onDiscard = { discarded -> discarded.typeface?.takeUnless { it.isClosed }?.close() },
+    ) {
+        val manager = FontMgr.default
+        val requested = FontStyle.NORMAL.withWeight(key.weight).withWidth(key.width).withSlant(key.slant)
+        val matched = if (key.family == null) {
+            manager.matchFamiliesStyle(sansFamilies, requested)
+                ?: manager.legacyMakeTypeface("", requested)
+                ?: manager.takeIf { it.familiesCount > 0 }?.makeStyleSet(0)?.use { it.matchStyle(requested) }
+        } else if (key.quoted) {
+            manager.matchFamilyStyle(key.family, requested)
+        } else {
+            when (key.family) {
+                "sans-serif", "system-ui" -> manager.matchFamiliesStyle(sansFamilies, requested)
+                "serif" -> manager.matchFamiliesStyle(serifFamilies, requested)
+                "monospace" -> manager.matchFamiliesStyle(monospaceFamilies, requested)
+                else -> manager.matchFamilyStyle(key.family, requested)
+            }
+        }
+        CachedTypefaceEntry(matched)
+    }
+    val face = entry.typeface
+    if (face != null && face.isClosed) return null to false
+    return face to cached
+}
+
+internal actual fun svgHasFontFamily(family: String): Boolean {
+    val key = family.lowercase()
+    val (exists, _) = fontFamilyExistsCache.getOrPutBounded(key, MAX_CACHED_FONT_FAMILIES, resetWhenFull = true) {
+        FontMgr.default.matchFamilyStyle(family, FontStyle.NORMAL)?.use {
+            it.familyName.equals(family, ignoreCase = true)
+        } == true
+    }
+    return exists
+}
 
 internal actual typealias SvgResolvedFont = Typeface
 
@@ -94,36 +218,27 @@ internal data class SkikoTextFont(
 
     fun makeFont(resources: SvgFontResources?): Font {
         require(size in 0f..MAX_TEXT_FONT_SIZE) { "SVG text font size exceeds its limit" }
-        val manager = FontMgr.default
-        val requested = FontStyle.NORMAL.withWeight(weight).withWidth(width).withSlant(slant)
         for (candidate in family?.let(::svgFontFamilies).orEmpty()) {
             makeFont(candidate, resources)?.let { return it }
         }
-        val fallback = manager.matchFamiliesStyle(sansFamilies, requested)
-            ?: manager.legacyMakeTypeface("", requested)
-            ?: manager.takeIf { it.familiesCount > 0 }?.makeStyleSet(0)?.use { it.matchStyle(requested) }
-            ?: throw IllegalArgumentException("No usable font is available for SVG text")
-        return fallback.use { makeFont(it) }
+        val (fallback, cached) = matchSystemTypeface(SystemTypefaceKey(null, false, weight, width, slant))
+        if (fallback == null) throw IllegalArgumentException("No usable font is available for SVG text")
+        return if (cached) makeFont(fallback, cacheVariations = true) else fallback.use { makeFont(it, cacheVariations = false) }
     }
 
     fun makeFont(candidate: SvgFontFamily, resources: SvgFontResources?): Font? {
         val name = candidate.name
         if (name.isEmpty()) return null
-        resources?.resolve(candidate, weight, slant != FontSlant.UPRIGHT)?.let { return makeFont(it) }
-        val manager = FontMgr.default
-        val requested = FontStyle.NORMAL.withWeight(weight).withWidth(width).withSlant(slant)
-        val face = if (candidate.quoted) manager.matchFamilyStyle(name, requested) else when (name.lowercase()) {
-            "sans-serif", "system-ui" -> manager.matchFamiliesStyle(sansFamilies, requested)
-            "serif" -> manager.matchFamiliesStyle(serifFamilies, requested)
-            "monospace" -> manager.matchFamiliesStyle(monospaceFamilies, requested)
-            else -> manager.matchFamilyStyle(name, requested)
-        }
-        return face?.use { makeFont(it) }
+        resources?.resolve(candidate, weight, slant != FontSlant.UPRIGHT)?.let { return makeFont(it, cacheVariations = false) }
+        val normalized = if (candidate.quoted) name else name.lowercase()
+        val (face, cached) = matchSystemTypeface(SystemTypefaceKey(normalized, candidate.quoted, weight, width, slant))
+        if (face == null) return null
+        return if (cached) makeFont(face, cacheVariations = true) else face.use { makeFont(it, cacheVariations = false) }
     }
 
-    private fun makeFont(face: Typeface): Font {
-        val axes = face.variationAxes
-        if (axes == null) return makeFont(face, emptyList())
+    private fun makeFont(face: Typeface, cacheVariations: Boolean): Font {
+        val axes = variationAxesOf(face, cacheable = cacheVariations)
+        if (axes.isEmpty()) return makeFont(face, emptyList())
         val hasItalAxis = axes.any { it.tag == "ital" }
         val coordinates = axes.mapNotNull { axis ->
             val explicit = variations[axis.tag]
@@ -136,9 +251,29 @@ internal data class SkikoTextFont(
                 axis.tag == "opsz" && opticalSizing -> size
                 else -> null
             }
-            value?.let { FontVariation(axis._tag, it.coerceIn(axis.minValue, axis.maxValue)) }
+            value?.let { FontVariation(axis.rawTag, it.coerceIn(axis.minValue, axis.maxValue)) }
         }
         if (coordinates.isEmpty()) return makeFont(face, emptyList())
+        if (cacheVariations) {
+            val varKey = VariedTypefaceKey(
+                face.uniqueId,
+                coordinates.map { (it._tag.toLong() shl 32) or (it.value.toBits().toLong() and 0xffffffffL) },
+            )
+            val (entry, cached) = variedTypefaceCache.getOrPutBounded(
+                varKey,
+                MAX_CACHED_VARIATION_TYPEFACES,
+                onDiscard = { discarded -> discarded.typeface?.takeUnless { it.isClosed }?.close() },
+            ) {
+                val cloned = try {
+                    face.makeClone(coordinates.toTypedArray())
+                } catch (_: IllegalArgumentException) {
+                    null
+                }
+                CachedTypefaceEntry(cloned)
+            }
+            val varied = entry.typeface?.takeUnless { it.isClosed } ?: return makeFont(face, emptyList())
+            return if (cached) makeFont(varied, coordinates) else varied.use { makeFont(it, coordinates) }
+        }
         val varied = try {
             face.makeClone(coordinates.toTypedArray())
         } catch (_: IllegalArgumentException) {
@@ -236,17 +371,73 @@ internal fun Shaper.shapeSvgSpan(
             destination.add(SkikoGlyphRun(info.font, glyphs, positions, clusters, info.rangeBegin, info.rangeEnd, info.advanceX))
         }
     }
+    val lang = language?.takeIf(String::isNotEmpty) ?: "und"
+    if (content.isEmpty()) return
+    val covered = fontCoversWithoutFallback(font, content)
+    if (covered) {
+        val trivialFonts = TrivialFontRunIterator(content, font)
+        val bidi = TrivialBidiRunIterator(content, level)
+        val langIter = TrivialLanguageRunIterator(content, lang)
+        if (isPlainLatinAscii(content)) {
+            shape(
+                content, trivialFonts, bidi, TrivialScriptRunIterator(content, "Latn"),
+                langIter, options, Float.POSITIVE_INFINITY, handler,
+            )
+        } else {
+            ManagedString(content).use { text ->
+                HbIcuScriptRunIterator(text, false).use { scripts ->
+                    shape(
+                        text, trivialFonts, bidi, scripts,
+                        langIter, options, Float.POSITIVE_INFINITY, handler,
+                    )
+                }
+            }
+        }
+        return
+    }
     ManagedString(content).use { text ->
         FontMgrRunIterator(text, false, font, options).use { fonts ->
             HbIcuScriptRunIterator(text, false).use { scripts ->
                 shape(
                     text, fonts, TrivialBidiRunIterator(content, level), scripts,
-                    TrivialLanguageRunIterator(content, language?.takeIf(String::isNotEmpty) ?: "und"),
+                    TrivialLanguageRunIterator(content, lang),
                     options, Float.POSITIVE_INFINITY, handler,
                 )
             }
         }
     }
+}
+
+private fun isPlainLatinAscii(content: String): Boolean {
+    var hasLetter = false
+    for (i in content.indices) {
+        val c = content[i].code
+        if (c < 0x20 || c > 0x7E) return false
+        if (c in 'A'.code..'Z'.code || c in 'a'.code..'z'.code) hasLetter = true
+    }
+    return hasLetter
+}
+
+private fun fontCoversWithoutFallback(font: Font, content: String): Boolean {
+    if (content.isEmpty()) return true
+    for (i in content.indices) {
+        val c = content[i]
+        // Surrogates, variation selectors, ZWJ, keycap, and BMP emoji/symbol blocks may require font fallback.
+        if (c.isSurrogate() ||
+            c in '\uFE00'..'\uFE0F' ||
+            c == '\u200D' ||
+            c == '\u20E3' ||
+            c in '\u2300'..'\u27BF' ||
+            c in '\u2B00'..'\u2BFF' ||
+            c == '\u3030' || c == '\u303D' || c == '\u3297' || c == '\u3299'
+        ) return false
+    }
+    val glyphs = font.getStringGlyphs(content)
+    if (glyphs.size != content.length) return false
+    for (i in glyphs.indices) {
+        if (glyphs[i] == 0.toShort()) return false
+    }
+    return true
 }
 
 /** Skiko 0.156 returns UTF-16 from JVM RunHandler and UTF-8 from Native and Web RunHandler. */
