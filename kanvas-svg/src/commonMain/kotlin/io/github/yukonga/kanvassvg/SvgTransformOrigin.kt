@@ -9,6 +9,7 @@ internal fun elementTransform(
     viewport: SvgViewport,
     shapeResolver: ((String) -> ResolvedMotionPath?)? = null,
     xmlTransform: String? = node["transform"],
+    simpleTransformCache: MutableMap<String, Matrix>? = null,
     bounds: (Boolean) -> RectF?,
 ): Matrix? {
     val translate = style["translate"]?.takeUnless { it.equals("none", true) }
@@ -23,7 +24,16 @@ internal fun elementTransform(
     val explicitElementBox = boxKeyword == "fill-box" || boxKeyword == "content-box" ||
         boxKeyword == "stroke-box" || boxKeyword == "border-box"
 
-    val origin = style["transform-origin"]?.let(::svgTransformOrigin)
+    val originRaw = style["transform-origin"]
+    if (simpleTransformCache != null && translate == null && rotate == null && scale == null &&
+        !hasMotionPath && originRaw == null && !explicitElementBox && value != null &&
+        isPureNumericTransform(value)
+    ) {
+        return simpleTransformCache.getOrPut(value) {
+            svgTransform(value, 16f, 0f, viewport) { 0f }
+        }
+    }
+    val origin = originRaw?.let(::svgTransformOrigin)
     val font = svgLength(style["font-size"], 16f, 16f)
     val depth = origin?.z?.let { svgLength(it, 0f, fontSize = font, viewport = viewport) } ?: 0f
 
@@ -128,6 +138,26 @@ internal fun svgPaintServerTransform(value: String?, style: SvgStyle, units: Svg
     // CSS Transforms §5: the gradientUnits/patternUnits coordinate system defines the reference box.
     val transform = styleTransform(value, style, units, applyBoxOriginWhenOmitted = false) { units.transformReferenceBox() }
     return transform.takeIf { it.invert(Matrix()) }
+}
+
+private fun isPureNumericTransform(value: String): Boolean {
+    // Rejects percentages and CSS length units that depend on fontSize, viewport, or element box.
+    var inParens = false
+    for (i in value.indices) {
+        val c = value[i]
+        when {
+            c == '(' -> {
+                if (inParens) return false // Nested math expression like calc(...)
+                inParens = true
+            }
+            c == ')' -> inParens = false
+            inParens && (c == '%' || (c in 'a'..'z' || c in 'A'..'Z') && c != 'e' && c != 'E') -> {
+                // Conservatively reject all unit suffixes (lengths and angles); only bare numbers and scientific notation hit the cache.
+                return false
+            }
+        }
+    }
+    return true
 }
 
 private fun SvgViewport.transformReferenceBox() = RectF(left, top, left + width, top + height)

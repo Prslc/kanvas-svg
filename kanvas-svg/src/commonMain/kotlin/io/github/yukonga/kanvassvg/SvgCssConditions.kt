@@ -1,10 +1,15 @@
 package io.github.yukonga.kanvassvg
 
-internal fun matchesCssMedia(source: String, viewport: SvgViewport?, darkMode: Boolean): Boolean {
+internal fun matchesCssMedia(
+    source: String,
+    viewport: SvgViewport?,
+    darkMode: Boolean,
+    onViewportDependency: (() -> Unit)? = null,
+): Boolean {
     if (source.isBlank()) return true
     val list = CssCursor(source)
     val conditions = CssConditions { function, value ->
-        if (function != null) Truth.Unknown else mediaFeature(value.lowercase(), viewport, darkMode)
+        if (function != null) Truth.Unknown else mediaFeature(value.lowercase(), viewport, darkMode, onViewportDependency)
     }
     while (!list.ended) {
         val query = list.until(",").trim()
@@ -93,15 +98,26 @@ private class CssConditions(private val feature: (String?, String) -> Truth) {
     }
 }
 
-private fun mediaFeature(source: String, viewport: SvgViewport?, darkMode: Boolean): Truth {
+private fun mediaFeature(
+    source: String,
+    viewport: SvgViewport?,
+    darkMode: Boolean,
+    onViewportDependency: (() -> Unit)?,
+): Truth {
     val cursor = CssCursor(source)
     val left = cursor.until(":<>=").trimEnd()
     if (cursor.ended) return when (left) {
         "prefers-color-scheme", "color-gamut", "dynamic-range" -> Truth.Yes
         "scripting", "hover", "any-hover", "pointer", "any-pointer", "update",
         "prefers-reduced-motion", "prefers-contrast", "forced-colors" -> Truth.No
-        "orientation" -> if (viewport == null) Truth.Unknown else Truth.Yes
-        else -> mediaNumber(left, viewport)?.let { truth(it != 0.0) } ?: Truth.Unknown
+        "orientation" -> {
+            onViewportDependency?.invoke()
+            if (viewport == null) Truth.Unknown else Truth.Yes
+        }
+        else -> {
+            if (isViewportMediaFeature(left)) onViewportDependency?.invoke()
+            mediaNumber(left, viewport)?.let { truth(it != 0.0) } ?: Truth.Unknown
+        }
     }
     if (cursor.peek() == ':') {
         cursor.take()
@@ -113,6 +129,7 @@ private fun mediaFeature(source: String, viewport: SvgViewport?, darkMode: Boole
                 else -> Truth.Unknown
             }
             "orientation" -> {
+                onViewportDependency?.invoke()
                 if (viewport == null) return Truth.Unknown
                 when (value) {
                     "portrait" -> truth(viewport.cssHeight >= viewport.cssWidth)
@@ -165,27 +182,40 @@ private fun mediaFeature(source: String, viewport: SvgViewport?, darkMode: Boole
                 "active" -> Truth.No
                 else -> Truth.Unknown
             }
-            else -> when {
-                left.startsWith("min-") -> compareMedia(left.drop(4), ">=", value, viewport)
-                left.startsWith("max-") -> compareMedia(left.drop(4), "<=", value, viewport)
-                else -> compareMedia(left, "=", value, viewport)
+            else -> {
+                val baseName = when {
+                    left.startsWith("min-") -> left.drop(4)
+                    left.startsWith("max-") -> left.drop(4)
+                    else -> left
+                }
+                if (isViewportMediaFeature(baseName)) onViewportDependency?.invoke()
+                when {
+                    left.startsWith("min-") -> compareMedia(baseName, ">=", value, viewport)
+                    left.startsWith("max-") -> compareMedia(baseName, "<=", value, viewport)
+                    else -> compareMedia(left, "=", value, viewport)
+                }
             }
         }
     }
     val first = comparison(cursor) ?: return Truth.Unknown
     val middle = cursor.until("<>=").trim()
     if (cursor.ended) {
+        if (isViewportMediaFeature(left) || isViewportMediaFeature(middle)) onViewportDependency?.invoke()
         return if (mediaNumber(left, viewport) != null) compareMedia(left, first, middle, viewport)
         else compareMedia(middle, first, left, viewport, reverse = true)
     }
     val second = comparison(cursor) ?: return Truth.Unknown
     if (first[0] == '=' || first[0] != second[0]) return Truth.Unknown
     val right = source.substring(cursor.position).trimStart()
+    if (isViewportMediaFeature(middle)) onViewportDependency?.invoke()
     val lower = compareMedia(middle, first, left, viewport, reverse = true)
     val upper = compareMedia(middle, second, right, viewport)
     if (lower == Truth.Unknown || upper == Truth.Unknown) return Truth.Unknown
     return minOf(lower, upper)
 }
+
+private fun isViewportMediaFeature(name: String): Boolean =
+    name == "width" || name == "height" || name == "aspect-ratio" || name == "orientation"
 
 private fun comparison(cursor: CssCursor): String? {
     val op = cursor.take() ?: return null

@@ -330,7 +330,7 @@ public class SvgAnimationController(
             svgDoc.root, mediaViewport = viewport, darkMode = options.darkMode, styleSheets = styleSheets,
             defaultFontFamily = options.defaultFontFamily, defaultColor = defaultColor,
             detachedSubtrees = svgDoc.detachedSubtrees, rootCssVariables = options.cssVariables,
-            animationTimeMillis = currentTimeMillis, interaction = state,
+            animationTimeMillis = currentTimeMillis, interaction = state, ownerDocument = svgDoc,
         )
         val beforeStyles = styles(stripped)
         val afterStyles = styles(after)

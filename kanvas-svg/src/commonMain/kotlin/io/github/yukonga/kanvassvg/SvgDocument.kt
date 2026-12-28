@@ -1,6 +1,10 @@
 package io.github.yukonga.kanvassvg
 
+import io.github.yukonga.kanvassvg.graphics.Path
 import io.github.yukonga.kanvassvg.graphics.svgXmlBytes
+import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicReference
+import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
 private const val SVG_NAMESPACE = "http://www.w3.org/2000/svg"
 private const val XHTML_NAMESPACE = "http://www.w3.org/1999/xhtml"
@@ -65,6 +69,13 @@ internal class SvgNode(
     val namespace: String = if (isXhtml) XHTML_NAMESPACE else "",
     val originalAttributes: List<SvgXmlAttribute>? = null,
 ) {
+    // Lazily cached immutable parsed declarations for this node's static attributes / inline style.
+    @Volatile
+    internal var cachedInlineDeclarations: List<Declaration>? = null
+
+    @Volatile
+    internal var cachedPresentation: SvgCachedPresentation? = null
+
     operator fun get(name: String): String? = attributes[name]
 
     fun passesRenderingConditions(resources: SvgFontResources? = null, documentHasFont: ((String) -> Boolean)? = null): Boolean {
@@ -118,6 +129,54 @@ public enum class SvgInput {
 
 internal class DetachedSvgSubtree(val parent: SvgNode, val node: SvgNode)
 
+private const val MAX_STATIC_PATH_CACHE_ENTRIES = 1_024
+private const val MAX_COMPILED_STYLESHEET_CACHE_ENTRIES = 4
+
+internal data class SvgStaticPathKey(
+    val kind: Byte,
+    val data: String,
+    val fillType: Path.FillType,
+)
+
+internal class SvgCachedStaticShape(
+    val path: Path,
+    val singleClosedSubpath: Boolean,
+    val hasCollapsedSubpath: Boolean,
+)
+
+@OptIn(ExperimentalAtomicApi::class)
+internal class SvgStaticPathCache {
+    private val entries = AtomicReference<Map<SvgStaticPathKey, SvgCachedStaticShape>>(emptyMap())
+
+    fun get(key: SvgStaticPathKey): SvgCachedStaticShape? = entries.load()[key]
+
+    fun put(key: SvgStaticPathKey, value: SvgCachedStaticShape) {
+        while (true) {
+            val current = entries.load()
+            if (key in current || current.size >= MAX_STATIC_PATH_CACHE_ENTRIES) return
+            val next = HashMap<SvgStaticPathKey, SvgCachedStaticShape>(current.size + 1).apply {
+                putAll(current)
+                put(key, value)
+            }
+            if (entries.compareAndSet(current, next)) return
+        }
+    }
+
+    fun clear() {
+        entries.store(emptyMap())
+    }
+}
+
+internal data class SvgStyleSheetCacheKey(
+    val darkMode: Boolean,
+    val hasViewport: Boolean,
+    val viewportWidthBits: Int,
+    val viewportHeightBits: Int,
+    val viewportDpiBits: Int,
+    val viewportRootFontSizeBits: Int,
+)
+
+@OptIn(ExperimentalAtomicApi::class)
 internal class SvgDocument(
     val root: SvgNode,
     val ids: Map<String, SvgNode>,
@@ -128,6 +187,67 @@ internal class SvgDocument(
     val input: SvgInput = SvgInput.Default,
 ) {
     val smilPlan: SmilDocumentPlan by lazy { compileSmilDocumentPlan(this, input) }
+    internal val nodeIndex: SvgNodeIndex by lazy { buildSvgNodeIndex(root, detachedSubtrees) }
+    internal val staticPathCache = SvgStaticPathCache()
+    private val compiledStyleSheets = AtomicReference<List<Pair<SvgStyleSheetCacheKey, SvgCompiledStyleSheet>>>(emptyList())
+
+    internal fun getCompiledStyleSheet(darkMode: Boolean, viewport: SvgViewport?): SvgCompiledStyleSheet? {
+        val list = compiledStyleSheets.load()
+        if (list.isEmpty()) return null
+        val hasVp = viewport != null
+        val wBits = viewport?.cssWidth?.toBits() ?: 0
+        val hBits = viewport?.cssHeight?.toBits() ?: 0
+        val dpiBits = viewport?.dpi?.toBits() ?: 0
+        val rootFontBits = viewport?.rootFontSize?.toBits() ?: 0
+        for ((key, sheet) in list) {
+            if (key.darkMode != darkMode) continue
+            if (!sheet.hasViewportMediaQueries) return sheet
+            if (key.hasViewport == hasVp && key.viewportWidthBits == wBits && key.viewportHeightBits == hBits &&
+                key.viewportDpiBits == dpiBits && key.viewportRootFontSizeBits == rootFontBits
+            ) {
+                return sheet
+            }
+        }
+        return null
+    }
+
+    internal fun putCompiledStyleSheet(darkMode: Boolean, viewport: SvgViewport?, sheet: SvgCompiledStyleSheet) {
+        val key = if (sheet.hasViewportMediaQueries) {
+            SvgStyleSheetCacheKey(
+                darkMode = darkMode,
+                hasViewport = viewport != null,
+                viewportWidthBits = viewport?.cssWidth?.toBits() ?: 0,
+                viewportHeightBits = viewport?.cssHeight?.toBits() ?: 0,
+                viewportDpiBits = viewport?.dpi?.toBits() ?: 0,
+                viewportRootFontSizeBits = viewport?.rootFontSize?.toBits() ?: 0,
+            )
+        } else {
+            SvgStyleSheetCacheKey(
+                darkMode = darkMode,
+                hasViewport = false,
+                viewportWidthBits = 0,
+                viewportHeightBits = 0,
+                viewportDpiBits = 0,
+                viewportRootFontSizeBits = 0,
+            )
+        }
+        while (true) {
+            val current = compiledStyleSheets.load()
+            val next = ArrayList<Pair<SvgStyleSheetCacheKey, SvgCompiledStyleSheet>>(MAX_COMPILED_STYLESHEET_CACHE_ENTRIES)
+            next.add(key to sheet)
+            for (existing in current) {
+                if (existing.first != key && next.size < MAX_COMPILED_STYLESHEET_CACHE_ENTRIES) {
+                    next.add(existing)
+                }
+            }
+            if (compiledStyleSheets.compareAndSet(current, next)) return
+        }
+    }
+
+    internal fun clearCaches() {
+        staticPathCache.clear()
+        compiledStyleSheets.store(emptyList())
+    }
 
     class TextSpan(val start: Int) {
         var end = start

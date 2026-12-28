@@ -50,6 +50,8 @@ internal fun svgShape(
     viewport: SvgViewport,
     includeMarkers: Boolean = false,
     value: (String) -> String? = { node[it] },
+    fillType: Path.FillType? = null,
+    pathCache: SvgStaticPathCache? = null,
 ): SvgGeometry? {
     fun stroke(closedShape: Boolean = false, smooth: Boolean = false, checkCaps: Boolean = false): SvgStrokePath? {
         if (value("stroke") == "none") return null
@@ -64,13 +66,55 @@ internal fun svgShape(
     }
     if (node.name == "path" || node.name == "polygon" || node.name == "polyline") {
         val data = value(if (node.name == "path") "d" else "points").orEmpty()
-        fun parse(details: SvgStrokePath?): SvgGeometry = if (node.name == "path") {
-            parsePath(data, includeMarkers, details).finish()
-        } else parsePoints(data, node.name == "polygon", includeMarkers, details)
+        val hasStroke = value("stroke") != "none"
+        val join = if (hasStroke) value("stroke-linejoin") else null
+        val customJoin = hasStroke && (join == "miter-clip" || join == "arcs")
+        val cap = if (hasStroke && !customJoin) value("stroke-linecap") else null
+        val needsCapCheck = cap == "round" || cap == "square"
+        val dashed = if (needsCapCheck) value("stroke-dasharray")?.let { !it.equals("none", ignoreCase = true) } == true else false
+        val checkCapsOnly = !customJoin && needsCapCheck && !dashed
+        val canUseCache = pathCache != null && !includeMarkers && fillType != null &&
+            (!hasStroke || (!customJoin && (!needsCapCheck || checkCapsOnly)))
+        if (canUseCache) {
+            val kind: Byte = when (node.name) {
+                "path" -> 0
+                "polygon" -> 1
+                else -> 2
+            }
+            val key = SvgStaticPathKey(kind, data, fillType)
+            val cached = pathCache.get(key)
+            if (cached != null) {
+                if (!checkCapsOnly || !cached.hasCollapsedSubpath) {
+                    return SvgGeometry(cached.path, emptyList(), cached.singleClosedSubpath, stroke = null)
+                }
+            } else {
+                val builder = if (node.name == "path") {
+                    parsePath(data, includeMarkers = false, stroke = null)
+                } else {
+                    parsePointsBuilder(data, node.name == "polygon", includeMarkers = false, stroke = null)
+                }
+                val parsed = builder.finish()
+                val collapsed = builder.hasCollapsedSubpath
+                parsed.path.fillType = fillType
+                // Finalize internal builder snapshot before publishing to thread-safe cache.
+                parsed.path.isEmpty
+                pathCache.put(key, SvgCachedStaticShape(parsed.path, parsed.singleClosedSubpath, collapsed))
+                if (!checkCapsOnly || !collapsed) return parsed
+            }
+            // Degenerate zero-length subpath with round/square cap: replay with full stroke outline tracking.
+            return if (node.name == "path") {
+                parsePath(data, includeMarkers = false, stroke = SvgStrokePath(customJoin = false)).finish()
+            } else {
+                parsePoints(data, node.name == "polygon", includeMarkers = false, stroke = SvgStrokePath(customJoin = false))
+            }
+        }
+        val details = stroke(checkCaps = true)
+        fun parse(strokeDetails: SvgStrokePath?): SvgGeometry = if (node.name == "path") {
+            parsePath(data, includeMarkers, strokeDetails).finish()
+        } else parsePoints(data, node.name == "polygon", includeMarkers, strokeDetails)
 
         // Ordinary round and square caps stay on the native path. Retain segment data only
         // if a collapsed subpath actually needs to be painted alongside other subpaths.
-        val details = stroke(checkCaps = true)
         val geometry = parse(details)
         return if (details != null && details.requiresReplay) parse(SvgStrokePath(customJoin = false)) else geometry
     }
@@ -373,15 +417,19 @@ internal fun svgTransform(
     return result
 }
 
-private fun parsePoints(value: String, closed: Boolean, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgGeometry {
+private fun parsePoints(value: String, closed: Boolean, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgGeometry =
+    parsePointsBuilder(value, closed, includeMarkers, stroke).finish()
+
+private fun parsePointsBuilder(value: String, closed: Boolean, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgPathBuilder {
     val input = SvgNumberReader(value)
     val builder = SvgPathBuilder(includeMarkers, stroke)
     var hasPoint = false
     try {
         while (input.peek() != null) {
-            val point = input.point()
-            if (hasPoint) builder.lineTo(point) else {
-                builder.moveTo(point)
+            val x = input.number()
+            val y = input.number()
+            if (hasPoint) builder.lineTo(x, y) else {
+                builder.moveTo(x, y)
                 hasPoint = true
             }
         }
@@ -389,7 +437,7 @@ private fun parsePoints(value: String, closed: Boolean, includeMarkers: Boolean,
         // Incomplete pairs never contribute a vertex; keep the completed prefix.
     }
     if (closed && hasPoint) builder.close()
-    return builder.finish()
+    return builder
 }
 
 private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokePath? = null): SvgPathBuilder {
@@ -399,20 +447,11 @@ private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokeP
     if (first != 'M' && first != 'm') return builder
     var command = '\u0000'
     var previous = '\u0000'
-    var control = SvgPoint.Origin
+    var controlX = 0f
+    var controlY = 0f
     var bearing = 0f
     var cosBearing = 1f
     var sinBearing = 0f
-    // The SVG Paths draft applies the bearing to relative coordinates only.
-    fun relativePoint(x: Float, y: Float) = SvgPoint(
-        builder.current.x + x * cosBearing - y * sinBearing,
-        builder.current.y + x * sinBearing + y * cosBearing,
-    )
-    fun point(relative: Boolean) = when {
-        !relative -> input.point()
-        bearing == 0f -> input.point(builder.current)
-        else -> relativePoint(input.number(), input.number())
-    }
     try {
         while (true) {
             val next = input.peek() ?: break
@@ -431,30 +470,100 @@ private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokeP
                     sinBearing = sin(radians).toFloat()
                 }
                 'M' -> {
-                    builder.moveTo(point(relative))
+                    val rx = input.number()
+                    val ry = input.number()
+                    val x: Float
+                    val y: Float
+                    if (!relative) { x = rx; y = ry }
+                    else if (bearing == 0f) { x = builder.curX + rx; y = builder.curY + ry }
+                    else { x = builder.curX + rx * cosBearing - ry * sinBearing; y = builder.curY + rx * sinBearing + ry * cosBearing }
+                    builder.moveTo(x, y)
                     command = if (relative) 'l' else 'L'
                 }
-                'L' -> builder.lineTo(point(relative))
-                'H' -> builder.lineTo(if (relative) relativePoint(input.number(), 0f) else SvgPoint(input.number(), builder.current.y))
-                'V' -> builder.lineTo(if (relative) relativePoint(0f, input.number()) else SvgPoint(builder.current.x, input.number()))
+                'L' -> {
+                    val rx = input.number()
+                    val ry = input.number()
+                    val x: Float
+                    val y: Float
+                    if (!relative) { x = rx; y = ry }
+                    else if (bearing == 0f) { x = builder.curX + rx; y = builder.curY + ry }
+                    else { x = builder.curX + rx * cosBearing - ry * sinBearing; y = builder.curY + rx * sinBearing + ry * cosBearing }
+                    builder.lineTo(x, y)
+                }
+                'H' -> {
+                    val v = input.number()
+                    if (relative) {
+                        if (bearing == 0f) builder.lineTo(builder.curX + v, builder.curY)
+                        else builder.lineTo(builder.curX + v * cosBearing, builder.curY + v * sinBearing)
+                    } else builder.lineTo(v, builder.curY)
+                }
+                'V' -> {
+                    val v = input.number()
+                    if (relative) {
+                        if (bearing == 0f) builder.lineTo(builder.curX, builder.curY + v)
+                        else builder.lineTo(builder.curX - v * sinBearing, builder.curY + v * cosBearing)
+                    } else builder.lineTo(builder.curX, v)
+                }
                 'C', 'S' -> {
-                    val firstControl = when {
-                        operation == 'C' -> point(relative)
-                        previous == 'C' || previous == 'S' -> builder.current.reflect(control)
-                        else -> builder.current
+                    val cx1: Float
+                    val cy1: Float
+                    if (operation == 'C') {
+                        val rx = input.number()
+                        val ry = input.number()
+                        if (!relative) { cx1 = rx; cy1 = ry }
+                        else if (bearing == 0f) { cx1 = builder.curX + rx; cy1 = builder.curY + ry }
+                        else { cx1 = builder.curX + rx * cosBearing - ry * sinBearing; cy1 = builder.curY + rx * sinBearing + ry * cosBearing }
+                    } else if (previous == 'C' || previous == 'S') {
+                        cx1 = builder.curX + (builder.curX - controlX)
+                        cy1 = builder.curY + (builder.curY - controlY)
+                    } else {
+                        cx1 = builder.curX
+                        cy1 = builder.curY
                     }
-                    val secondControl = point(relative)
-                    builder.cubicTo(firstControl, secondControl, point(relative))
-                    control = secondControl
+                    val r2x = input.number()
+                    val r2y = input.number()
+                    val cx2: Float
+                    val cy2: Float
+                    if (!relative) { cx2 = r2x; cy2 = r2y }
+                    else if (bearing == 0f) { cx2 = builder.curX + r2x; cy2 = builder.curY + r2y }
+                    else { cx2 = builder.curX + r2x * cosBearing - r2y * sinBearing; cy2 = builder.curY + r2x * sinBearing + r2y * cosBearing }
+                    val rex = input.number()
+                    val rey = input.number()
+                    val ex: Float
+                    val ey: Float
+                    if (!relative) { ex = rex; ey = rey }
+                    else if (bearing == 0f) { ex = builder.curX + rex; ey = builder.curY + rey }
+                    else { ex = builder.curX + rex * cosBearing - rey * sinBearing; ey = builder.curY + rex * sinBearing + rey * cosBearing }
+                    builder.cubicTo(cx1, cy1, cx2, cy2, ex, ey)
+                    controlX = cx2
+                    controlY = cy2
                 }
                 'Q', 'T' -> {
-                    val nextControl = when {
-                        operation == 'Q' -> point(relative)
-                        previous == 'Q' || previous == 'T' -> builder.current.reflect(control)
-                        else -> builder.current
+                    val qx: Float
+                    val qy: Float
+                    if (operation == 'Q') {
+                        val rx = input.number()
+                        val ry = input.number()
+                        if (!relative) { qx = rx; qy = ry }
+                        else if (bearing == 0f) { qx = builder.curX + rx; qy = builder.curY + ry }
+                        else { qx = builder.curX + rx * cosBearing - ry * sinBearing; qy = builder.curY + rx * sinBearing + ry * cosBearing }
+                    } else if (previous == 'Q' || previous == 'T') {
+                        qx = builder.curX + (builder.curX - controlX)
+                        qy = builder.curY + (builder.curY - controlY)
+                    } else {
+                        qx = builder.curX
+                        qy = builder.curY
                     }
-                    builder.quadTo(nextControl, point(relative))
-                    control = nextControl
+                    val rex = input.number()
+                    val rey = input.number()
+                    val ex: Float
+                    val ey: Float
+                    if (!relative) { ex = rex; ey = rey }
+                    else if (bearing == 0f) { ex = builder.curX + rex; ey = builder.curY + rey }
+                    else { ex = builder.curX + rex * cosBearing - rey * sinBearing; ey = builder.curY + rex * sinBearing + rey * cosBearing }
+                    builder.quadTo(qx, qy, ex, ey)
+                    controlX = qx
+                    controlY = qy
                 }
                 'A' -> {
                     val rx = input.number()
@@ -462,7 +571,14 @@ private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokeP
                     val rotation = input.number() + if (relative) bearing else 0f
                     val largeArc = input.flag()
                     val sweep = input.flag()
-                    builder.arcTo(rx, ry, rotation, largeArc, sweep, point(relative))
+                    val rex = input.number()
+                    val rey = input.number()
+                    val ex: Float
+                    val ey: Float
+                    if (!relative) { ex = rex; ey = rey }
+                    else if (bearing == 0f) { ex = builder.curX + rex; ey = builder.curY + rey }
+                    else { ex = builder.curX + rex * cosBearing - rey * sinBearing; ey = builder.curY + rex * sinBearing + rey * cosBearing }
+                    builder.arcTo(rx, ry, rotation, largeArc, sweep, ex, ey)
                 }
                 'Z' -> {
                     builder.close()
@@ -530,7 +646,7 @@ private class SvgNumberReader(private val source: String) {
             skipSign()
             if (!skipDigits()) throw SvgNumberSyntaxException("Expected SVG exponent at offset $offset")
         }
-        return source.substring(start, offset).toFloat().finiteCoordinate()
+        return parseFastFloat(source, start, offset).finiteCoordinate()
     }
 
     fun separatedNumber(): Float {
@@ -628,106 +744,181 @@ private class SvgPathBuilder(includeMarkers: Boolean, private val stroke: SvgStr
     var tangent = 0f
         private set
 
-    private fun recordDirection(start: SvgPoint, end: SvgPoint) {
-        if (trackTangent && start != end) tangent = start.directionTo(end)
+    private fun recordDirection(sx: Float, sy: Float, ex: Float, ey: Float) {
+        if (trackTangent && (sx != ex || sy != ey)) {
+            tangent = degrees(atan2(ey.toDouble() - sy, ex.toDouble() - sx))
+        }
     }
     private val path = Path()
     private val markers = if (includeMarkers) SvgPathMarkers() else null
-    private var start: SvgPoint? = null
+    private var hasStart = false
+    private var startX = 0f
+    private var startY = 0f
     private var closed = false
     private var subpaths = 0
+    private var contourHasSeg = false
+    private var contourCollapsed = false
+    private var foundCollapsed = false
+    val hasCollapsedSubpath: Boolean get() = foundCollapsed || contourCollapsed
     var hasSegments = false
-    var current = SvgPoint.Origin
+    var curX = 0f
+        private set
+    var curY = 0f
         private set
 
-    fun moveTo(point: SvgPoint) {
-        start?.let { markers?.finishSubpath(it, closed) }
+    private fun trackCollapsedMove() {
+        foundCollapsed = foundCollapsed || contourCollapsed
+        contourHasSeg = false
+        contourCollapsed = false
+    }
+
+    private fun trackCollapsedSegment(zero: Boolean, close: Boolean = false) {
+        contourCollapsed = zero && (!contourHasSeg || contourCollapsed)
+        contourHasSeg = true
+        if (close) trackCollapsedMove()
+    }
+
+    fun moveTo(point: SvgPoint) = moveTo(point.x, point.y)
+
+    fun moveTo(x: Float, y: Float) {
+        x.finiteCoordinate()
+        y.finiteCoordinate()
+        if (hasStart) markers?.finishSubpath(SvgPoint(startX, startY), closed)
         closed = false
         subpaths++
-        start = point
+        hasStart = true
+        startX = x
+        startY = y
         tangent = 0f
-        current = point
-        path.moveTo(point.x, point.y)
+        curX = x
+        curY = y
+        path.moveTo(x, y)
+        trackCollapsedMove()
         stroke?.move()
     }
 
-    fun lineTo(end: SvgPoint) {
+    fun lineTo(point: SvgPoint) = lineTo(point.x, point.y)
+
+    fun lineTo(x: Float, y: Float) {
+        x.finiteCoordinate()
+        y.finiteCoordinate()
         beginAfterClose()
-        path.lineTo(end.x, end.y)
-        stroke?.segment(current, end)
-        markers?.line(current, end)
-        recordDirection(current, end)
-        current = end
+        path.lineTo(x, y)
+        trackCollapsedSegment(curX == x && curY == y)
+        if (stroke != null || markers != null) {
+            val s = SvgPoint(curX, curY)
+            val e = SvgPoint(x, y)
+            stroke?.segment(s, e)
+            markers?.line(s, e)
+        }
+        recordDirection(curX, curY, x, y)
+        curX = x
+        curY = y
     }
 
-    fun quadTo(control: SvgPoint, end: SvgPoint) {
+    fun quadTo(cx: Float, cy: Float, x: Float, y: Float) {
+        cx.finiteCoordinate(); cy.finiteCoordinate(); x.finiteCoordinate(); y.finiteCoordinate()
         beginAfterClose()
-        path.quadTo(control.x, control.y, end.x, end.y)
-        stroke?.segment(current, end, control)
-        recordDirection(if (control == end) current else control, end)
-        markers?.add(
-            end,
-            current.directionTo(control).orDirection { current.directionTo(end) },
-            control.directionTo(end).orDirection { current.directionTo(end) },
-        )
-        current = end
+        path.quadTo(cx, cy, x, y)
+        trackCollapsedSegment(curX == x && curY == y && curX == cx && curY == cy)
+        if (stroke != null || markers != null) {
+            val s = SvgPoint(curX, curY)
+            val c = SvgPoint(cx, cy)
+            val e = SvgPoint(x, y)
+            stroke?.segment(s, e, c)
+            markers?.add(
+                e,
+                s.directionTo(c).orDirection { s.directionTo(e) },
+                c.directionTo(e).orDirection { s.directionTo(e) },
+            )
+        }
+        if (trackTangent) {
+            if (cx == x && cy == y) recordDirection(curX, curY, x, y)
+            else recordDirection(cx, cy, x, y)
+        }
+        curX = x
+        curY = y
     }
 
-    fun cubicTo(first: SvgPoint, second: SvgPoint, end: SvgPoint) {
+    fun cubicTo(x1: Float, y1: Float, x2: Float, y2: Float, x: Float, y: Float) {
+        x1.finiteCoordinate(); y1.finiteCoordinate(); x2.finiteCoordinate(); y2.finiteCoordinate()
+        x.finiteCoordinate(); y.finiteCoordinate()
         beginAfterClose()
-        path.cubicTo(first.x, first.y, second.x, second.y, end.x, end.y)
-        stroke?.segment(current, end, first, second)
-        recordDirection(if (second != end) second else if (first != end) first else current, end)
-        markers?.add(
-            end,
-            current.directionTo(first).orDirection { current.directionTo(second) }
-                .orDirection { current.directionTo(end) },
-            second.directionTo(end).orDirection { first.directionTo(end) }
-                .orDirection { current.directionTo(end) },
-        )
-        current = end
+        path.cubicTo(x1, y1, x2, y2, x, y)
+        trackCollapsedSegment(curX == x && curY == y && curX == x1 && curY == y1 && curX == x2 && curY == y2)
+        if (stroke != null || markers != null) {
+            val s = SvgPoint(curX, curY)
+            val c1 = SvgPoint(x1, y1)
+            val c2 = SvgPoint(x2, y2)
+            val e = SvgPoint(x, y)
+            stroke?.segment(s, e, c1, c2)
+            markers?.add(
+                e,
+                s.directionTo(c1).orDirection { s.directionTo(c2) }.orDirection { s.directionTo(e) },
+                c2.directionTo(e).orDirection { c1.directionTo(e) }.orDirection { s.directionTo(e) },
+            )
+        }
+        if (trackTangent) {
+            when {
+                x2 != x || y2 != y -> recordDirection(x2, y2, x, y)
+                x1 != x || y1 != y -> recordDirection(x1, y1, x, y)
+                else -> recordDirection(curX, curY, x, y)
+            }
+        }
+        curX = x
+        curY = y
     }
 
-    fun arcTo(rx: Float, ry: Float, rotation: Float, largeArc: Boolean, sweep: Boolean, end: SvgPoint) {
-        if (current.x == end.x && current.y == end.y) return
+    fun arcTo(rx: Float, ry: Float, rotation: Float, largeArc: Boolean, sweep: Boolean, ex: Float, ey: Float) {
+        ex.finiteCoordinate(); ey.finiteCoordinate()
+        if (curX == ex && curY == ey) return
         if (rx == 0f || ry == 0f) {
-            lineTo(end)
+            lineTo(ex, ey)
             return
         }
         beginAfterClose()
-        val arc = SvgArc(current, end, abs(rx.toDouble()), abs(ry.toDouble()), rotation, largeArc, sweep)
-        arc.appendTo(path, current, end)
-        stroke?.segment(current, end, arc = arc)
-        markers?.add(end, arc.startDirection, arc.endDirection)
+        val s = SvgPoint(curX, curY)
+        val e = SvgPoint(ex, ey)
+        val arc = SvgArc(s, e, abs(rx.toDouble()), abs(ry.toDouble()), rotation, largeArc, sweep)
+        arc.appendTo(path, s, e)
+        trackCollapsedSegment(false)
+        stroke?.segment(s, e, arc = arc)
+        markers?.add(e, arc.startDirection, arc.endDirection)
         if (trackTangent) tangent = arc.endDirection
-        current = end
+        curX = ex
+        curY = ey
     }
 
     fun close() {
         beginAfterClose()
-        val end = requireNotNull(start)
-        if (stroke != null && current == end && !stroke.hasContour) path.lineTo(end.x, end.y)
+        require(hasStart)
+        if (stroke != null && curX == startX && curY == startY && !stroke.hasContour) path.lineTo(startX, startY)
         path.close()
-        stroke?.segment(current, end, close = true)
-        markers?.line(current, end)
-        recordDirection(current, end)
-        current = end
+        trackCollapsedSegment(curX == startX && curY == startY, close = true)
+        if (stroke != null || markers != null) {
+            val s = SvgPoint(curX, curY)
+            val e = SvgPoint(startX, startY)
+            stroke?.segment(s, e, close = true)
+            markers?.line(s, e)
+        }
+        recordDirection(curX, curY, startX, startY)
+        curX = startX
+        curY = startY
         closed = true
     }
 
     fun finish(): SvgGeometry {
-        start?.let { markers?.finishSubpath(it, closed) }
+        if (hasStart) markers?.finishSubpath(SvgPoint(startX, startY), closed)
         return SvgGeometry(path, markers?.finish() ?: emptyList(), closed && subpaths == 1, stroke)
     }
 
     private fun beginAfterClose() {
         if (!closed) return
-        markers?.continueAfterClose(current)
+        markers?.continueAfterClose(SvgPoint(curX, curY))
         closed = false
         subpaths++
-        path.moveTo(current.x, current.y)
+        path.moveTo(curX, curY)
     }
-
 }
 
 private class SvgPathMarkers {

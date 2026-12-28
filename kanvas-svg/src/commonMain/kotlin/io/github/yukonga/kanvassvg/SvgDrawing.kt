@@ -56,7 +56,7 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
     val node = document.root
     val parsedBox = node["viewBox"]?.let { svgViewBox(it, strictSyntax = input == SvgInput.Readme) }
     val metricStyles = try {
-        SvgStyles(node, detachedSubtrees = document.detachedSubtrees, readme = input == SvgInput.Readme)
+        SvgStyles(node, detachedSubtrees = document.detachedSubtrees, readme = input == SvgInput.Readme, ownerDocument = document)
     } catch (_: IllegalArgumentException) {
         null
     }
@@ -624,7 +624,7 @@ private class SvgRenderer(
         styles = SvgStyles(
             document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
             ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
-            readme = input == SvgInput.Readme,
+            readme = input == SvgInput.Readme, ownerDocument = document,
         )
     }
 
@@ -642,7 +642,7 @@ private class SvgRenderer(
             val ownerStyles = importedStyles?.get(target) ?: mpathBaseStyles ?: SvgStyles(
                 document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
                 detachedSubtrees = document.detachedSubtrees, rootCssVariables = cssVariables,
-                readme = input == SvgInput.Readme,
+                readme = input == SvgInput.Readme, ownerDocument = document,
             ).also { mpathBaseStyles = it }
             val targetStyle = ownerStyles.resolve(target)
             val vp = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi)
@@ -676,12 +676,33 @@ private class SvgRenderer(
     // A zero-width or zero-height rectangle can still describe geometry such as a line.
     private val noBounds = RectF()
     private val bitmapPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-    private val nearestBitmapPaint by lazy { Paint(Paint.ANTI_ALIAS_FLAG) }
-    private val highQualityBitmapPaint by lazy { Paint(Paint.ANTI_ALIAS_FLAG or Paint.HIGH_QUALITY_BITMAP_FLAG) }
+    private var nearestBitmapPaintField: Paint? = null
+    private val nearestBitmapPaint: Paint get() = nearestBitmapPaintField ?: Paint(Paint.ANTI_ALIAS_FLAG).also { nearestBitmapPaintField = it }
+    private var highQualityBitmapPaintField: Paint? = null
+    private val highQualityBitmapPaint: Paint get() = highQualityBitmapPaintField ?: Paint(Paint.ANTI_ALIAS_FLAG or Paint.HIGH_QUALITY_BITMAP_FLAG).also { highQualityBitmapPaintField = it }
     private val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val viewportPaint by lazy { Paint(Paint.ANTI_ALIAS_FLAG) }
+    private var viewportPaintField: Paint? = null
+    private val viewportPaint: Paint get() = viewportPaintField ?: Paint(Paint.ANTI_ALIAS_FLAG).also { viewportPaintField = it }
     private val intersectPaint = Paint().apply { blendMode = BlendMode.DST_IN }
-    private val replacePaint by lazy { Paint().apply { blendMode = BlendMode.SRC } }
+    private var replacePaintField: Paint? = null
+    private val replacePaint: Paint get() = replacePaintField ?: Paint().apply { blendMode = BlendMode.SRC }.also { replacePaintField = it }
+    private val aaPaintPool = ArrayList<Paint>(2)
+    private val crispPaintPool = ArrayList<Paint>(1)
+
+    private inline fun withScratchPaint(antiAlias: Boolean, block: (Paint) -> Unit) {
+        val pool = if (antiAlias) aaPaintPool else crispPaintPool
+        val paint = if (pool.isNotEmpty()) pool.removeAt(pool.lastIndex) else Paint(
+            if (antiAlias) Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG else Paint.FILTER_BITMAP_FLAG,
+        )
+        try {
+            block(paint)
+        } finally {
+            paint.shader = null
+            paint.pathEffect = null
+            paint.blendMode = null
+            pool.add(paint)
+        }
+    }
     private var hasExternalColorInterpolation = false
     private val trackColorLayers
         get() = styles.hasColorInterpolationDeclarations || hasExternalColorInterpolation ||
@@ -712,6 +733,21 @@ private class SvgRenderer(
         patternTiles.clear()
         openTextRuns?.forEach(SvgTextRun::close)
         openTextRuns = null
+        bitmapPaint.close()
+        nearestBitmapPaintField?.close()
+        nearestBitmapPaintField = null
+        highQualityBitmapPaintField?.close()
+        highQualityBitmapPaintField = null
+        clipPaint.close()
+        viewportPaintField?.close()
+        viewportPaintField = null
+        intersectPaint.close()
+        replacePaintField?.close()
+        replacePaintField = null
+        aaPaintPool.forEach(Paint::close)
+        aaPaintPool.clear()
+        crispPaintPool.forEach(Paint::close)
+        crispPaintPool.clear()
     }
 
     fun drawRoot(
@@ -723,12 +759,12 @@ private class SvgRenderer(
     ) {
         if (mediaViewport == null || imageDepth > 0 && mediaViewport != viewport) {
             mediaViewport = viewport
-            if (styles.hasMediaQueries) {
+            if (styles.hasViewportMediaQueries) {
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
                     ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
-                    readme = input == SvgInput.Readme,
+                    readme = input == SvgInput.Readme, ownerDocument = document,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -777,12 +813,12 @@ private class SvgRenderer(
     private fun prepareLayoutQuery(viewport: SvgViewport): SvgViewport {
         if (mediaViewport == null || imageDepth > 0 && mediaViewport != viewport) {
             mediaViewport = viewport
-            if (styles.hasMediaQueries) {
+            if (styles.hasViewportMediaQueries) {
                 styles.closeFonts()
                 styles = SvgStyles(
                     document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
                     ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
-                    readme = input == SvgInput.Readme,
+                    readme = input == SvgInput.Readme, ownerDocument = document,
                 )
             } else {
                 styles.updateViewport(viewport)
@@ -1206,7 +1242,7 @@ private class SvgRenderer(
             val externalStyles = SvgStyles(
                 target.root, mediaViewport = mediaViewport, darkMode = darkMode, inheritedFonts = fonts,
                 defaultFontFamily = defaultFontFamily, loadWebFont = ::loadWebFont,
-                detachedSubtrees = target.detachedSubtrees,
+                detachedSubtrees = target.detachedSubtrees, ownerDocument = target,
             )
             if (externalStyles.hasColorInterpolationDeclarations) hasExternalColorInterpolation = true
             externalStyles.registerExternal(target, owners)
@@ -1315,30 +1351,50 @@ private class SvgRenderer(
                 foreignObjectRect(node, style, drawing.viewport) ?: return@visit
             } else viewportOverride
             val canvas = drawing.canvas
-            canvas.saved {
-                val markers = markerProperties.any { property ->
-                    val value = style[property]
-                    value != null && value != "none"
+            val markers = style.hasMarkers
+            val ownerStyles = stylesFor(node)
+            val pathCache = (ownerStyles.sourceDocument ?: document).staticPathCache
+            val shape = svgShape(
+                node,
+                drawing.viewport,
+                includeMarkers = markers,
+                value = style::get,
+                fillType = fillType(style["fill-rule"]),
+                pathCache = pathCache,
+            )
+            val text = if (node.name in textBlocks) text(node, style, drawing.viewport) else null
+            val hasAnyTransform = style.hasTransformProps || node["transform"] != null ||
+                !smilSample.isEmpty || node.name == "use"
+            val transformRef = if (hasAnyTransform) {
+                (style["transform"] ?: nodeAttr(node, "transform"))?.takeIf(::isSvgTransformReference)
+            } else null
+            val nodeMatrix = if (hasAnyTransform && transformRef == null) {
+                drawingTransform(node, style, drawing.viewport) { stroked ->
+                    if (stroked && shape != null) strokeReferenceBounds(shape, style, drawing.viewport, budget)
+                    else if (node.name == "foreignObject") elementViewport
+                    else localBounds(node, style, drawing.viewport, shape, text, elementViewport, strokeBox = stroked)
                 }
-                val shape = svgShape(node, drawing.viewport, includeMarkers = markers, value = style::get)
-                val text = if (node.name in textBlocks) text(node, style, drawing.viewport) else null
-                val transform = style["transform"] ?: nodeAttr(node, "transform")
-                if (transform != null && isSvgTransformReference(transform)) {
-                    if (!applyTransformReference(drawing, svgTransformReference(transform))) return@saved
+            } else null
+            val needsSave = transformRef != null || nodeMatrix != null
+            val savedCount = if (needsSave) canvas.save() else -1
+            try {
+                if (transformRef != null) {
+                    if (!applyTransformReference(drawing, svgTransformReference(transformRef))) return@visit
                     useTranslation(null, node, style, drawing.viewport)?.let(canvas::concat)
-                } else {
-                    drawingTransform(node, style, drawing.viewport) { stroked ->
-                        if (stroked && shape != null) strokeReferenceBounds(shape, style, drawing.viewport, budget)
-                        else if (node.name == "foreignObject") elementViewport
-                        else localBounds(node, style, drawing.viewport, shape, text, elementViewport, strokeBox = stroked)
-                    }?.let(canvas::concat)
+                } else if (nodeMatrix != null) {
+                    canvas.concat(nodeMatrix)
                 }
-                val clipValue = style["clip-path"]
-                val clip = paintServer(clipValue, style, "clip-path")?.takeIf { it.name == "clipPath" }
-                val maskDefinition = svgMaskLayers(style)
-                val maskBorder = svgMaskBorder(style)
-                val filterDeclaration = style["filter"]
-                val filterNode = filterDeclaration?.let { cssFilters(it, style, drawing.viewport) }
+                val hasEffectsOrClip = style.hasEffectsOrClip
+                val clipValue = if (hasEffectsOrClip) style["clip-path"] else null
+                val clip = if (clipValue != null && clipValue != "none") {
+                    paintServer(clipValue, style, "clip-path")?.takeIf { it.name == "clipPath" }
+                } else null
+                val maskDefinition = if (hasEffectsOrClip) svgMaskLayers(style) else null
+                val maskBorder = if (hasEffectsOrClip) svgMaskBorder(style) else null
+                val filterDeclaration = if (hasEffectsOrClip) style["filter"] else null
+                val filterNode = if (filterDeclaration != null && filterDeclaration != "none") {
+                    cssFilters(filterDeclaration, style, drawing.viewport)
+                } else null
                 // Filter Effects 1 §3: any filter declaration other than none creates an isolated stacking context.
                 val hasNoOpFilterIsolation = filterNode != null && filterNode.isEmpty() && !filterDeclaration.equals("none", ignoreCase = true)
                 val activeFilterNodes = filterNode?.takeIf { it.isNotEmpty() }
@@ -1356,7 +1412,7 @@ private class SvgRenderer(
                             ?: RectF(drawing.canvas.clipBounds).apply { union(bounds) }
                     }
                 } else null
-                val clipGeometry = clip?.let { clipReference(it, drawing.viewport, bounds) } ?: SvgClipShape.parse(clipValue)?.let { basic ->
+                val clipGeometry = clip?.let { clipReference(it, drawing.viewport, bounds) } ?: clipValue?.takeIf { it != "none" }?.let(SvgClipShape::parse)?.let { basic ->
                     budget.remaining -= basic.work
                     require(budget.remaining >= 0) { "SVG expansion exceeds limits" }
                     SvgClip.Outline(basic.outline(drawing.viewport, fontSize(style), style) { stroked ->
@@ -1368,7 +1424,7 @@ private class SvgRenderer(
                 val hasEffects = mask != null || filter != null
                 val isolateEffective = isolate || hasNoOpFilterIsolation
                 val grouped = alpha < 1f || blend != null || isolateEffective || maskBorder != null && mask == null
-                val linear = style["color-interpolation"].equals("linearRGB", ignoreCase = true) &&
+                val linear = style.isLinearColorInterpolation &&
                     (node.name == "image" || grouped || hasEffects || clipGeometry is SvgClip.Coverage)
                 if (drawing.target != null && (linear || trackColorLayers && (grouped || clipGeometry is SvgClip.Coverage))) {
                     val region = when {
@@ -1393,7 +1449,7 @@ private class SvgRenderer(
                             }
                         } else withClip(target.canvas, clipGeometry, ::content)
                     }
-                    return@saved
+                    return@visit
                 }
                 withDrawingClip(drawing, clipGeometry, trackChildren, blend) { clippedDrawing, blendInContent ->
                     val blend = blendInContent
@@ -1437,6 +1493,8 @@ private class SvgRenderer(
                         if (layer != null) canvas.restoreToCount(layer)
                     }
                 }
+            } finally {
+                if (needsSave) canvas.restoreToCount(savedCount)
             }
         }
     }
@@ -1489,11 +1547,19 @@ private class SvgRenderer(
             drawing.canvas.saved {
                 if (compositeClip != null && !drawing.canvas.clipPath(compositeClip)) return@saved
                 drawing.canvas.setMatrix(null)
-                val paint = if (linear) replacePaint else Paint().apply {
-                    this.alpha = (alpha * 255).roundToInt()
-                    blendMode = blend
+                if (linear) {
+                    drawing.canvas.drawBitmap(bitmap, clip.left, clip.top, replacePaint)
+                } else {
+                    val paint = Paint().apply {
+                        this.alpha = (alpha * 255).roundToInt()
+                        blendMode = blend
+                    }
+                    try {
+                        drawing.canvas.drawBitmap(bitmap, clip.left, clip.top, paint)
+                    } finally {
+                        paint.close()
+                    }
                 }
-                drawing.canvas.drawBitmap(bitmap, clip.left, clip.top, paint)
             }
         } finally {
             bitmap.recycle()
@@ -1549,7 +1615,7 @@ private class SvgRenderer(
         val visible = style["visibility"] != "hidden" && style["visibility"] != "collapse"
         when {
             shape != null -> if (visible) {
-                paintPath(drawing, shape.path, style, shape.path.svgBounds(), shapeOpacity, shape = shape)
+                paintPath(drawing, shape.path, style, initialBounds = null, elementOpacity = shapeOpacity, shape = shape)
             }
             text != null -> drawText(drawing, text)
             else -> when (node.name) {
@@ -1803,7 +1869,8 @@ private class SvgRenderer(
     }
 
     private fun drawText(drawing: SvgDrawing, runs: List<SvgTextRun>) {
-        val bounds = textBounds(runs, drawing.viewport)
+        var cachedBounds: RectF? = null
+        val bounds = { cachedBounds ?: textBounds(runs, drawing.viewport).also { cachedBounds = it } }
         val canvas = drawing.canvas
         if (runs.none { it.opacityGroups.isNotEmpty() }) {
             for (run in runs) paintTextRun(drawing, run, bounds)
@@ -1847,7 +1914,7 @@ private class SvgRenderer(
         }
     }
 
-    private fun drawTextLayers(drawing: SvgDrawing, runs: List<SvgTextRun>, paintBounds: RectF, start: Int, end: Int, depth: Int) {
+    private fun drawTextLayers(drawing: SvgDrawing, runs: List<SvgTextRun>, paintBounds: () -> RectF, start: Int, end: Int, depth: Int) {
         var index = start
         while (index < end) {
             val run = runs[index]
@@ -1878,16 +1945,16 @@ private class SvgRenderer(
         }
     }
 
-    private fun paintTextRun(drawing: SvgDrawing, run: SvgTextRun, bounds: RectF) {
+    private fun paintTextRun(drawing: SvgDrawing, run: SvgTextRun, bounds: () -> RectF) {
         val graphics = run.fontGraphics
         val clip = run.textClip
         if (graphics == null && clip == null) {
-            paintPath(drawing, run.path, run.style, bounds, textRun = run)
+            paintPath(drawing, run.path, run.style, initialBounds = null, boundsProvider = bounds, textRun = run)
             return
         }
         drawing.canvas.saved {
             clip?.apply(drawing.canvas)
-            if (graphics == null) paintPath(drawing, run.path, run.style, bounds, textRun = run)
+            if (graphics == null) paintPath(drawing, run.path, run.style, initialBounds = null, boundsProvider = bounds, textRun = run)
             else {
                 val font = glyphFontStyle(graphics, run.style)
                 if (font["display"] != "none") {
@@ -1967,92 +2034,105 @@ private class SvgRenderer(
     }
 
     private fun paintPath(
-        drawing: SvgDrawing, path: Path, style: SvgStyle, bounds: RectF,
+        drawing: SvgDrawing, path: Path, style: SvgStyle, initialBounds: RectF?,
         elementOpacity: Float = 1f, textRun: SvgTextRun? = null,
         shape: SvgGeometry? = null,
+        boundsProvider: (() -> RectF)? = null,
     ) {
-        path.fillType = fillType(style["fill-rule"])
+        val desiredFill = fillType(style["fill-rule"])
+        if (path.fillType != desiredFill) path.fillType = desiredFill
         val canvas = drawing.canvas
         val rendering = when {
             shape != null -> style["shape-rendering"]
             textRun != null -> style["text-rendering"]
             else -> null
         }
-        val paint = Paint(when (rendering) {
-            "crispedges", "optimizespeed" -> Paint.FILTER_BITMAP_FLAG
-            else -> Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG
-        })
-        val linear = drawing.target != null && style["color-interpolation"].equals("linearRGB", ignoreCase = true)
-        fun fill() {
-            if (configurePaint(paint, style["fill"] ?: "black", style, "fill-opacity", bounds, drawing, elementOpacity)) {
-                paint.style = Paint.Style.FILL
-                val region = if (linear && textRun != null) paintedTextRunBounds(textRun, drawing.viewport) else bounds
-                paintInto(drawing, linear, region) { target ->
-                    if (!path.isEmpty) target.canvas.drawPath(path, paint)
-                    textRun?.drawPositionedGlyphs(target.canvas, paint)
-                    textRun?.drawColorGlyphs(target.canvas, paint.alpha)
-                }
-            }
-        }
-        fun stroke() {
-            val width = strokeWidth(style, drawing.viewport)
-            if (width <= 0 || !configurePaint(paint, style["stroke"], style, "stroke-opacity", bounds, drawing, elementOpacity)) return
-            configureStrokeGeometry(paint, style, width)
-            val unscaled = style["vector-effect"] == "non-scaling-stroke"
-            val authorLength = if (shape == null) null else style.authorPathLength()
-            val dashPath = if (unscaled && authorLength != null && authorLength > 0.0 && !path.isEmpty) {
-                strokeHostMatrix(drawing)?.let { host ->
-                    val inverse = Matrix()
-                    if (!host.invert(inverse)) null else {
-                        val toHost = Matrix().also(canvas::getMatrix).apply { postConcat(inverse) }
-                        Path().also { path.transform(toHost, it) }
+        val antiAlias = rendering != "crispedges" && rendering != "optimizespeed"
+        val linear = drawing.target != null && style.isLinearColorInterpolation
+        var cachedBounds: RectF? = initialBounds
+        fun lazyBounds(): RectF = cachedBounds ?: (boundsProvider?.invoke() ?: path.svgBounds()).also { cachedBounds = it }
+
+        withScratchPaint(antiAlias) { paint ->
+            fun fill() {
+                val fillValue = style["fill"] ?: "black"
+                if (fillValue == "none") return
+                if (configurePaint(paint, fillValue, style, "fill-opacity", ::lazyBounds, drawing, elementOpacity)) {
+                    paint.style = Paint.Style.FILL
+                    val region = if (linear) {
+                        if (textRun != null) paintedTextRunBounds(textRun, drawing.viewport) else lazyBounds()
+                    } else null
+                    paintInto(drawing, linear, region) { target ->
+                        if (!path.isEmpty) target.canvas.drawPath(path, paint)
+                        textRun?.drawPositionedGlyphs(target.canvas, paint)
+                        textRun?.drawColorGlyphs(target.canvas, paint.alpha)
                     }
-                } ?: path
-            } else path
-            val dash = if (style["stroke-dasharray"] == "none") null else svgStrokeDash(
-                style, drawing.viewport, fontSize(style), dashPath, authorLength,
-            )
-            val geometry = shape?.stroke
-            if (geometry != null && geometry.needsOutline(dash)) {
-                val transform = Matrix().also(canvas::getMatrix)
-                val inverse = if (unscaled) {
-                    val host = strokeHostMatrix(drawing) ?: return
-                    val toHost = Matrix()
-                    if (!host.invert(toHost)) return
-                    transform.postConcat(toHost)
-                    Matrix().also { if (!transform.invert(it)) return }
-                } else null
-                val outline = geometry.outline(paint, style["stroke-linejoin"], dash, transform, unscaled)
-                budget.remaining -= outline.expansionCost
-                require(budget.remaining >= 0) { "SVG stroke expansion exceeds limits" }
-                if (inverse != null) outline.path.transform(inverse)
-                paint.style = Paint.Style.FILL
-                paintInto(drawing, linear, if (linear) outline.path.svgBounds() else null) { it.canvas.drawPath(outline.path, paint) }
-                return
-            }
-            if (dash != null) {
-                if (dash.infiniteGap) return
-                paint.pathEffect = DashPathEffect(dash.intervals, dash.phase)
-            }
-            val strokeBounds = when {
-                !linear || unscaled -> null
-                textRun != null -> paintedTextRunBounds(textRun, drawing.viewport)
-                else -> RectF().also { path.computeStrokeBounds(paint, it) }
-            }
-            paintInto(drawing, linear, strokeBounds) { target ->
-                if (!path.isEmpty) {
-                    if (unscaled) strokeHostMatrix(target)?.let { drawUnscaledStroke(target.canvas, path, paint, it) }
-                    else target.canvas.drawPath(path, paint)
                 }
-                textRun?.drawPositionedGlyphs(target.canvas, paint)
             }
-            paint.pathEffect = null
-        }
-        for (phase in svgPaintOrder(style["paint-order"] ?: "normal") ?: SvgPaintPhase.entries) {
-            when (phase) {
-                SvgPaintPhase.Fill -> fill()
-                SvgPaintPhase.Stroke -> stroke()
-                SvgPaintPhase.Markers -> if (shape != null) drawMarkers(drawing, shape, style)
+            fun stroke() {
+                val strokeValue = style["stroke"]
+                if (strokeValue == null || strokeValue == "none") return
+                val width = strokeWidth(style, drawing.viewport)
+                if (width <= 0 || !configurePaint(paint, strokeValue, style, "stroke-opacity", ::lazyBounds, drawing, elementOpacity)) return
+                configureStrokeGeometry(paint, style, width)
+                val unscaled = style["vector-effect"] == "non-scaling-stroke"
+                val authorLength = if (shape == null) null else style.authorPathLength()
+                val dashPath = if (unscaled && authorLength != null && authorLength > 0.0 && !path.isEmpty) {
+                    strokeHostMatrix(drawing)?.let { host ->
+                        val inverse = Matrix()
+                        if (!host.invert(inverse)) null else {
+                            val toHost = Matrix().also(canvas::getMatrix).apply { postConcat(inverse) }
+                            Path().also { path.transform(toHost, it) }
+                        }
+                    } ?: path
+                } else path
+                val dash = if (style["stroke-dasharray"] == "none") null else svgStrokeDash(
+                    style, drawing.viewport, fontSize(style), dashPath, authorLength,
+                )
+                val geometry = shape?.stroke
+                if (geometry != null && geometry.needsOutline(dash)) {
+                    val transform = Matrix().also(canvas::getMatrix)
+                    val inverse = if (unscaled) {
+                        val host = strokeHostMatrix(drawing) ?: return
+                        val toHost = Matrix()
+                        if (!host.invert(toHost)) return
+                        transform.postConcat(toHost)
+                        Matrix().also { if (!transform.invert(it)) return }
+                    } else null
+                    val outline = geometry.outline(paint, style["stroke-linejoin"], dash, transform, unscaled)
+                    budget.remaining -= outline.expansionCost
+                    require(budget.remaining >= 0) { "SVG stroke expansion exceeds limits" }
+                    if (inverse != null) outline.path.transform(inverse)
+                    paint.style = Paint.Style.FILL
+                    paintInto(drawing, linear, if (linear) outline.path.svgBounds() else null) { it.canvas.drawPath(outline.path, paint) }
+                    return
+                }
+                if (dash != null) {
+                    if (dash.infiniteGap) return
+                    paint.pathEffect = DashPathEffect(dash.intervals, dash.phase)
+                }
+                val strokeBounds = when {
+                    !linear || unscaled -> null
+                    textRun != null -> paintedTextRunBounds(textRun, drawing.viewport)
+                    else -> RectF().also { path.computeStrokeBounds(paint, it) }
+                }
+                paintInto(drawing, linear, strokeBounds) { target ->
+                    if (!path.isEmpty) {
+                        if (unscaled) strokeHostMatrix(target)?.let { drawUnscaledStroke(target.canvas, path, paint, it) }
+                        else target.canvas.drawPath(path, paint)
+                    }
+                    textRun?.drawPositionedGlyphs(target.canvas, paint)
+                }
+                paint.pathEffect = null
+            }
+            val paintOrder = style["paint-order"]
+            val phases = if (paintOrder == null || paintOrder == "normal") SvgPaintPhase.entries
+            else svgPaintOrder(paintOrder) ?: SvgPaintPhase.entries
+            for (phase in phases) {
+                when (phase) {
+                    SvgPaintPhase.Fill -> fill()
+                    SvgPaintPhase.Stroke -> stroke()
+                    SvgPaintPhase.Markers -> if (shape != null && style.hasMarkers) drawMarkers(drawing, shape, style)
+                }
             }
         }
     }
@@ -2067,7 +2147,7 @@ private class SvgRenderer(
         value: String?,
         style: SvgStyle,
         alphaProperty: String,
-        bounds: RectF,
+        bounds: () -> RectF,
         drawing: SvgDrawing,
         elementOpacity: Float,
     ): Boolean {
@@ -2097,14 +2177,14 @@ private class SvgRenderer(
         val paintDrawing = source?.drawing ?: drawing
         val shader = when (server?.name) {
             "linearGradient", "radialGradient" -> svgGradient(
-                server, source?.bounds ?: bounds, paintDrawing.viewport, ::uri,
+                server, source?.bounds ?: bounds(), paintDrawing.viewport, ::uri,
                 { node, parent, shadow -> stylesFor(node).resolve(node, parent, template = shadow) }, ::styleColor,
                 attrOf = ::nodeAttr,
             )
             // A referenced pattern is outside the marker or use subtree. Its tile
             // must not capture that subtree's context in the shared pattern cache.
             "pattern" -> withContextPaint(null) {
-                pattern(server, source?.bounds ?: bounds, paintDrawing, source?.toDevice)
+                pattern(server, source?.bounds ?: bounds(), paintDrawing, source?.toDevice)
             }
             else -> null
         }
@@ -2736,7 +2816,7 @@ private class SvgRenderer(
                         paintFor = { stroke ->
                             val property = if (stroke) "stroke" else "fill"
                             val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                            if (configurePaint(paint, style[property], style, "$property-opacity", bounds, drawing, 1f)) {
+                            if (configurePaint(paint, style[property], style, "$property-opacity", { bounds }, drawing, 1f)) {
                                 val input = surface(region, source.bitmap.width, source.bitmap.height)
                                 try {
                                     val path = Path().apply {
@@ -2757,18 +2837,23 @@ private class SvgRenderer(
                     source.canvas.getMatrix(sourceMatrix)
                     applyMask(result, sourceMatrix, mask, bounds, drawing.viewport, style)
                 }
-                val compositePaint = if (alpha < 1f || blend != null) {
+                val ownedCompositePaint = if (alpha < 1f || blend != null) {
                     Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
                         this.alpha = (alpha * 255).roundToInt()
                         blendMode = blend
                     }
-                } else bitmapPaint
+                } else null
+                val compositePaint = ownedCompositePaint ?: bitmapPaint
                 val canvas = drawing.canvas
-                if (deviceRegion == null) {
-                    canvas.drawBitmap(result, null, region, compositePaint)
-                } else canvas.saved {
-                    canvas.setMatrix(null)
-                    canvas.drawBitmap(result, deviceRegion.left, deviceRegion.top, compositePaint)
+                try {
+                    if (deviceRegion == null) {
+                        canvas.drawBitmap(result, null, region, compositePaint)
+                    } else canvas.saved {
+                        canvas.setMatrix(null)
+                        canvas.drawBitmap(result, deviceRegion.left, deviceRegion.top, compositePaint)
+                    }
+                } finally {
+                    ownedCompositePaint?.close()
                 }
             } finally {
                 if (result !== source.bitmap) result.recycle()
@@ -3423,6 +3508,7 @@ private class SvgRenderer(
     }
 
     private val parsedViewBoxes by lazy { HashMap<String, RectF?>() }
+    private val simpleTransformCache = HashMap<String, Matrix>()
 
     private fun readViewBox(value: String?): RectF? {
         if (value == null) return null
@@ -3508,11 +3594,13 @@ private class SvgRenderer(
             viewport = viewport,
             shapeResolver = if (style.hasActiveMotionPath()) { url -> resolveOffsetPathReference(url, style, viewport) } else null,
             xmlTransform = nodeAttr(node, "transform"),
+            simpleTransformCache = simpleTransformCache,
             bounds = bounds,
         )
         val smilSupplemental = smilSample.supplementalTransform(node)
         val smilMotion = smilSample.motionMatrix(node)
-        var combined = base
+        val needsMutate = smilMotion != null || smilSupplemental != null || node.name == "use"
+        var combined = if (base != null && needsMutate) Matrix(base) else base
         if (smilMotion != null) {
             combined = (combined ?: Matrix()).apply { preConcat(smilMotion) }
         }
@@ -3606,10 +3694,17 @@ private class SvgRenderer(
         if (!clip.isEmpty) {
             val opacity = (alpha * 255).roundToInt()
             if (blend == null) canvas.saveLayerAlpha(null, opacity)
-            else canvas.saveLayer(null, Paint().apply {
-                this.alpha = opacity
-                blendMode = blend
-            })
+            else {
+                val paint = Paint().apply {
+                    this.alpha = opacity
+                    blendMode = blend
+                }
+                try {
+                    canvas.saveLayer(null, paint)
+                } finally {
+                    paint.close()
+                }
+            }
         }
         return count
     }

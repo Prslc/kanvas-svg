@@ -629,6 +629,7 @@ public class ParsedSvgDocument internal constructor(
      */
     public fun clearCache() {
         displayListCache.clear()
+        document.clearCaches()
     }
 
     private inline fun <T> withScopedResources(
