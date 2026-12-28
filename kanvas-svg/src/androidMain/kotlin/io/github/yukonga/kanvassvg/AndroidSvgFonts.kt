@@ -10,6 +10,23 @@ import android.os.Build
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
+
+private const val MAX_ANDROID_TYPEFACE_CACHE = 64
+private const val MAX_ANDROID_NAMED_TYPEFACE_CACHE = 128
+
+private data class SystemTypefaceChoiceKey(
+    val family: String?,
+    val quoted: Boolean,
+    val weight: Int,
+    val italic: Boolean,
+    val synthesizeWeight: Boolean,
+    val synthesizeStyle: Boolean,
+)
+
+private val systemTypefaceChoiceCache = ConcurrentHashMap<SystemTypefaceChoiceKey, AndroidTypefaceChoice>()
+private val namedTypefaceCache = ConcurrentHashMap<String, Any>()
+private val MISSING_TYPEFACE = Any()
 
 internal class AndroidTypefaceChoice(
     val typeface: Typeface,
@@ -104,13 +121,22 @@ internal fun textTypeface(
         return it.select(weight, italic, synthesizeWeight, synthesizeStyle)
     }
     val name = candidate.name.lowercase(Locale.ROOT)
+    val key = SystemTypefaceChoiceKey(name, candidate.quoted, weight, italic, synthesizeWeight, synthesizeStyle)
+    systemTypefaceChoiceCache[key]?.let { return it }
     val system = if (candidate.quoted) namedTypeface(name) else when (name) {
         "sans-serif", "system-ui" -> Typeface.SANS_SERIF
         "serif" -> Typeface.SERIF
         "monospace" -> Typeface.MONOSPACE
         else -> namedTypeface(name)
     }
-    return system?.let { selectSystemTypeface(it, weight, italic, synthesizeWeight, synthesizeStyle) }
+    return system?.let { base ->
+        selectSystemTypeface(base, weight, italic, synthesizeWeight, synthesizeStyle).also { choice ->
+            if (systemTypefaceChoiceCache.size >= MAX_ANDROID_TYPEFACE_CACHE) {
+                systemTypefaceChoiceCache.clear()
+            }
+            systemTypefaceChoiceCache.putIfAbsent(key, choice)
+        }
+    }
 }
 
 private fun selectSystemTypeface(
@@ -120,6 +146,14 @@ private fun selectSystemTypeface(
     synthesizeWeight: Boolean,
     synthesizeStyle: Boolean,
 ): AndroidTypefaceChoice {
+    val defaultKey = when {
+        base === Typeface.DEFAULT -> SystemTypefaceChoiceKey(null, false, weight, italic, synthesizeWeight, synthesizeStyle)
+        base === Typeface.SANS_SERIF -> SystemTypefaceChoiceKey("sans-serif", false, weight, italic, synthesizeWeight, synthesizeStyle)
+        else -> null
+    }
+    if (defaultKey != null) {
+        systemTypefaceChoiceCache[defaultKey]?.let { return it }
+    }
     var tf = Typeface.create(base, weight, italic)
     var axes: Set<String>? = null
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
@@ -147,7 +181,14 @@ private fun selectSystemTypeface(
             }
         }
     }
-    return AndroidTypefaceChoice(tf, axes)
+    val choice = AndroidTypefaceChoice(tf, axes)
+    if (defaultKey != null) {
+        if (systemTypefaceChoiceCache.size >= MAX_ANDROID_TYPEFACE_CACHE) {
+            systemTypefaceChoiceCache.clear()
+        }
+        systemTypefaceChoiceCache.putIfAbsent(defaultKey, choice)
+    }
+    return choice
 }
 
 internal actual fun svgHasFontFamily(family: String): Boolean = namedTypeface(family.lowercase(Locale.ROOT)) != null
@@ -155,9 +196,15 @@ internal actual fun svgHasFontFamily(family: String): Boolean = namedTypeface(fa
 private val defaultSansAliasNames = setOf("sans-serif", "roboto")
 
 private fun namedTypeface(name: String): Typeface? {
+    namedTypefaceCache[name]?.let { return it as? Typeface }
     val typeface = Typeface.create(name, Typeface.NORMAL)
-    if (typeface != Typeface.DEFAULT) return typeface
-    return if (name in defaultSansAliasNames) Typeface.SANS_SERIF else null
+    val resolved = if (typeface != Typeface.DEFAULT) typeface
+    else if (name in defaultSansAliasNames) Typeface.SANS_SERIF else null
+    if (namedTypefaceCache.size >= MAX_ANDROID_NAMED_TYPEFACE_CACHE) {
+        namedTypefaceCache.clear()
+    }
+    namedTypefaceCache.putIfAbsent(name, resolved ?: MISSING_TYPEFACE)
+    return resolved
 }
 
 private fun ByteBuffer.u16(offset: Int): Int =

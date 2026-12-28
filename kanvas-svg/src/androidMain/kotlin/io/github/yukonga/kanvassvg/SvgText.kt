@@ -25,6 +25,12 @@ import io.github.yukonga.kanvassvg.graphics.RectF as SvgRectF
 import java.nio.ByteBuffer
 import java.text.Bidi
 import java.util.Locale
+import java.util.WeakHashMap
+
+private const val MAX_ANDROID_FONT_METADATA_CACHE = 128
+private val androidFontMetadataLock = Any()
+private val androidColorFontCache = WeakHashMap<Font, Boolean>()
+private val androidCentralBaselineRatioCache = WeakHashMap<Font, Float>()
 
 private class AndroidTextRun(
     override val path: SvgPath,
@@ -278,15 +284,32 @@ private inline fun Font.forEachTable(visit: (ByteBuffer, Int) -> Unit) {
 }
 
 private fun isColorFont(font: Font): Boolean {
+    synchronized(androidFontMetadataLock) {
+        androidColorFontCache[font]?.let { return it }
+    }
+    var colored = false
     font.forEachTable { data, entry ->
         when (data.getInt(entry)) {
-            0x43424454, 0x73626978, 0x434f4c52, 0x53564720 -> return true // CBDT, sbix, COLR, SVG
+            0x43424454, 0x73626978, 0x434f4c52, 0x53564720 -> {
+                colored = true
+                return@forEachTable
+            }
         }
     }
-    return false
+    synchronized(androidFontMetadataLock) {
+        if (androidColorFontCache.size >= MAX_ANDROID_FONT_METADATA_CACHE) androidColorFontCache.clear()
+        androidColorFontCache[font] = colored
+    }
+    return colored
 }
 
 private fun Font.typographicCentralBaseline(size: Float): Float? {
+    val cachedRatio = synchronized(androidFontMetadataLock) {
+        androidCentralBaselineRatioCache[this]
+    }
+    if (cachedRatio != null) {
+        return if (cachedRatio.isNaN()) null else cachedRatio * size
+    }
     var units = 0
     var ascent = 0
     var descent = 0
@@ -303,7 +326,12 @@ private fun Font.typographicCentralBaseline(size: Float): Float? {
             descent = data.getShort(offset + 70).toInt()
         }
     }
-    return svgTypographicCenter(ascent, descent, units, size)
+    val unitRatio = svgTypographicCenter(ascent, descent, units, 1f)
+    synchronized(androidFontMetadataLock) {
+        if (androidCentralBaselineRatioCache.size >= MAX_ANDROID_FONT_METADATA_CACHE) androidCentralBaselineRatioCache.clear()
+        androidCentralBaselineRatioCache[this] = unitRatio ?: Float.NaN
+    }
+    return unitRatio?.let { it * size }
 }
 
 internal actual fun svgText(
