@@ -13,6 +13,7 @@ import coil3.decode.Decoder
 import coil3.fetch.SourceFetchResult
 import coil3.request.Options
 import coil3.request.maxBitmapSize
+import coil3.size.isOriginal
 import coil3.util.component1
 import coil3.util.component2
 import io.github.yukonga.kanvassvg.ParsedSvgDocument
@@ -61,21 +62,26 @@ public class KanvasSvgDecoder private constructor(
             it.readByteArray()
         }
         val parsed = parseSvgDocumentResult(bytes, factory.parseOptions)
-        if (probeGzip && parsed is SvgResult.Failure && parsed.reason == SvgFailureReason.InvalidInput) return null
+        if (probeGzip && parsed is SvgResult.Failure &&
+            (parsed.reason == SvgFailureReason.InvalidInput || parsed.reason == SvgFailureReason.InputLimitExceeded)
+        ) return null
         val document = parsed.getOrThrow()
         val render = options.svgRenderOptions(factory.renderOptions)
-        val layout = document.measureLayoutSizeResult(render).getOrThrow()
+        val layout = document.measurePreciseLayoutSizeResult(render).getOrThrow()
         val width = layout.width
         val height = layout.height
         val (dstWidth, dstHeight) = DecodeUtils.computeDstSize(
-            width, height, options.size, options.scale, options.maxBitmapSize,
+            width.roundToInt(), height.roundToInt(), options.size, options.scale, options.maxBitmapSize,
         )
         val scale = DecodeUtils.computeSizeMultiplier(
-            width, height, dstWidth, dstHeight, options.scale, options.maxBitmapSize,
+            width, height,
+            if (options.size.isOriginal) width else dstWidth.toFloat(),
+            if (options.size.isOriginal) height else dstHeight.toFloat(),
+            options.scale, options.maxBitmapSize,
         )
         val image = if (factory.renderToBitmap) {
             val rasterOptions = render.newBuilder().apply {
-                maxRasterScale = minOf(maxRasterScale, scale.toFloat())
+                maxRasterScale = minOf(maxRasterScale, scale)
             }.build()
             document.renderResult(rasterOptions).getOrThrow().bitmap.coilBitmap().asImage()
         } else {
@@ -98,10 +104,23 @@ private fun BufferedSource.hasSvgTag(limit: Int): Boolean {
     if (!request(1) || buffer[0].toInt() !in xmlStartBytes) return false
     request(end)
     val header = peek().use { it.readUtf8(minOf(end, buffer.size)) }.removePrefix("\uFEFF").trimStart()
-    if (!header.startsWith('<')) return false
-    val root = svgRoot.find(header) ?: return false
-    // An XML declaration, comment or doctype may precede the root.
-    return root.range.first == 0 || header.startsWith("<?") || header.startsWith("<!")
+    var offset = 0
+    while (offset < header.length) {
+        val terminator = when {
+            header.startsWith("<?", offset) -> "?>"
+            header.startsWith("<!--", offset) -> "-->"
+            header.startsWith("<!DOCTYPE", offset) -> {
+                // Internal subsets may contain markup. Only inspect the declared root name.
+                return svgRoot.matchesAt("<" + header.substring(offset + 9).trimStart(), 0)
+            }
+            else -> return svgRoot.matchesAt(header, offset)
+        }
+        val close = header.indexOf(terminator, offset + 2)
+        if (close < 0) return false
+        offset = close + terminator.length
+        while (offset < header.length && header[offset].isWhitespace()) offset++
+    }
+    return false
 }
 
 private class VectorImage(

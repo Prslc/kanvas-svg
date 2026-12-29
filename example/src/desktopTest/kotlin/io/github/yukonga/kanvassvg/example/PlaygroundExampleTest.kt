@@ -1,5 +1,10 @@
 package io.github.yukonga.kanvassvg.example
 
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.geometry.Offset
@@ -12,6 +17,8 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import io.github.yukonga.kanvassvg.example.ui.screen.CoilPreview
+import io.github.yukonga.kanvassvg.example.ui.screen.CoilPreviewMetrics
 import io.github.yukonga.kanvassvg.example.ui.screen.OptionsScreen
 import io.github.yukonga.kanvassvg.example.ui.theme.AppColorMode
 import io.github.yukonga.kanvassvg.example.ui.theme.PageBackdropBox
@@ -328,6 +335,47 @@ class PlaygroundExampleTest {
         assertNotNull(broken.failure)
         assertTrue(broken.isDynamicDocument)
         assertEquals(RenderMode.GpuDirect, broken.renderMode)
+    }
+
+    @OptIn(ExperimentalComposeUiApi::class)
+    @Test
+    fun coilPreviewSwitchesModeAndStylesForTheSameSource() {
+        val bytes = """<svg width="40" height="20"><rect width="40" height="20"/></svg>""".encodeToByteArray()
+        val session = PlaygroundRenderSession()
+        fun preview(mode: RenderMode, color: String): Pair<CoilPreviewInput, CoilPreviewMetrics> {
+            val config = PlaygroundRenderConfig(renderMode = mode, additionalCss = "rect { fill: $color }")
+            val snapshot = session.render(bytes, config)
+            assertNull(snapshot.raster)
+            return assertNotNull(snapshot.coilInput) to CoilPreviewMetrics()
+        }
+        val state = mutableStateOf(preview(RenderMode.CoilBitmap, "red"))
+        val scene = ImageComposeScene(width = 120, height = 60, density = Density(1f)) {
+            val (input, metrics) = state.value
+            CoilPreview(input, metrics, ContentScale.Fit, Modifier.fillMaxSize())
+        }
+        try {
+            var t = 0L
+            fun checkFrame(output: String, color: Int) {
+                val metrics = state.value.second
+                repeat(200) {
+                    t += 16_000_000L
+                    val frame = scene.render(t)
+                    assertNull(metrics.failure)
+                    if (metrics.firstDrawMs != null) {
+                        assertEquals(output, metrics.output)
+                        assertEquals(color, readAllPixels(frame.toComposeImageBitmap())[30 * 120 + 60])
+                        return
+                    }
+                    Thread.sleep(10)
+                }
+                error("Coil preview did not draw")
+            }
+            checkFrame("80 × 40", 0xffff0000.toInt())
+            state.value = preview(RenderMode.CoilVector, "blue")
+            checkFrame("120 × 60", 0xff0000ff.toInt())
+        } finally {
+            scene.close()
+        }
     }
 
     @OptIn(ExperimentalComposeUiApi::class)

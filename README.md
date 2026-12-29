@@ -89,6 +89,10 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - Call `kanvasSvg` after setting any custom memory cache key. Overrides for `currentColor`, `darkMode` and `cssVariables` participate in the key. CSS variables merge with factory defaults.
 - The decoder accepts `image/svg+xml`, detects SVG tags in the first KiB, and probes gzip data for SVGZ. Supply a Coil network fetcher separately for URLs.
 
+In the example app, open **Preview → Loader → Coil 3** on a static sample. Switch **Mode** between **Vector** and **Bitmap** to compare the same source at the same zoom. The metrics show the returned image dimensions, request time through `AsyncImage` success, and CPU time for the first draw. The playground separately parses the source to inspect metadata and detect dynamic content. Animated and interactive documents stay in GPU Direct mode.
+
+Use `measurePreciseLayoutSizeResult()` when computing a scale from fractional CSS dimensions. `measureLayoutSizeResult()` continues to return rounded integers.
+
 ### Declarative animation & pointer interaction
 
 ```kotlin

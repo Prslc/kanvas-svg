@@ -334,7 +334,7 @@ private fun RenderingCard(
 ) {
     OptionsCard(bottomPadding = bottomPadding) {
         AnimatedVisibility(
-            visible = renderMode == RenderMode.Raster,
+            visible = renderMode.isBitmap,
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically(),
         ) {
@@ -349,7 +349,7 @@ private fun RenderingCard(
         }
         GlassDropdownPreference(
             title = "Max Raster Side",
-            summary = if (renderMode == RenderMode.GpuDirect) {
+            summary = if (!renderMode.isBitmap) {
                 "Offscreen effect surface limit"
             } else {
                 "Maximum bitmap width or height"

@@ -48,6 +48,8 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             implementation(project(":kanvas-svg"))
+            implementation(project(":kanvas-svg-coil3"))
+            implementation(libs.coil.compose.core)
             implementation(libs.compose.runtime)
             implementation(libs.compose.foundation)
             implementation(libs.compose.ui)

@@ -165,6 +165,7 @@ internal fun PreviewScreen(
     val scrollBehavior = MiuixScrollBehavior()
     val backdrop = rememberBlurBackdrop()
     var showSampleSheet by rememberSaveable { mutableStateOf(false) }
+    val coilMetrics = remember(snapshot, config.zoomMode) { CoilPreviewMetrics() }
     var directDrawMs by remember(snapshot) { mutableDoubleStateOf(0.0) }
     var directDrawReplayed by remember(snapshot) { mutableStateOf(false) }
     var directDrawFailure by remember(snapshot) { mutableStateOf<SvgResult.Failure?>(null) }
@@ -224,6 +225,7 @@ internal fun PreviewScreen(
                             modifier = Modifier.padding(bottom = 12.dp),
                             startContent = {
                                 SvgHeroStageSection(
+                                    coilMetrics = coilMetrics,
                                     sampleKey = activeSampleKey,
                                     snapshot = snapshot,
                                     isRendering = isRendering,
@@ -261,6 +263,7 @@ internal fun PreviewScreen(
                                     insideMargin = TwoColumnEndTitleMargin,
                                 )
                                 RenderStatusCard(
+                                    coilMetrics = coilMetrics,
                                     snapshot = snapshot,
                                     inputModeLabel = config.inputMode.name,
                                     renderModeLabel = (snapshot?.renderMode ?: config.renderMode).label,
@@ -284,6 +287,7 @@ internal fun PreviewScreen(
                 } else {
                     item(key = "hero_stage") {
                         SvgHeroStageSection(
+                            coilMetrics = coilMetrics,
                             sampleKey = activeSampleKey,
                             snapshot = snapshot,
                             isRendering = isRendering,
@@ -329,6 +333,7 @@ internal fun PreviewScreen(
 
                     item(key = "status_hero") {
                         RenderStatusCard(
+                            coilMetrics = coilMetrics,
                             snapshot = snapshot,
                             inputModeLabel = config.inputMode.name,
                             renderModeLabel = (snapshot?.renderMode ?: config.renderMode).label,
@@ -509,6 +514,7 @@ private fun SvgHeroStageSection(
     previewBackground: PreviewBackground,
     zoomMode: ZoomMode,
     stageHeight: Dp,
+    coilMetrics: CoilPreviewMetrics,
     directDrawFailure: SvgResult.Failure?,
     onDirectDrawMetrics: (Double, Boolean, SvgResult.Failure?) -> Unit,
     onRenderModeChange: (RenderMode) -> Unit,
@@ -517,7 +523,7 @@ private fun SvgHeroStageSection(
     bottomPadding: Dp,
     modifier: Modifier = Modifier,
 ) {
-    val renderModeLabels = remember { RenderMode.entries.map { it.label } }
+    val modes = remember(renderMode.usesCoil) { RenderMode.entries.filter { it.usesCoil == renderMode.usesCoil } }
     val backgroundLabels = remember { PreviewBackground.entries.map { it.label } }
     val zoomLabels = remember { ZoomMode.entries.map { it.label } }
     val stageBorderColor = MiuixTheme.colorScheme.outline.copy(alpha = 0.25f)
@@ -535,9 +541,9 @@ private fun SvgHeroStageSection(
         )
     }
     val stageBounds = remember(doc) { StageSvgBounds() }
-    val effectiveFailure = snapshot?.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
+    val effectiveFailure = snapshot?.failure ?: coilMetrics.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
     val hasContent = snapshot != null && effectiveFailure == null && (
-        (snapshot.renderMode == RenderMode.Raster && snapshot.raster != null) ||
+        snapshot.coilInput != null || snapshot.raster != null ||
             (snapshot.renderMode == RenderMode.GpuDirect && doc != null && renderOptions != null)
         )
     val currentHasContent by rememberUpdatedState(hasContent)
@@ -817,7 +823,7 @@ private fun SvgHeroStageSection(
                     }
                 }
 
-                raster != null -> {
+                raster != null || snapshot?.coilInput != null -> {
                     val scaleFactor = when (zoomMode) {
                         ZoomMode.Fit -> null
                         ZoomMode.Actual100 -> 1f
@@ -829,27 +835,24 @@ private fun SvgHeroStageSection(
                         scaleX = interactiveScale
                         scaleY = interactiveScale
                     }
-                    if (scaleFactor == null) {
-                        Image(
-                            bitmap = raster.bitmap,
-                            contentDescription = "Rendered SVG preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .fillMaxSize()
-                                .padding(16.dp)
-                                .then(transformModifier),
+                    val contentScale = if (scaleFactor == null) ContentScale.Fit else ContentScale.FillBounds
+                    val imageModifier = if (scaleFactor == null) {
+                        Modifier.fillMaxSize().padding(16.dp)
+                    } else {
+                        Modifier.requiredSize(
+                            width = (checkNotNull(snapshot.layoutWidth) * scaleFactor).dp,
+                            height = (checkNotNull(snapshot.layoutHeight) * scaleFactor).dp,
                         )
+                    }.then(transformModifier)
+                    val input = snapshot.coilInput
+                    if (input != null) {
+                        CoilPreview(input, coilMetrics, contentScale, imageModifier)
                     } else {
                         Image(
-                            bitmap = raster.bitmap,
+                            bitmap = checkNotNull(raster).bitmap,
                             contentDescription = "Rendered SVG preview",
-                            contentScale = ContentScale.FillBounds,
-                            modifier = Modifier
-                                .requiredSize(
-                                    width = (raster.width * scaleFactor).dp,
-                                    height = (raster.height * scaleFactor).dp,
-                                )
-                                .then(transformModifier),
+                            contentScale = contentScale,
+                            modifier = imageModifier,
                         )
                     }
                 }
@@ -863,7 +866,7 @@ private fun SvgHeroStageSection(
                 }
             }
 
-            if (isRendering) {
+            if (isRendering || (snapshot?.coilInput != null && effectiveFailure == null && coilMetrics.requestMs == null)) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
@@ -918,10 +921,16 @@ private fun SvgHeroStageSection(
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (!isDynamic) {
                     StageControlRow(
+                        label = "Loader",
+                        options = listOf("KanvasSVG", "Coil 3"),
+                        selectedIndex = if (renderMode.usesCoil) 1 else 0,
+                        onSelect = { onRenderModeChange(renderMode.withLoader(it == 1)) },
+                    )
+                    StageControlRow(
                         label = "Mode",
-                        options = renderModeLabels,
-                        selectedIndex = renderMode.ordinal,
-                        onSelect = { onRenderModeChange(RenderMode.entries[it]) },
+                        options = if (renderMode.usesCoil) listOf("Vector", "Bitmap") else modes.map { it.label },
+                        selectedIndex = modes.indexOf(renderMode),
+                        onSelect = { onRenderModeChange(modes[it]) },
                     )
                 }
                 StageControlRow(
@@ -1287,10 +1296,11 @@ private fun RenderStatusCard(
     renderModeLabel: String,
     directDrawMs: Double,
     directDrawReplayed: Boolean,
+    coilMetrics: CoilPreviewMetrics,
     directDrawFailure: SvgResult.Failure?,
     modifier: Modifier = Modifier,
 ) {
-    val failure = snapshot?.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
+    val failure = snapshot?.failure ?: coilMetrics.failure ?: if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawFailure else null
     val effectiveRenderMs = if (snapshot?.renderMode == RenderMode.GpuDirect) directDrawMs else (snapshot?.renderDurationMs ?: 0.0)
     val targetContainer = if (failure != null) {
         PlaygroundStatusColors.errorContainer()
@@ -1352,6 +1362,15 @@ private fun RenderStatusCard(
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+
+            snapshot?.coilInput != null -> {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InfoRow("Coil 3", renderModeLabel.removePrefix("Coil "))
+                    InfoRow("Output", coilMetrics.output ?: "Loading…")
+                    InfoRow("Request", coilMetrics.requestMs?.let(::formatDurationMs) ?: "—")
+                    InfoRow("First draw (CPU)", coilMetrics.firstDrawMs?.let(::formatDurationMs) ?: "—")
+                }
             }
 
             snapshot != null -> {

@@ -77,17 +77,70 @@ class KanvasSvgDecoderTest {
     }
 
     @Test
+    fun fractionalLayoutRespectsPerAxisBitmapLimit() = runTest {
+        val bytes = """<svg width="10.4" height="20"><rect width="10" height="20"/></svg>""".encodeToByteArray()
+        val extras = ImageRequest.Builder(context).maxBitmapSize(Size(20, 100)).build().extras
+        val options = Options(context, Size(100, 100), Scale.FILL, extras = extras)
+        for (bitmap in listOf(true, false)) {
+            val image = checkNotNull(decode(bytes, KanvasSvgDecoder.Factory(bitmap), options)).image
+            assertEquals(20, image.width)
+            assertEquals(38, image.height)
+        }
+    }
+
+    @Test
+    fun largeLayoutsAndRequestsStayBounded() = runTest {
+        val huge = """<svg width="1000000" height="1000000"/>""".encodeToByteArray()
+        val error = assertFailsWith<SvgException> { decode(huge) }
+        assertEquals(SvgFailureReason.RenderLimitExceeded, error.reason)
+        val options = Options(context, Size(Int.MAX_VALUE, Int.MAX_VALUE))
+        assertEquals(80, decode(options = options)?.image?.width)
+    }
+
+    private fun gzip(value: String) = ByteArrayOutputStream().apply {
+        GZIPOutputStream(this).use { it.write(value.encodeToByteArray()) }
+    }.toByteArray()
+
+    @Test
     fun detectsAndDelegatesWithoutConsuming() = runTest {
-        fun gzip(value: String) = ByteArrayOutputStream().apply {
-            GZIPOutputStream(this).use { it.write(value.encodeToByteArray()) }
-        }.toByteArray()
         assertNull(decode("PNG".encodeToByteArray()))
         assertNull(decode("<svgdata/>".encodeToByteArray()))
         assertNull(decode("<html><svg/></html>".encodeToByteArray()))
+        assertNull(decode("<?xml version='1.0'?><html><svg/></html>".encodeToByteArray()))
+        assertNull(decode("<!-- <svg/> --><html/>".encodeToByteArray()))
         assertNull(decode(gzip("unrelated data")))
+        assertEquals(40, decode("\uFEFF<?xml version='1.0'?><!--icon-->$svg".encodeToByteArray())?.image?.width)
         assertEquals(40, decode(gzip(svg))?.image?.width)
         assertEquals(40, decode("  <!--icon-->$svg".encodeToByteArray())?.image?.width)
         assertEquals(40, decode((" ".repeat(1100) + svg).encodeToByteArray(), mime = "IMAGE/SVG+XML; charset=utf-8")?.image?.width)
+    }
+
+    @Test
+    fun enforcesEncodedAndInflatedLimits() = runTest {
+        val bytes = svg.encodeToByteArray()
+        val limited = KanvasSvgDecoder.Factory(parseOptions = SvgParseOptions { maxBytes = bytes.size })
+        assertEquals(40, decode(bytes, limited)?.image?.width)
+        val compressed = gzip(" ".repeat(4096))
+        val small = KanvasSvgDecoder.Factory(parseOptions = SvgParseOptions { maxBytes = 128 })
+        assertNull(decode(compressed, small))
+        val svgz = gzip(svg.replace("</svg>", " ".repeat(4096) + "</svg>"))
+        assertTrue(svgz.size < 128)
+        val error = assertFailsWith<SvgException> { decode(svgz, small, mime = "image/svg+xml") }
+        assertEquals(SvgFailureReason.InputLimitExceeded, error.reason)
+    }
+
+    @Test
+    fun vectorTargetsAreIndependentAndRedrawAfterSourceClose() = runTest {
+        val vector = KanvasSvgDecoder.Factory(renderToBitmap = false)
+        val options = Options(context, Size(1, Dimension.Undefined))
+        val tiny = checkNotNull(decode(decoder = vector, options = options)).image
+        assertEquals(1, tiny.width)
+        assertEquals(1, tiny.height)
+        val first = checkNotNull(decode(decoder = vector)).image
+        val second = checkNotNull(decode(decoder = vector)).image
+        assertFalse(first.shareable)
+        assertTrue(first !== second)
+        repeat(2) { assertEquals(0xff000000.toInt(), first.toBitmap().pixel(5, 5)) }
     }
 
     @Test

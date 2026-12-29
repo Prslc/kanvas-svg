@@ -9,6 +9,7 @@ import io.github.yukonga.kanvassvg.SvgRect
 import io.github.yukonga.kanvassvg.SvgRenderOptions
 import io.github.yukonga.kanvassvg.SvgResult
 import io.github.yukonga.kanvassvg.SvgSize
+import io.github.yukonga.kanvassvg.coil3.KanvasSvgDecoder
 import io.github.yukonga.kanvassvg.parseSvgDocumentResult
 import kotlin.time.DurationUnit
 import kotlin.time.TimeSource
@@ -16,6 +17,16 @@ import kotlin.time.TimeSource
 internal enum class RenderMode(val label: String) {
     GpuDirect("GPU Direct"),
     Raster("Raster"),
+    CoilVector("Coil Vector"),
+    CoilBitmap("Coil Bitmap");
+
+    val usesCoil get() = this == CoilVector || this == CoilBitmap
+    val isBitmap get() = this == Raster || this == CoilBitmap
+
+    fun withLoader(coil: Boolean): RenderMode = when {
+        coil -> if (isBitmap) CoilBitmap else CoilVector
+        else -> if (isBitmap) Raster else GpuDirect
+    }
 }
 
 internal enum class PreviewBackground(val label: String) {
@@ -89,6 +100,11 @@ internal fun parseViewportInput(widthText: String, heightText: String): Viewport
     return ViewportParseResult.Valid(SvgSize(w, h))
 }
 
+internal class CoilPreviewInput(
+    val bytes: ByteArray,
+    val decoder: KanvasSvgDecoder.Factory,
+)
+
 internal class PlaygroundRenderSnapshot(
     val renderMode: RenderMode,
     val sourceBytesCount: Int,
@@ -104,6 +120,7 @@ internal class PlaygroundRenderSnapshot(
     val parseDurationMs: Double,
     val renderDurationMs: Double,
     val reusedParsedDocument: Boolean,
+    val coilInput: CoilPreviewInput? = null,
     val preserveDynamicLock: Boolean = false,
 ) {
     val isDynamicDocument: Boolean
@@ -219,7 +236,7 @@ internal class PlaygroundRenderSession {
             styleSheetLoader = exampleStyleSheetLoader
         }
 
-        if (effectiveRenderMode == RenderMode.GpuDirect) {
+        if (effectiveRenderMode != RenderMode.Raster) {
             val measured = document.measureLayoutSizeResult(renderOptions)
             return when (measured) {
                 is SvgResult.Failure -> PlaygroundRenderSnapshot(
@@ -249,6 +266,9 @@ internal class PlaygroundRenderSession {
                     renderOptions = renderOptions,
                     layoutWidth = measured.value.width,
                     layoutHeight = measured.value.height,
+                    coilInput = if (effectiveRenderMode.usesCoil) {
+                        CoilPreviewInput(bytes, KanvasSvgDecoder.Factory(effectiveRenderMode.isBitmap, parseOptions, renderOptions))
+                    } else null,
                     raster = null,
                     failure = null,
                     parseDurationMs = parseDurationMs,

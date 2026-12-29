@@ -89,6 +89,10 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - 自定义内存缓存键时，在设置键之后调用 `kanvasSvg`。请求覆盖的 `currentColor`、`darkMode` 和 `cssVariables` 都会计入缓存键。CSS 变量会与工厂默认值合并。
 - 解码器接受 `image/svg+xml`，也会在前 1 KiB 内探测 SVG 标签，并尝试将 gzip 数据解析为 SVGZ。加载网络地址需另行配置 Coil 网络组件。
 
+在示例应用中打开静态样例，选择 **Preview → Loader → Coil 3**，在 **Mode** 中切换 **Vector** 和 **Bitmap**，即可对比同一素材在相同缩放下的效果。指标包括返回图像的尺寸、到 `AsyncImage` 加载成功为止的请求耗时，以及首次绘制的 CPU 耗时。示例应用会单独解析源文件以读取元数据并识别动态内容。动画和交互文档仍使用 GPU Direct。
+
+按含小数的 CSS 尺寸计算缩放比例时，可使用 `measurePreciseLayoutSizeResult()`。`measureLayoutSizeResult()` 仍返回取整后的尺寸。
+
 ### 声明式动画与指针交互
 
 ```kotlin

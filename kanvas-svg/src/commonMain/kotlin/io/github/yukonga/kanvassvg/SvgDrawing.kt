@@ -292,11 +292,11 @@ internal fun measureSvgLayoutSizeResult(
     sampleTimeMillis: Long = 0L,
     cssVariables: Map<String, String> = emptyMap(),
     interaction: SvgInteractionState? = null,
-): SvgResult<SvgSize> = withMeasuredRenderer(
+): SvgResult<Size> = withMeasuredRenderer(
     document, maxBytes, maxSide, rasterSide, input, fragment, documentViewport, imageResolver,
     darkMode, fonts, styleSheetLoader, additionalCss, defaultFontFamily, defaultColor, renderDpi,
     viewBoxOverride, preserveAspectRatioOverride, targetId, softwareFiltering, sampleTimeMillis, cssVariables, interaction,
-) { _, _, width, height -> SvgSize(width.roundToInt(), height.roundToInt()) }
+) { _, _, width, height -> Size(width, height) }
 
 internal fun measureSvgElementBoundsResult(
     document: SvgDocument,
