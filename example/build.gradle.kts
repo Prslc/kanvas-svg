@@ -78,5 +78,10 @@ kotlin {
 compose.desktop {
     application {
         mainClass = "io.github.yukonga.kanvassvg.example.MainKt"
+        nativeDistributions {
+            linux { iconFile.set(project.file("icons/kanvas.png")) }
+            windows { iconFile.set(project.file("icons/kanvas.ico")) }
+            macOS { iconFile.set(project.file("icons/kanvas.icns")) }
+        }
     }
 }

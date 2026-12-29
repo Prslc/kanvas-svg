@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 1254 1254">
+  <title>KanvasSVG</title>
+  <defs>
+    <linearGradient id="porcelain" x1="0" y1="0" x2="1" y2="1">
+      <stop stop-color="#fdfcfe"/>
+      <stop offset=".5" stop-color="#f0f2fd"/>
+      <stop offset="1" stop-color="#e9e6fc"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2=".45" y2="1">
+      <stop stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#dce1f6"/>
+    </linearGradient>
+    <radialGradient id="blueLight">
+      <stop stop-color="#69b7fc" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#69b7fc" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="violetLight">
+      <stop stop-color="#896afe" stop-opacity=".42"/>
+      <stop offset="1" stop-color="#896afe" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="roseLight">
+      <stop stop-color="#f583d7" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#f583d7" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="azure" gradientUnits="userSpaceOnUse" x1="488" y1="324" x2="140" y2="610">
+      <stop stop-color="#45d9fd"/>
+      <stop offset=".22" stop-color="#34bdfc"/>
+      <stop offset=".46" stop-color="#2da4fc"/>
+      <stop offset=".78" stop-color="#2281fa"/>
+      <stop offset="1" stop-color="#245cf8"/>
+    </linearGradient>
+    <linearGradient id="edge" gradientUnits="userSpaceOnUse" x1="373" y1="0" x2="489" y2="0">
+      <stop stop-color="#42e3ff" stop-opacity="0"/>
+      <stop offset=".83" stop-color="#42e3ff" stop-opacity=".16"/>
+      <stop offset="1" stop-color="#b8faff" stop-opacity=".28"/>
+    </linearGradient>
+    <linearGradient id="rose" gradientUnits="userSpaceOnUse" x1="562" y1="664" x2="876" y2="947">
+      <stop stop-color="#804ade"/>
+      <stop offset=".23" stop-color="#b96bdd"/>
+      <stop offset=".48" stop-color="#d26fd5"/>
+      <stop offset=".78" stop-color="#e36bca"/>
+      <stop offset="1" stop-color="#ee6cbd"/>
+    </linearGradient>
+    <linearGradient id="iris" gradientUnits="userSpaceOnUse" x1="653" y1="374" x2="816" y2="493">
+      <stop stop-color="#73a6fb"/>
+      <stop offset=".3" stop-color="#8295fa"/>
+      <stop offset=".62" stop-color="#a280fa"/>
+      <stop offset="1" stop-color="#9361fa"/>
+    </linearGradient>
+    <linearGradient id="join" gradientUnits="userSpaceOnUse" x1="384" y1="573" x2="498" y2="751">
+      <stop stop-color="#77abfc"/>
+      <stop offset=".55" stop-color="#8871f2"/>
+      <stop offset="1" stop-color="#9f64ef"/>
+    </linearGradient>
+    <linearGradient id="glint" gradientUnits="userSpaceOnUse" x1="0" y1="268" x2="0" y2="450">
+      <stop stop-color="#ffffff" stop-opacity=".6"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <path id="tile" fill="url(#porcelain)" stroke="url(#rim)" stroke-width="4"
+        d="M445 60 H809 C921 60 978 60 1040 91 C1095 119 1135 159 1163 214 C1194 276 1194 333 1194 445 V809 C1194 921 1194 978 1163 1040 C1135 1095 1095 1135 1040 1163 C978 1194 921 1194 809 1194 H445 C333 1194 276 1194 214 1163 C159 1135 119 1095 91 1040 C60 978 60 921 60 809 V445 C60 333 60 276 91 214 C119 159 159 119 214 91 C276 60 333 60 445 60Z"/>
+  <g id="reflections">
+    <ellipse cx="407" cy="696" rx="195" ry="422" fill="url(#blueLight)"/>
+    <ellipse cx="402" cy="960" rx="145" ry="129" fill="url(#blueLight)"/>
+    <ellipse cx="709" cy="502" rx="351" ry="145" transform="rotate(-40 709 502)" fill="url(#violetLight)"/>
+    <ellipse cx="873" cy="417" rx="151" ry="141" fill="url(#violetLight)"/>
+    <ellipse cx="519" cy="733" rx="166" ry="118" fill="url(#violetLight)"/>
+    <ellipse cx="738" cy="849" rx="313" ry="144" transform="rotate(37 738 849)" fill="url(#roseLight)"/>
+    <ellipse cx="844" cy="951" rx="150" ry="141" fill="url(#roseLight)"/>
+  </g>
+
+  <g id="mark">
+    <path id="stem" fill="url(#azure)" d="M314 358 A87.5 87.5 0 0 1 489 358 V903 A87.5 87.5 0 0 1 314 903Z"/>
+    <path fill="url(#edge)" d="M314 358 A87.5 87.5 0 0 1 489 358 V903 A87.5 87.5 0 0 1 314 903Z"/>
+    <path fill="url(#glint)" d="M318 421 V359 C318 294 392 247 453 293 C394 257 323 295 323 359 V421Z"/>
+    <path id="lower" fill="url(#rose)" d="M418 615 C588 570 797 696 911 849 C981 944 869 1045 777 962 C741 930 713 866 625 798 C568 754 519 737 459 739Z"/>
+    <path id="upper" fill="url(#iris)" d="M426 591 C619 561 576 389 796 302 C819 293 831 267 879 267 A93.5 93.5 0 1 1 861 452 C783 438 723 574 640 639 C590 680 474 752 402 739 C331 727 324 606 426 591Z"/>
+    <path fill="url(#join)" fill-opacity=".91" d="M426 591 Q461 586 489 574 C499 610 566 607 640 639 C590 680 474 752 402 739 C331 727 324 606 426 591Z"/>
+    <path fill="url(#glint)" d="M611 459 C670 379 710 339 797 304 C822 294 841 257 905 275 C848 265 827 296 800 308 C716 342 673 383 611 459Z"/>
+    <path fill="#ffffff" fill-opacity=".48" d="M351 663 C354 625 378 599 426 593 Q464 587 489 574 C439 611 371 580 351 663Z"/>
+    <path id="anchors" fill="#fdfcfe" d="M383 666 a34.5 34.5 0 1 0 69 0 a34.5 34.5 0 1 0 -69 0Z M842 359.5 a38 38 0 1 0 76 0 a38 38 0 1 0 -76 0Z"/>
+  </g>
+</svg>

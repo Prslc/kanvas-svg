@@ -1,9 +1,12 @@
 package io.github.yukonga.kanvassvg.example
 
+import androidx.compose.runtime.remember
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import io.github.yukonga.kanvassvg.SvgPainter
+import io.github.yukonga.kanvassvg.parseSvgDocumentResult
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.File
@@ -13,6 +16,11 @@ fun main() = application {
     Window(
         onCloseRequest = ::exitApplication,
         title = "KanvasSVG Playground",
+        icon = remember {
+            val loader = Thread.currentThread().contextClassLoader
+            val bytes = checkNotNull(loader.getResourceAsStream("kanvas.svg")).use { it.readBytes() }
+            SvgPainter(parseSvgDocumentResult(bytes).getOrThrow())
+        },
         state = rememberWindowState(width = 1280.dp, height = 820.dp),
     ) {
         KanvasSvgExampleAppInternal(
