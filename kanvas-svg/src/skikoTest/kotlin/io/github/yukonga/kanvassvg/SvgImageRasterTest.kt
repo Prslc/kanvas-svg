@@ -4678,25 +4678,40 @@ class SvgImageRasterTest {
         }
     }
 
+    // The em center is one third of the font size above the alphabetic baseline.
+    private fun linePixels(content: String) = render("""
+        <defs><font horiz-adv-x="12" vert-adv-y="12" vert-origin-x="6" vert-origin-y="10">
+            <font-face font-family="LineFixture" units-per-em="12" ascent="10" descent="2"/>
+            <glyph unicode="A" d="M0 0H4V10H0Z"/>
+            <glyph unicode="B" d="M0 0H8V10H0Z"/>
+        </font></defs>
+        <g font-family="LineFixture">$content</g>
+    """).bitmap.toPixelMap()
+
     @Test
     fun preservedNewlineResolvesUnitlessLineHeightAgainstSpanFontSize() = svgRasterTest {
-        val actual = render("""
-            <text x="2" y="5" font-size="12" style="white-space: pre"><tspan font-size="6" style="line-height: 1">A&#10;B</tspan></text>
-        """).bitmap.toPixelMap()
-        val expected = render("""
+        // The 6px inline (5 above, 1 below) contains the parent's zero-height strut at +4.
+        val actual = linePixels("""
+            <text x="2" y="5" font-size="12" style="white-space: pre; line-height: 0"><tspan font-size="6" style="line-height: 1">A&#10;B</tspan></text>
+        """)
+        val expected = linePixels("""
             <text x="2" y="5" font-size="6">A<tspan x="2" y="11">B</tspan></text>
-        """).bitmap.toPixelMap()
+        """)
+        assertEquals(Color.Black, actual[5, 10])
         for (x in 0 until 40) for (y in 0 until 16) assertEquals(expected[x, y], actual[x, y])
     }
 
     @Test
     fun inheritedPercentageLineHeightUsesTheDeclaringFontSize() = svgRasterTest {
-        val actual = render("""
+        // Both line heights are 6px. The 12px root supplies 7px above the baseline,
+        // while the 6px child supplies 1px below it: the baselines are 8px apart.
+        val actual = linePixels("""
             <text x="2" y="5" font-size="12" style="white-space: pre; line-height: 50%"><tspan font-size="6">A&#10;B</tspan></text>
-        """).bitmap.toPixelMap()
-        val expected = render("""
-            <text x="2" y="5" font-size="6">A<tspan x="2" y="11">B</tspan></text>
-        """).bitmap.toPixelMap()
+        """)
+        val expected = linePixels("""
+            <text x="2" y="5" font-size="6">A<tspan x="2" y="13">B</tspan></text>
+        """)
+        assertEquals(Color.Black, actual[5, 12])
         for (x in 0 until 40) for (y in 0 until 16) assertEquals(expected[x, y], actual[x, y])
     }
 
@@ -4704,21 +4719,23 @@ class SvgImageRasterTest {
     fun computedLineHeightControlsHorizontalAndVerticalLineAdvancement() = svgRasterTest {
         for (mode in listOf("horizontal-tb", "vertical-lr")) {
             val vertical = mode == "vertical-lr"
-            val position = if (vertical) "x='12' y='1'" else "x='2' y='5'"
-            for ((declarations, advance) in listOf(
-                "line-height: calc(3 / 2)" to 9,
-                "line-height: min(50%, .75em)" to 6,
-                "line-height: 8px; line-height: calc(1 + 1px)" to 8,
-                "line-height: 8px; line-height: max(-2, -1)" to 0,
+            val position = if (vertical) "x='12' y='1'" else "x='2' y='3'"
+            // Unitless 1.5 gives a 13.5px root strut enclosing the 9px inline. For
+            // equal lengths, horizontal centers differ by 1px even at zero height.
+            for ((declarations, horizontalStep, verticalStep) in listOf(
+                Triple("line-height: calc(3 / 2)", 13.5f, 13.5f),
+                Triple("line-height: min(50%, .75em)", 5.5f, 4.5f),
+                Triple("line-height: 8px; line-height: calc(1 + 1px)", 9f, 8f),
+                Triple("line-height: 8px; line-height: max(-2, -1)", 1f, 0f),
             )) {
-                val actual = render("""
-                    <text $position font-size="12" style="writing-mode:$mode; text-orientation:upright; white-space:pre; $declarations"><tspan font-size="6">A&#10;B</tspan></text>
-                """).bitmap.toPixelMap()
-                val xPositions = if (vertical) "12 ${12 + advance}" else "2 2"
-                val yPositions = if (vertical) "1 1" else "5 ${5 + advance}"
-                val expected = render("""
+                val actual = linePixels("""
+                    <text $position font-size="9" style="writing-mode:$mode; text-orientation:upright; white-space:pre; $declarations"><tspan font-size="6">A&#10;B</tspan></text>
+                """)
+                val xPositions = if (vertical) "12 ${12 + verticalStep}" else "2 2"
+                val yPositions = if (vertical) "1 1" else "3 ${3 + horizontalStep}"
+                val expected = linePixels("""
                     <text x="$xPositions" y="$yPositions" font-size="6" style="writing-mode:$mode; text-orientation:upright">AB</text>
-                """).bitmap.toPixelMap()
+                """)
                 for (y in 0 until 16) for (x in 0 until 40) {
                     assertEquals(expected[x, y], actual[x, y], "$mode, $declarations, ($x,$y)")
                 }

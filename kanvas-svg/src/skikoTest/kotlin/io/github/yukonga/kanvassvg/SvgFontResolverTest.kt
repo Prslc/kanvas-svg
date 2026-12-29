@@ -11,6 +11,77 @@ import kotlin.test.assertTrue
 
 class SvgFontResolverTest {
     @Test
+    fun longInheritedFamilyListRendersTheFirstAndLastSpans() = svgRasterTest {
+        val square = Base64.decode(squarePeriodFont)
+        val families = "Squares" + ",a".repeat(30_000)
+        val spans = "<tspan>.</tspan>".repeat(1_999) + """<tspan x="22" fill="red">.</tspan>"""
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="24">
+                <text font-family="$families" font-size="16" x="2" y="20">$spans</text>
+            </svg>
+        """.trimIndent()))
+        val pixels = doc.renderResult(SvgRenderOptions {
+            maxRasterScale = 1f
+            fontResolver = SvgFontResolver { family, _, _ -> square.takeIf { family == "Squares" } }
+        }).getOrThrow().bitmap.toPixelMap()
+        assertEquals(Color.Black, pixels[10, 12])
+        assertEquals(Color.Red, pixels[30, 12])
+    }
+
+    @Test
+    fun inheritedMissingFamiliesBeforeThePrimaryAreNotRetriedForEachSpan() = svgRasterTest {
+        val square = Base64.decode(squarePeriodFont)
+        val missing = "Uninstalled" + "x".repeat(32_768)
+        val spans = "<tspan>.</tspan>".repeat(47) + """<tspan x="22" fill="red">.</tspan>"""
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="24">
+                <text font-family="Absent,$missing,Parts,Squares" font-size="16" x="2" y="20">$spans</text>
+            </svg>
+        """.trimIndent()))
+        val pixels = doc.renderResult(SvgRenderOptions {
+            maxRasterScale = 1f
+            fontResolver = SvgFontResolver { name, _, _ ->
+                when (name) {
+                    "Parts" -> partsFont
+                    "Squares" -> square
+                    else -> null
+                }
+            }
+        }).getOrThrow().bitmap.toPixelMap()
+        assertEquals(Color.Black, pixels[10, 12])
+        assertEquals(Color.Red, pixels[30, 12])
+    }
+
+    @Test
+    fun failedFontSearchIsBoundedAcrossScopesButNotAcrossRenders() = svgRasterTest {
+        val square = Base64.decode(squarePeriodFont)
+        val missing = "Uninstalled" + "x".repeat(32_768)
+        val spans = "<tspan>.</tspan>".repeat(48)
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="24">
+                <text font-family="Lead,$missing,Last" font-size="16" x="2" y="20">$spans</text>
+            </svg>
+        """.trimIndent()))
+        fun render(lead: ByteArray) = doc.renderResult(SvgRenderOptions {
+            maxRasterScale = 1f
+            fontResolver = SvgFontResolver { name, _, _ ->
+                when (name) {
+                    "Lead" -> lead
+                    "Last" -> square
+                    else -> null
+                }
+            }
+        })
+        // The initial face lacks the period. Each scope must search the family list,
+        // including the long unsuccessful name, before it can select the final face.
+        val failure = assertNotNull(render(partsFont).failureOrNull())
+        assertEquals(SvgFailureReason.RenderLimitExceeded, failure.reason)
+        val pixels = render(square).getOrThrow().bitmap.toPixelMap()
+        assertEquals(Color.Black, pixels[10, 12])
+        assertEquals(Color.Black, pixels[26, 12])
+    }
+
+    @Test
     fun resolvesFontNamesForShapingAndConditionalRenderingWithinEachRender() = svgRasterTest {
         val font = Base64.decode(squarePeriodFont)
         val svg = """
@@ -146,6 +217,33 @@ class SvgFontResolverTest {
     }
 
     @Test
+    fun sidewaysWrappedAndPreformattedColumnsMatchRotatedLines() = svgRasterTest {
+        val font = Base64.decode(squarePeriodFont)
+        fun pixels(body: String) = assertNotNull(parseSvgDocument("""
+            <svg width="80" height="112" font-family="Squares" font-size="16" style="line-height:20px">$body</svg>
+        """.trimIndent())).renderResult(SvgRenderOptions {
+            maxRasterScale = 1f
+            fontResolver = SvgFontResolver { _, _, _ -> font }
+        }).getOrThrow().bitmap.toPixelMap()
+        val stretched = pixels("""
+            <text x="60" y="8" writing-mode="vertical-lr" textLength="24" lengthAdjust="spacingAndGlyphs">...</text>
+        """)
+        assertEquals(Color.Black, stretched[58, 28])
+        assertEquals(Color.Transparent, stretched[58, 34])
+        assertEquals(Color.Transparent, stretched[52, 28])
+        val rotated = pixels("""
+            <text transform="translate(80 0) rotate(90)"><tspan x="8" y="24.8">...</tspan><tspan x="8" y="44.8">...</tspan></text>
+        """)
+        for (layout in listOf("inline-size:54px;line-break:anywhere", "white-space:pre-line")) {
+            val value = if (layout.startsWith("inline")) "......" else "...&#10;..."
+            val actual = pixels("""<text x="60" y="8" writing-mode="vertical-rl" style="$layout">$value</text>""")
+            assertEquals(Color.Black, actual[58, 15])
+            assertEquals(Color.Black, actual[38, 15])
+            for (y in 0 until 112) for (x in 0 until 80) assertEquals(rotated[x, y], actual[x, y], "$layout ($x,$y)")
+        }
+    }
+
+    @Test
     fun uprightFallbackGlyphUsesItsOwnFontCenter() = svgRasterTest {
         val text = """
             <svg width="24" height="24">
@@ -254,7 +352,7 @@ private val squarePeriodWoff = """
 """.filterNot(Char::isWhitespace)
 
 // Original TrueType fixture. Its only visible glyph maps a period to a square extending above the baseline.
-private val squarePeriodFont = """
+internal val squarePeriodFont = """
     AAEAAAAKAIAAAwAgT1MvMkUORbIAAAEoAAAAYGNtYXAADACBAAABkAAAADRnbHlmJAOi+wAAAcwAAAAaaGVhZGL+Q84AAACs
     AAAANmhoZWEHCgOfAAAA5AAAACRobXR4BGUAAAAAAYgAAAAGbG9jYQANAAAAAAHEAAAABm1heHAABAAGAAABCAAAACBuYW1l
     Dj8kzgAAAegAAADScG9zdAADAAAAAAK8AAAAIAABAAAAAQAA2dvxG18PPPUAAwPoAAAAAAAAAAAAAAAAAAAAAAB9AAADawLu

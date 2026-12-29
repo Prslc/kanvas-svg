@@ -1,6 +1,8 @@
 package io.github.yukonga.kanvassvg
 
 import io.github.yukonga.kanvassvg.graphics.Canvas
+import io.github.yukonga.kanvassvg.graphics.Color
+import io.github.yukonga.kanvassvg.graphics.Matrix
 import io.github.yukonga.kanvassvg.graphics.Paint
 import io.github.yukonga.kanvassvg.graphics.Path
 import io.github.yukonga.kanvassvg.graphics.RectF
@@ -68,13 +70,17 @@ private fun textPositionList(value: String?, relative: Float, fontSize: Float, v
 
 private fun Char.isTextPositionSpace(): Boolean = this == ' ' || this == '\t' || this == '\r' || this == '\n'
 
-internal class SvgTextOpacityGroup(val alpha: Float, val linear: Boolean)
+internal class SvgTextOpacityGroup(val alpha: Float, val linear: Boolean, val fillOnly: Boolean = false)
 
 internal interface SvgTextRun {
     val path: Path
     val style: SvgStyle
     val opacityGroups: List<SvgTextOpacityGroup>
+    val owner: SvgNode?
+    val chunkIndex: Int get() = -1
     val textClip: SvgTextClip? get() = null
+    val characterCells: SvgTextCells? get() = null
+    val cellBounds: RectF? get() = characterCells?.bounds()
     val fontGraphics: SvgFontGraphics? get() = null
     val colorGlyphBounds: RectF?
     val positionedGlyphBounds: RectF?
@@ -84,7 +90,290 @@ internal interface SvgTextRun {
     fun close() = Unit
 }
 
+// Markup splits shaping and hit targets, not the anchored chunk. Where adjacent
+// owners share a solid fill and have no stroke, isolate its alpha once using the
+// same layer machinery as element opacity. Keep each owner's cells and style.
+internal fun groupSvgChunkFills(runs: MutableList<SvgTextRun>) {
+    var start = 0
+    while (start < runs.lastIndex) {
+        val first = runs[start]
+        val style = first.style
+        if (first.chunkIndex < 0 || first.chunkIndex != runs[start + 1].chunkIndex || style["stroke"] != "none") {
+            start++
+            continue
+        }
+        var end = start + 1
+        while (end < runs.size) {
+            val run = runs[end]
+            val other = run.style
+            if (run.chunkIndex != first.chunkIndex || run.opacityGroups != first.opacityGroups || other["stroke"] != "none" ||
+                other["fill"] != style["fill"] || other["fill-opacity"] != style["fill-opacity"] || other["color"] != style["color"] ||
+                other.isLinearColorInterpolation != style.isLinearColorInterpolation
+            ) break
+            end++
+        }
+        if (end > start + 1) {
+            val color = svgStyleColor(style, "fill")
+            if (color != null) {
+                val alpha = Color.alpha(color) * svgLength(style["fill-opacity"], 1f, 1f).coerceIn(0f, 1f) / 255f
+                if (alpha > 0f && alpha < 1f) {
+                    val groups = first.opacityGroups + SvgTextOpacityGroup(alpha, style.isLinearColorInterpolation, fillOnly = true)
+                    for (index in start until end) {
+                        val run = runs[index]
+                        runs[index] = object : SvgTextRun by run { override val opacityGroups = groups }
+                    }
+                }
+            }
+        }
+        start = end
+    }
+}
+
+// SVG 2 §11.9: a chunk is filled once. Native rasterizers can composite glyphs
+// separately even in one shaped run. Apply the resolved fill alpha to their union
+// with any outlines, not once per glyph. Keep path-only and opaque fills direct.
+internal inline fun SvgTextRun.drawFill(canvas: Canvas, paint: Paint, layer: (Float, RectF?) -> Int) {
+    val alpha = paint.alpha
+    val positioned = positionedGlyphBounds
+    val colored = colorGlyphBounds
+    val grouped = opacityGroups.lastOrNull()?.fillOnly == true
+    val save = if (!grouped && alpha < 255 && (positioned != null || colored != null)) {
+        val ink = when {
+            !path.isEmpty -> path.svgBounds().also { bounds ->
+                positioned?.let(bounds::union)
+                colored?.let(bounds::union)
+            }
+            positioned != null && colored != null -> RectF(positioned).apply { union(colored) }
+            else -> positioned ?: colored
+        }
+        layer(alpha / 255f, ink)
+    } else -1
+    try {
+        if (grouped || save >= 0) paint.alpha = 255
+        if (!path.isEmpty) canvas.drawPath(path, paint)
+        if (positioned != null) drawPositionedGlyphs(canvas, paint)
+        if (colored != null) drawColorGlyphs(canvas, paint.alpha)
+    } finally {
+        if (grouped || save >= 0) paint.alpha = alpha
+        if (save >= 0) canvas.restoreToCount(save)
+    }
+}
+
+// SVG 2 §15.6: decorations have no character cells. Test the text's own overflow clip
+// here, after the caller has mapped the point back into the text element's user space.
+internal fun SvgTextRun.containsCharacter(x: Float, y: Float): Boolean =
+    characterCells?.contains(x, y) == true && textClip?.contains(x, y) != false
+
+/**
+ * The cells of a contiguous shaped span share edges, so a single quad represents their
+ * union. Absolute positions, tracking, line breaks and rotations create separate quads.
+ * Store an origin and two edge vectors, not the enclosing axis-aligned rectangle.
+ */
+internal class SvgTextCells(val pointerBox: SvgTextPointerBox?) {
+    private var data = FloatArray(6)
+    private var size = 0
+    private var cachedBounds: RectF? = null
+
+    var hasArea = false
+        private set
+
+    constructor(pointerBox: SvgTextPointerBox?, x: Float, baseline: Float, width: Float, em: Float, center: Float) : this(pointerBox) {
+        hasArea = width != 0f && em != 0f
+        data[0] = x
+        data[1] = baseline - center - em * .5f
+        data[2] = width
+        data[5] = em
+        size = 6
+    }
+
+    fun add(
+        matrix: FloatArray, width: Float, em: Float, upright: Boolean, glyphWidth: Float, center: Float,
+        document: SvgFontRun?, tab: Boolean,
+    ) {
+        if (document != null) {
+            for (placement in document.placements) {
+                val glyph = placement.glyph
+                val font = glyph.font
+                val scale = placement.scale
+                if (upright) {
+                    val x = placement.x + glyph.verticalX * scale
+                    val y = placement.y - glyph.verticalY * scale
+                    quad(matrix, x - font.units * scale * .5f, y, font.units * scale, if (tab) width else glyph.verticalAdvance * scale)
+                } else {
+                    val x = placement.x + font.horizontalX * scale
+                    val y = placement.y - (font.horizontalY + font.ascent) * scale
+                    quad(matrix, x, y, if (tab) width else glyph.horizontalAdvance * scale, (font.ascent + font.descent) * scale)
+                }
+            }
+        } else if (upright) {
+            quad(matrix, (glyphWidth - em) * .5f, -center - width * .5f, em, width)
+        } else {
+            // Native line metrics can include extra leading. The em is centered on
+            // the font's central baseline, independent of the line box height.
+            quad(matrix, 0f, -center - em * .5f, width, em)
+        }
+    }
+
+    private fun quad(m: FloatArray, x: Float, y: Float, width: Float, height: Float) {
+        // A zero advance is still geometry (possibly a rotated segment), but has no pointer area.
+        if (width != 0f && height != 0f) hasArea = true
+        cachedBounds = null
+        if (size == data.size) data = data.copyOf(size * 2)
+        data[size++] = m[0] * x + m[1] * y + m[2]
+        data[size++] = m[3] * x + m[4] * y + m[5]
+        data[size++] = m[0] * width
+        data[size++] = m[3] * width
+        data[size++] = m[1] * height
+        data[size++] = m[4] * height
+    }
+
+    // SVG 2 §8.10: bound the full transformed cells, including advances with no ink.
+    // The extrema in each axis are the sums of the two independent edge extrema.
+    fun bounds(): RectF? {
+        if (size == 0) return null
+        cachedBounds?.let { return it }
+        var left = Float.POSITIVE_INFINITY
+        var top = Float.POSITIVE_INFINITY
+        var right = Float.NEGATIVE_INFINITY
+        var bottom = Float.NEGATIVE_INFINITY
+        var index = 0
+        while (index < size) {
+            val x = data[index++]
+            val y = data[index++]
+            val ax = data[index++]
+            val ay = data[index++]
+            val bx = data[index++]
+            val by = data[index++]
+            left = minOf(left, x + minOf(0f, ax) + minOf(0f, bx))
+            top = minOf(top, y + minOf(0f, ay) + minOf(0f, by))
+            right = maxOf(right, x + maxOf(0f, ax) + maxOf(0f, bx))
+            bottom = maxOf(bottom, y + maxOf(0f, ay) + maxOf(0f, by))
+        }
+        return RectF(left, top, right, bottom).also { cachedBounds = it }
+    }
+
+    // Transform the actual corners, not the enclosing rectangle. A second rotation
+    // or skew can otherwise enlarge the reference box, even for a single glyph.
+    fun mappedBounds(toSpace: Matrix, emit: (RectF) -> Unit) {
+        mappedCells(toSpace, null, links = false, emit = emit)
+    }
+
+    // Keep disconnected cells separate for links. Adjacent cells sharing a complete
+    // edge can be represented by one rectangle without filling a tracking gap.
+    fun linkBounds(toSpace: Matrix?, clip: SvgTextClip?, emit: (RectF) -> Unit) {
+        if (!hasArea) return
+        val region = RectF()
+        mappedCells(toSpace, clip, links = true) { cell ->
+            if (region.top == cell.top && region.bottom == cell.bottom && region.left <= cell.right && cell.left <= region.right ||
+                region.left == cell.left && region.right == cell.right && region.top <= cell.bottom && cell.top <= region.bottom
+            ) region.union(cell) else {
+                if (!region.isEmpty) emit(region)
+                region.set(cell.left, cell.top, cell.right, cell.bottom)
+            }
+        }
+        if (!region.isEmpty) emit(region)
+    }
+
+    private fun mappedCells(toSpace: Matrix?, clip: SvgTextClip?, links: Boolean, emit: (RectF) -> Unit) {
+        val points = if (clip == null) FloatArray(8) else null
+        val cell = RectF()
+        var index = 0
+        while (index < size) {
+            val x = data[index++]
+            val y = data[index++]
+            val ax = data[index++]
+            val ay = data[index++]
+            val bx = data[index++]
+            val by = data[index++]
+            if (links && ax * by == ay * bx) continue
+            if (points == null) {
+                // Overflow clips only attach to wrapped, non-path text. Individual
+                // rotations are ignored there; cells follow the inline/block axes.
+                cell.set(x + minOf(0f, ax) + minOf(0f, bx), y + minOf(0f, ay) + minOf(0f, by),
+                    x + maxOf(0f, ax) + maxOf(0f, bx), y + maxOf(0f, ay) + maxOf(0f, by))
+                if (clip?.intersect(cell) != true) continue
+                toSpace?.mapRect(cell)
+                emit(cell)
+                continue
+            }
+            points[0] = x
+            points[1] = y
+            points[2] = x + ax
+            points[3] = y + ay
+            points[4] = x + bx
+            points[5] = y + by
+            points[6] = x + ax + bx
+            points[7] = y + ay + by
+            toSpace?.mapPoints(points)
+            cell.set(
+                minOf(minOf(points[0], points[2]), minOf(points[4], points[6])), minOf(minOf(points[1], points[3]), minOf(points[5], points[7])),
+                maxOf(maxOf(points[0], points[2]), maxOf(points[4], points[6])), maxOf(maxOf(points[1], points[3]), maxOf(points[5], points[7])),
+            )
+            emit(cell)
+        }
+    }
+
+    fun contains(x: Float, y: Float): Boolean {
+        var index = 0
+        while (index < size) {
+            val dx = x - data[index++]
+            val dy = y - data[index++]
+            val ax = data[index++]
+            val ay = data[index++]
+            val bx = data[index++]
+            val by = data[index++]
+            val determinant = ax * by - ay * bx
+            if (determinant == 0f) continue
+            val u = (dx * by - dy * bx) / determinant
+            if (u < 0f || u > 1f) continue
+            val v = (ax * dy - ay * dx) / determinant
+            if (v >= 0f && v <= 1f) return true
+        }
+        return false
+    }
+}
+
+// RectF.union discards degenerate rectangles; the receiver here already has geometry.
+internal fun RectF.includeTextBounds(other: RectF) = set(
+    minOf(left, other.left), minOf(top, other.top), maxOf(right, other.right), maxOf(bottom, other.bottom),
+)
+
+// One bounding-box target per element, shared by all its chunks and descendants.
+internal class SvgTextPointerBox(val owner: SvgNode, val parent: SvgTextPointerBox?) {
+    private var first: SvgTextCells? = null
+    private var hasArea = false
+    val bounds = RectF()
+    var clip: SvgTextClip? = null
+        private set
+
+    fun include(cells: SvgTextCells, overflow: SvgTextClip?) {
+        val cell = cells.bounds() ?: return
+        if (first == null) {
+            first = cells
+            clip = overflow
+            bounds.set(cell.left, cell.top, cell.right, cell.bottom)
+        } else {
+            if (clip !== overflow) clip = null
+            bounds.includeTextBounds(cell)
+        }
+        if (cells.hasArea) hasArea = true
+        parent?.include(cells, overflow)
+    }
+
+    // Visit a containing element before its descendants, once at its first run.
+    fun visit(cells: SvgTextCells, action: (SvgTextPointerBox) -> Unit) {
+        if (first !== cells) return
+        parent?.visit(cells, action)
+        if (hasArea) action(this)
+    }
+}
+
+internal fun svgTextPointerBox(owner: SvgNode, style: SvgStyle, parent: SvgTextPointerBox?): SvgTextPointerBox? =
+    if (parent?.owner !== owner && style["pointer-events"].equals("bounding-box", true)) SvgTextPointerBox(owner, parent) else parent
+
 internal interface SvgTextClip {
+    fun contains(x: Float, y: Float): Boolean
+    fun intersect(bounds: RectF): Boolean
     fun apply(canvas: Canvas)
     fun intersect(path: Path, bounds: RectF)
 
@@ -107,6 +396,11 @@ internal class SvgTextInlineClip(anchor: Float, private val width: Float, alignm
     }
     private val low = if (angle < 0f) -(start + width) else start
     private val high = if (angle < 0f) -start else start + width
+
+    override fun contains(x: Float, y: Float): Boolean = if (vertical) y in low..high else x in low..high
+
+    override fun intersect(bounds: RectF): Boolean = if (vertical) bounds.intersect(bounds.left, low, bounds.right, high)
+        else bounds.intersect(low, bounds.top, high, bounds.bottom)
 
     fun overflows(lineStart: Float, lineWidth: Float, rtl: Boolean): Boolean =
         if (rtl) lineStart < start else lineStart + lineWidth > start + width
@@ -299,6 +593,50 @@ internal fun isSvgWordSeparator(text: CharSequence, offset: Int): Boolean = when
     else -> false
 }
 
+// Use the outline rasterizer for miniature type: snapping the baseline and hinting
+// individual stems there can visibly change text relative to adjacent vector geometry.
+internal fun SvgStyle.canBatchText(size: Float): Boolean =
+    size >= 12f && this["stroke"] == "none" &&
+        !this["text-rendering"].equals("geometricPrecision", true) && svgStyleColor(this, "fill") != null
+
+// CSS 2.2 §10.8.1: even an inline with no glyphs of its own participates in
+// every line it spans. Keep both sides of the baseline, including negative leading.
+internal class SvgTextLineBox(height: Float, before: Float, parent: SvgTextLineBox?) {
+    val ascent: Float = if (parent == null) before else maxOf(before, parent.ascent)
+    val descent: Float = if (parent == null) height - before else maxOf(height - before, parent.descent)
+}
+
+// SVG 2 §11.1.3 and §11.6.1. A hard line can contain several anchored chunks. The
+// baseline distance depends on both lines, not on the style enclosing the newline.
+internal inline fun <C, P : SvgTextAdjustablePiece> positionSvgHardLines(
+    chunks: List<C>, pieces: List<P>, strutHeight: Float, strutAscent: Float,
+    firstPiece: (C) -> Int, startsLine: (C) -> Boolean, breakBox: (C) -> SvgTextLineBox?,
+    metrics: (P) -> SvgTextLineBox, advance: (C, Float) -> Unit,
+) {
+    var first = 0
+    var descent = 0f
+    while (first < chunks.size) {
+        var after = first + 1
+        while (after < chunks.size && !startsLine(chunks[after])) after++
+        val start = firstPiece(chunks[first])
+        val end = if (after == chunks.size) pieces.size else firstPiece(chunks[after])
+        // The forced break is an inline on the line it terminates, even without ink.
+        val ending = breakBox(chunks[after - 1])
+        var above = ending?.ascent ?: strutAscent
+        var below = ending?.descent ?: (strutHeight - strutAscent)
+        for (index in start until end) {
+            val piece = pieces[index]
+            if (piece.textPathIdentity != null) continue
+            val box = metrics(piece)
+            above = maxOf(above, box.ascent)
+            below = maxOf(below, box.descent)
+        }
+        if (startsLine(chunks[first])) advance(chunks[first], if (first == 0) above - strutAscent else descent + above)
+        descent = below
+        first = after
+    }
+}
+
 internal fun SvgStyle.textLineAdvance(fontSize: Float): Float {
     val value = get("line-height")
     val length = value?.toFloatOrNull()?.times(fontSize) ?: svgLength(value, fontSize, fontSize * 1.2f, fontSize)
@@ -312,7 +650,7 @@ internal fun SvgStyle.textBaselineShift(fontSize: Float, parentFontSize: Float):
     null, "baseline" -> 0f
     "sub" -> -parentFontSize * 0.2f
     "super" -> parentFontSize * 0.35f
-    else -> svgLength(value, if (value.endsWith('%')) textLineAdvance(fontSize) else 0f, fontSize = fontSize)
+    else -> svgLength(value, textLineAdvance(fontSize), fontSize = fontSize)
 }
 
 internal fun SvgStyle.isRightToLeftText(): Boolean =
@@ -576,11 +914,12 @@ internal inline fun wrapSvgText(
     tinyTextArea: Boolean = false,
     firstLineIndent: Float = 0f,
     inlineFlow: SvgInlineLineFlow? = null,
+    breakBox: SvgTextLineBox? = null,
     resolveTab: (Int, Float) -> Unit = { _, _ -> },
     line: (Int, Int, Int) -> Unit,
 ) {
     if (first == after) {
-        while (inlineFlow?.accept(first, after, 0f) == false) continue
+        while (inlineFlow?.accept(first, after, 0f, breakBox) == false) continue
         line(first, after, after)
     }
     var start = first
@@ -752,7 +1091,7 @@ internal inline fun wrapSvgText(
         }
         if (inlineFlow != null) {
             val occupied = if (alignmentEnd > start) svgTextAdvance(start, alignmentEnd, advance) - gapAfter(alignmentEnd - 1) else 0f
-            if (!inlineFlow.accept(start, alignmentEnd, occupied + indent)) continue
+            if (!inlineFlow.accept(start, alignmentEnd, occupied + indent, if (nextLine == after) breakBox else null)) continue
         }
         line(start, lineEnd, alignmentEnd)
         start = nextLine
@@ -980,12 +1319,14 @@ internal class SvgInlineLineFlow(
 
     fun startChunk(advance: Float) {
         if (advance == 0f) return
-        top += if (first) advance else (advance - lineHeight).coerceAtLeast(0f)
+        top += advance
         space = null
     }
 
-    fun accept(start: Int, end: Int, occupied: Float): Boolean {
-        val (ascent, descent) = metrics(start, end)
+    fun accept(start: Int, end: Int, occupied: Float, breakBox: SvgTextLineBox?): Boolean {
+        val (above, below) = metrics(start, end)
+        val ascent = if (breakBox == null) above else maxOf(above, breakBox.ascent)
+        val descent = if (breakBox == null) below else maxOf(below, breakBox.descent)
         val height = ascent + descent
         val previous = space()
         if (height > probeHeight) {
@@ -994,9 +1335,9 @@ internal class SvgInlineLineFlow(
             if (space().width < previous.width) return false
         }
         val space = space()
-        val below = space.below
-        if (occupied > space.width && below != null && below > top) {
-            top = below
+        val nextTop = space.below
+        if (occupied > space.width && nextTop != null && nextTop > top) {
+            top = nextTop
             probeHeight = lineHeight
             this.space = null
             return false

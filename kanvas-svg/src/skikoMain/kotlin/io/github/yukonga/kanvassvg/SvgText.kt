@@ -8,7 +8,6 @@ import org.jetbrains.skia.PathMeasure
 import org.jetbrains.skia.Point
 import org.jetbrains.skia.impl.use
 import org.jetbrains.skia.shaper.IcuBidiRunIterator
-import org.jetbrains.skia.shaper.Shaper
 
 internal actual fun svgText(
     node: SvgNode,
@@ -47,8 +46,8 @@ private class SkikoTextLayout(
     private lateinit var rootScope: TextScope
     private var hasBidiScopes = false
     private var hasTabs = false
-    private val fonts = HashMap<SkikoTextFont, Font>()
-    private var nativeFontProbes: MutableMap<Pair<SkikoTextFont, SvgFontFamily>, Font?>? = null
+    private val fonts = HashMap<SkikoTextFont, SkikoTextFont.FontList>()
+    private var nativeFontProbes: MutableMap<Pair<SkikoTextFont, SvgFontFamily>, SkikoTextFont.FontList>? = null
     private val centralBaselines = HashMap<Font, Float>()
 
     private fun centralBaseline(font: Font, metrics: FontMetrics? = null): Float = centralBaselines.getOrPut(font) {
@@ -62,6 +61,7 @@ private class SkikoTextLayout(
     private val curves = SvgTextPathCache(pathForId) { reference ->
         TextCurve(reference) { require(++pathSteps <= MAX_TEXT_PATH_STEPS) { "SVG text path work exceeds its limit" } }
     }
+    private val shaping = SkikoTextShaping(styles.fonts, styles.documentFonts)
     private val glyphRuns = ArrayList<SkikoGlyphRun>()
     private val colorFonts = HashMap<Int, Boolean>()
     private var pendingSpace: TextScope? = null
@@ -90,23 +90,21 @@ private class SkikoTextLayout(
             collect(node, style, null)
             if (characters.isEmpty()) return emptyList()
             applySvgFirstLetter(node, styles, text, characters, { it.offset }, { it.lineAdvance != null }, { it.scope }, { it.style },
-                { parent, pseudo -> textScope(pseudo, SkikoTextFont(pseudo), parent.positions, parent.adjustment, parent.onPath, parent) },
+                { parent, pseudo -> textScope(parent.owner, pseudo, SkikoTextFont(pseudo), parent.positions, parent.adjustment, parent.onPath, parent) },
                 { character, scope -> character.scope = scope },
             )
             val content = text.toString()
             val pieces = ArrayList<TextPiece>()
             val chunks = ArrayList<TextChunk>()
-            Shaper.makeShapeDontWrapOrReorder().use { shaper ->
-                var first = 0
-                while (first < characters.size) {
-                    val origin = characters[first]
-                    var end = first + 1
-                    while (end < characters.size && !characters[end].startsChunkAfter(origin)) end++
-                    val from = pieces.size
-                    val paragraphRtl = shapeChunk(shaper, content, first, end, pieces)
-                    chunks.add(TextChunk(from, pieces.size, origin, paragraphRtl))
-                    first = end
-                }
+            var first = 0
+            while (first < characters.size) {
+                val origin = characters[first]
+                var end = first + 1
+                while (end < characters.size && !characters[end].startsChunkAfter(origin)) end++
+                val from = pieces.size
+                val paragraphRtl = shapeChunk(content, first, end, pieces)
+                chunks.add(TextChunk(from, pieces.size, origin, paragraphRtl, breakBox = characters[end - 1].breakBox))
+                first = end
             }
             val width = wrapWidth?.takeIf(Float::isFinite)
             if (hasTabs) {
@@ -115,17 +113,19 @@ private class SkikoTextLayout(
                 }
             }
             for (adjustment in adjustments) adjustment.apply(pieces)
+            if (forcedBreaks > 0 && width == null && area == null) {
+                positionSvgHardLines(chunks, pieces, wrapLineAdvance, wrapAscent, TextChunk::first, { it.origin.lineAdvance != null },
+                    TextChunk::breakBox, { lineBox(it.character.scope, it.upright) },
+                ) { chunk, step -> chunk.lineStep = step }
+            }
             val inlineFlow = inlineLayout?.lineSpace?.let { lineSpace ->
                 SvgInlineLineFlow(lineSpace, wrapLineAdvance) { start, end ->
                     var ascent = wrapAscent
                     var descent = wrapLineAdvance - wrapAscent
                     for (index in start until end) {
-                        val scope = pieces[index].character.scope
-                        val height = scope.style.textLineAdvance(scope.font.size)
-                        if (height == 0f) continue
-                        val before = lineAscent(scope, height, false)
-                        ascent = maxOf(ascent, before)
-                        descent = maxOf(descent, height - before)
+                        val box = lineBox(pieces[index].character.scope)
+                        ascent = maxOf(ascent, box.ascent)
+                        descent = maxOf(descent, box.descent)
                     }
                     ascent to descent
                 }
@@ -159,7 +159,7 @@ private class SkikoTextLayout(
                         gapAfter = { pieces[it].gapAfter },
                         tinyTextArea = area != null,
                         firstLineIndent = indent,
-                        inlineFlow = inlineFlow,
+                        inlineFlow = inlineFlow, breakBox = chunk.breakBox,
                         resolveTab = { index, lineOffset -> if (hasTabs) resolveTabPiece(pieces[index], lineOffset) },
                     ) { start, stop, alignmentEnd ->
                         if (alignmentEnd > start) {
@@ -173,7 +173,7 @@ private class SkikoTextLayout(
                         val position = inlineFlow?.position
                         add(TextChunk(start, stop, chunk.origin, chunk.paragraphRtl, wrapped = start != chunk.first, alignmentEnd = alignmentEnd,
                             trailingSpaceLimit = ((position?.width ?: width) - lineIndent).takeIf { conditionalHang }, indent = lineIndent,
-                            inlinePosition = position,
+                            inlinePosition = position, breakBox = if (stop == chunk.after) chunk.breakBox else null,
                         ))
                     }
                 }
@@ -188,12 +188,14 @@ private class SkikoTextLayout(
                     fragment.appendRuns(this)
                     if (!fragment.onPath) (area ?: inlineClip)?.attach(this, from)
                 }
+                if (!forClip) groupSvgChunkFills(this)
             }
         } finally {
             for (fragment in fragments) fragment.close()
-            for (run in glyphRuns) run.font.close()
+            shaping.close()
+            for (run in glyphRuns) run.close()
             for (font in fonts.values) font.close()
-            nativeFontProbes?.values?.forEach { it?.close() }
+            nativeFontProbes?.values?.forEach { it.close() }
             curves.forEachCurve(TextCurve::close)
         }
     }
@@ -216,7 +218,8 @@ private class SkikoTextLayout(
             if (parent?.onPath != null) return
             val curve = curves.resolve(node) ?: return
             if (curve.length <= 0f) return
-            val offset = svgTextPathOffset(styles.attr(node, "startOffset"), curve.length, curve.declaredLength, font.size, viewport)
+            val startOffset = styles.textPathStartOffset(node, style, curve.length, curve.declaredLength, font.size, viewport)
+            val offset = svgTextPathOffset(startOffset, curve.length, curve.declaredLength, font.size, viewport)
             if (!offset.isFinite()) return
             TextOnPath(
                 curve, offset,
@@ -225,13 +228,10 @@ private class SkikoTextLayout(
                 styles.attr(node, "spacing") == "auto",
             )
         } else parent?.onPath
-        val scope = textScope(style, font, positions, adjustment ?: parent?.adjustment, onPath, parent)
+        val scope = textScope(node, style, font, positions, adjustment ?: parent?.adjustment, onPath, parent)
         if (parent == null) {
             rootScope = scope
-            if (area == null && wrapWidth != null) {
-                wrapLineAdvance = style.textLineAdvance(font.size)
-                wrapAscent = lineAscent(scope, wrapLineAdvance, sideways && scope.upright)
-            }
+            if (area == null && wrapWidth != null) measureStrut()
         }
         if (area != null && node.name == "switch") {
             node.textAreaSwitchChild { styles.passesFontConditions(it, fontTarget) }?.let { collect(it, styles.resolve(it, style), scope) }
@@ -274,10 +274,11 @@ private class SkikoTextLayout(
     }
 
     private fun textScope(
-        style: SvgStyle, font: SkikoTextFont, positions: SvgTextPositions?, adjustment: SvgTextLengthAdjustment?,
+        owner: SvgNode, style: SvgStyle, font: SkikoTextFont, positions: SvgTextPositions?, adjustment: SvgTextLengthAdjustment?,
         onPath: TextOnPath?, parent: TextScope?,
     ): TextScope {
-        val nativeFont = fonts.getOrPut(font) { font.makeFont(styles.fonts) }
+        val selection = fonts.getOrPut(font) { font.FontList(styles.fonts, styles.documentFonts).apply { selectPrimary() } }
+        val nativeFont = selection.font
         val metrics = nativeFont.metrics
         val documentFonts = styles.documentFonts.choices(style, fontTarget)
         val primary = documentFonts?.primary
@@ -302,7 +303,9 @@ private class SkikoTextLayout(
         val bidiScope = SvgBidiScope.resolve(style, parent?.bidiScope, block = parent == null)
         hasBidiScopes = hasBidiScopes || bidiScope != null
         return TextScope(
-            style, font, nativeFont, metrics, documentFonts,
+            parent,
+            owner,
+            style, font, selection, metrics, documentFonts,
             positions,
             adjustment,
             onPath,
@@ -321,6 +324,20 @@ private class SkikoTextLayout(
             style["visibility"] != "hidden" && style["visibility"] != "collapse",
             bidiScope,
         )
+    }
+
+    private fun measureStrut() {
+        wrapLineAdvance = rootScope.lineHeight
+        wrapAscent = lineAscent(rootScope, wrapLineAdvance, sideways && rootScope.upright)
+    }
+
+    private fun lineBox(scope: TextScope, upright: Boolean = sideways && scope.upright): SvgTextLineBox {
+        val cached = if (upright) scope.uprightBox else scope.horizontalBox
+        if (cached != null) return cached
+        val height = scope.lineHeight
+        val box = SvgTextLineBox(height, lineAscent(scope, height, upright), scope.parent?.let { lineBox(it) })
+        if (upright) scope.uprightBox = box else scope.horizontalBox = box
+        return box
     }
 
     private fun lineAscent(scope: TextScope, height: Float, uprightGlyph: Boolean): Float {
@@ -380,7 +397,17 @@ private class SkikoTextLayout(
         pendingSegmentBreak = false
         val area = textArea
         pendingLineAdvance = if (area == null) {
-            (pendingLineAdvance ?: 0f) + if (wrapWidth != null) wrapLineAdvance else style.textLineAdvance(scope.font.size)
+            if (forcedBreaks == 0 && wrapWidth == null) measureStrut()
+            val box = lineBox(scope)
+            if (pendingLineAdvance == null && text.isNotEmpty()) {
+                // Only the final soft line ends in this inline's preserved break.
+                characters.last().breakBox = box
+                0f
+            } else {
+                // The initial SVG position is a baseline, not the top of the first blank line.
+                val above = if (forcedBreaks == 0 && inlineLayout == null) wrapAscent else box.ascent
+                (pendingLineAdvance ?: 0f) + (above + box.descent)
+            }
         } else {
             area.breakLine(text.length, style, scope.font.size)
             0f
@@ -458,7 +485,7 @@ private class SkikoTextLayout(
     private fun paragraphScope(scope: TextScope): TextScope =
         if (wrapWidth != null && scope.onPath == null) rootScope else scope
 
-    private fun shapeChunk(shaper: Shaper, content: String, first: Int, end: Int, pieces: MutableList<TextPiece>): Boolean? {
+    private fun shapeChunk(content: String, first: Int, end: Int, pieces: MutableList<TextPiece>): Boolean? {
         val origin = characters[first]
         val chunkEnd = offsetAt(end)
         val flow = paragraphScope(origin.scope)
@@ -471,7 +498,7 @@ private class SkikoTextLayout(
             svgBidiInput(content, first, end, ::offsetAt) { characters[it].scope.bidiScope }
         } else null
         if (uprightRun || input == null && (level == 0 || plaintext) && chunk.all { it in ' '..'~' }) {
-            shapeDirectional(shaper, chunk, first, end, first, end, 0, pieces)
+            shapeDirectional(chunk, first, end, first, end, 0, pieces)
             return if (plaintext) false else null
         }
         val baseBidiText = input?.text ?: chunk
@@ -501,7 +528,7 @@ private class SkikoTextLayout(
                     boundary = minOf(boundary, run.level)
                 } else {
                     val firstPiece = pieces.size
-                    shapeDirectional(shaper, chunk, start, after, first, end, run.level, pieces)
+                    shapeDirectional(chunk, start, after, first, end, run.level, pieces)
                     if (pieces.size > firstPiece) {
                         pieces[firstPiece].bidiBoundaryBefore = boundary
                         boundary = Int.MAX_VALUE
@@ -536,11 +563,11 @@ private class SkikoTextLayout(
         return false
     }
 
-    private fun nativeFallbackFont(scope: TextScope, family: SvgFontFamily): Font? {
-        val probes = nativeFontProbes ?: HashMap<Pair<SkikoTextFont, SvgFontFamily>, Font?>().also { nativeFontProbes = it }
-        val key = scope.font to family
-        if (!probes.containsKey(key)) probes[key] = scope.font.makeFont(family, styles.fonts)
-        return probes[key]
+    private fun nativeFallbackFont(scope: TextScope, match: SvgFontMatch.Native): SkikoTextFont.FontList {
+        val probes = nativeFontProbes ?: HashMap<Pair<SkikoTextFont, SvgFontFamily>, SkikoTextFont.FontList>().also { nativeFontProbes = it }
+        return probes.getOrPut(scope.font to match.family) {
+            scope.font.FontList(styles.fonts, styles.documentFonts).apply { selectFamily(match) }
+        }
     }
 
     private fun fontMatch(index: Int, end: Int): SvgFontMatch? {
@@ -548,15 +575,13 @@ private class SkikoTextLayout(
         val scope = character.scope
         val choices = scope.documentFonts ?: return null
         val limit = offsetAt(minOf(end, ligatureBoundaries[index]))
-        return choices.match(text, character.offset, limit, sideways, scope.style.language) { family, codePoint ->
-            val length = if (codePoint > 0xffff) 2 else 1
-            nativeFallbackFont(scope, family)?.getStringGlyphs(text.substring(character.offset, character.offset + length))?.firstOrNull()
-                ?.let { it != 0.toShort() } == true
+        return choices.match(text, character.offset, limit, sideways, scope.style.language) { match, codePoint ->
+            nativeFallbackFont(scope, match).hasGlyph(codePoint)
         }
     }
 
     private fun shapeDirectional(
-        shaper: Shaper, content: String, first: Int, end: Int, chunkStart: Int, chunkEnd: Int,
+        content: String, first: Int, end: Int, chunkStart: Int, chunkEnd: Int,
         level: Int, pieces: MutableList<TextPiece>,
     ) {
         var start = first
@@ -580,7 +605,7 @@ private class SkikoTextLayout(
             val upright = sideways && (scope.upright || scope.mixed && isMixedVerticalUpright(text, character.offset))
             val alternate = character.alternate
             var after = scopeEnd
-            var nativeFont = scope.nativeFont
+            var nativeFont = scope.selection
             val documentRun = if (alternate != null) {
                 after = character.alternateEnd
                 SvgFontRun.place(alternate, font.size, upright, svgFontKerningEnabled(scope.style), font.sizeAdjust)
@@ -592,7 +617,7 @@ private class SkikoTextLayout(
                         SvgFontRun.place(match.glyph, font.size, upright, font.sizeAdjust)
                     }
                     is SvgFontMatch.Native, null -> {
-                        if (match is SvgFontMatch.Native) nativeFont = checkNotNull(nativeFallbackFont(scope, match.family))
+                        if (match is SvgFontMatch.Native) nativeFont = nativeFallbackFont(scope, match)
                         var next = start + 1
                         while (next < after && fontMatch(next, after) === match) next++
                         after = next
@@ -610,7 +635,7 @@ private class SkikoTextLayout(
             }
             val fragment = if (fragmentScope === scope) fragments.last() else {
                 fragmentScope = scope
-                TextFragment(scope.style, scope.opacityGroups, scope.baseline, scope.decorations, scope.onPath != null).also(fragments::add)
+                TextFragment(scope.owner, scope.style, scope.opacityGroups, scope.baseline, scope.decorations, scope.onPath != null, shaping).also(fragments::add)
             }
             if (documentRun != null) {
                 addPiece(start, after, null, 0, 0, 0f, documentRun.advance, level, chunkStart, chunkEnd, fragment, pieces, documentRun)
@@ -620,7 +645,7 @@ private class SkikoTextLayout(
             val chunkOffset = characters[chunkStart].offset
             val span = content.substring(character.offset - chunkOffset, offsetAt(after) - chunkOffset)
             val shapedFrom = glyphRuns.size
-            shaper.shapeSvgSpan(span, nativeFont, level, font.features.resolve(disableLigatures), glyphRuns, scope.style.language)
+            shaping.span(span, nativeFont, font, level, font.features.resolve(disableLigatures), glyphRuns, scope.style.language)
             if (shapedFrom < glyphRuns.size) {
                 val offsets = skikoTextOffsets(span, glyphRuns.last().end)
                 fun absolute(index: Int): Int = character.offset + (offsets?.get(index) ?: index)
@@ -768,6 +793,7 @@ private class SkikoTextLayout(
         var y = rootScope.blockPositionOffset
         var previousPath: TextOnPath? = null
         val sidewaysRotation = if (sideways) Matrix33.makeRotate(sidewaysAngle) else null
+        val allowBatch = !forClip && inlineLayout == null && !hasTabs && !ellipsize
         var previousDescent = wrapLineAdvance - wrapAscent
         var inlineClip: SvgTextInlineClip? = null
         var markerFragment: TextFragment? = null
@@ -805,16 +831,14 @@ private class SkikoTextLayout(
                 y = baselines[lineIndex]
                 if (!y.isFinite()) break
             } else {
-                var ascent = wrapAscent
-                var descent = wrapLineAdvance - wrapAscent
+                var ascent = chunk.breakBox?.ascent ?: wrapAscent
+                var descent = chunk.breakBox?.descent ?: (wrapLineAdvance - wrapAscent)
                 if (wrapWidth != null && onPath == null) {
                     for (index in chunk.first until chunk.alignmentEnd) {
-                        val scope = pieces[index].character.scope
-                        val height = scope.style.textLineAdvance(scope.font.size)
-                        if (height == 0f) continue
-                        val before = lineAscent(scope, height, sideways && pieces[index].upright)
-                        ascent = maxOf(ascent, before)
-                        descent = maxOf(descent, height - before)
+                        val piece = pieces[index]
+                        val box = lineBox(piece.character.scope, piece.upright)
+                        ascent = maxOf(ascent, box.ascent)
+                        descent = maxOf(descent, box.descent)
                     }
                 }
                 if (chunk.wrapped) {
@@ -824,17 +848,18 @@ private class SkikoTextLayout(
                     origin.lineAdvance?.let { advance ->
                         x = lineStart
                         if (chunk.first != 0) {
-                            val distance = if (wrapWidth != null && onPath == null) {
-                                advance - wrapLineAdvance + previousDescent + ascent
-                            } else advance
-                            y += distance * lineAdvanceSign
+                            val step = if (wrapWidth != null && onPath == null) previousDescent + ascent else chunk.lineStep
+                            y += (advance + step) * lineAdvanceSign
                         }
                     }
                     if (chunk.first == 0 && origin.x.isFinite()) lineStart = origin.x
                     if (origin.x.isFinite()) x = origin.x
-                    if (origin.y.isFinite()) y = origin.y + origin.scope.blockPositionOffset
+                    if (origin.y.isFinite()) y = origin.y + paragraphScope(origin.scope).blockPositionOffset
                     if (chunk.first == 0) {
-                        y += (origin.lineAdvance ?: 0f) * lineAdvanceSign
+                        origin.lineAdvance?.let { advance ->
+                            val correction = if (wrapWidth != null && onPath == null) ascent - wrapAscent else chunk.lineStep
+                            y += (advance + if (inlineLayout == null) correction else 0f) * lineAdvanceSign
+                        }
                         if (inlineLayout != null) y += ascent
                     }
                     val firstPiece = pieces.getOrNull(chunk.first)?.takeIf { it.character === origin }
@@ -875,9 +900,7 @@ private class SkikoTextLayout(
                 val scope = rootScope
                 val run = markerRun ?: run {
                     val first = glyphRuns.size
-                    Shaper.makeShapeDontWrapOrReorder().use {
-                        it.shapeSvgSpan("…", scope.nativeFont, 0, scope.font.features.resolve(false), glyphRuns, scope.style.language)
-                    }
+                    shaping.span("…", scope.selection, scope.font, 0, scope.font.features.resolve(false), glyphRuns, scope.style.language)
                     glyphRuns.getOrNull(first).also { markerRun = it }
                 }
                 val glyphWidth = run?.advance ?: 0f
@@ -896,7 +919,7 @@ private class SkikoTextLayout(
                         val placement = Matrix33.makeTranslate(marker, baseline)
                         sidewaysRotation?.makeConcat(placement) ?: placement
                     }
-                    val fragment = markerFragment ?: TextFragment(scope.style, scope.opacityGroups, scope.baseline, scope.decorations, false).also {
+                    val fragment = markerFragment ?: TextFragment(scope.owner, scope.style, scope.opacityGroups, scope.baseline, scope.decorations, false, shaping).also {
                         markerFragment = it
                         fragments.add(it)
                     }
@@ -910,8 +933,10 @@ private class SkikoTextLayout(
                 }
             }
             x -= hanging
+            var batchAfter = 0
             var previousCenter = Float.NaN
-            for (piece in visual) {
+            for (pieceIndex in visual.indices) {
+                val piece = visual[pieceIndex]
                 val character = piece.character
                 val scope = character.scope
                 if (piece.rtl) x += piece.spacing
@@ -926,13 +951,15 @@ private class SkikoTextLayout(
                     previousCenter = x + midpoint
                 } else previousCenter = Float.NaN
                 require(x.isFinite() && baseline.isFinite() && piece.scale.isFinite()) { "Invalid SVG text position" }
+                // CSS Overflow 3 §5.1: ellipsing affects painting, not pointer dispatch or layout.
                 val retained = marker == null || if (rtl) x >= marker + markerWidth else x + piece.width <= marker
-                if (retained && scope.visible && (piece.documentRun?.size ?: scope.usedSize) > 0f && piece.scale > 0f) {
+                val paintGlyph = retained && scope.visible
+                if ((paintGlyph || !forClip) && (piece.documentRun?.size ?: scope.usedSize) > 0f && piece.scale > 0f) {
                     val tangent = onPath?.curve?.matrixAt(x + midpoint, onPath.reversed, loopStart)
                     if (onPath == null || tangent != null) {
                         val uprightGlyph = piece.upright
                         val documentRun = piece.documentRun
-                        val center = if (uprightGlyph && documentRun == null) centralBaseline(checkNotNull(piece.run).font) else 0f
+                        val center = if (documentRun == null && (uprightGlyph || !forClip)) centralBaseline(checkNotNull(piece.run).font) else 0f
                         var transform = when {
                             uprightGlyph && documentRun != null -> Matrix33.makeTranslate(-baseline, x)
                             uprightGlyph -> Matrix33.makeTranslate(-baseline - piece.glyphWidth * 0.5f, x + midpoint + center * piece.scale)
@@ -959,12 +986,28 @@ private class SkikoTextLayout(
                             if (warp != null) local = local.makeConcat(inversion)
                         }
                         val fragment = piece.fragment
-                        if (documentRun != null) fragment.addDocumentGlyphs(documentRun, transform, local, warp)
-                        else fragment.addGlyphs(checkNotNull(piece.run), piece.glyphStart, piece.glyphEnd, piece.left, transform, colorFonts, forClip, local, warp)
+                        fragment.startChunk(lineIndex, uprightGlyph)
+                        if (!forClip) {
+                            fragment.cells(scope.pointerBox).add(transform.mat, piece.width / piece.scale, piece.run?.font?.size ?: scope.usedSize,
+                                uprightGlyph, piece.glyphWidth, center, documentRun, character.tab)
+                        }
+                        if (paintGlyph) {
+                            if (documentRun != null) fragment.addDocumentGlyphs(documentRun, transform, local, warp)
+                            else if (pieceIndex >= batchAfter) {
+                                // Keep straight runs in font coordinates. Extracting outlines first
+                                // quantizes the em box, even for a single quarter-turned line.
+                                val batch = allowBatch && onPath == null && !uprightGlyph && !scope.inverted &&
+                                    scope.decorations == null && piece.spacing == 0f && character.rotate == 0f &&
+                                    scope.style.canBatchText(scope.usedSize)
+                                batchAfter = if (batch) endOfGlyphBatch(visual, pieceIndex) else pieceIndex + 1
+                                fragment.addGlyphs(checkNotNull(piece.run), piece.glyphStart, visual[batchAfter - 1].glyphEnd,
+                                    piece.left, transform, colorFonts, forClip, local, warp, batch)
+                            }
+                        }
                         val left = if (piece.rtl) -piece.spacing else 0f
                         val right = piece.width + if (piece.rtl) 0f else piece.spacing
-                        if (right > left) {
-                            val decorationTransform = if (uprightGlyph && scope.decorations != null) {
+                        if (paintGlyph && scope.decorations != null && right > left) {
+                            val decorationTransform = if (uprightGlyph) {
                                 checkNotNull(sidewaysRotation).makeConcat(Matrix33.makeTranslate(x, baseline)).makePreScale(piece.scale, 1f)
                             } else decorationBase
                             fragment.decorate(left, right, x, y, piece.scale, decorationTransform, sideways || tangent != null || character.rotate != 0f)
@@ -981,9 +1024,11 @@ private class SkikoTextLayout(
 }
 
 private class TextScope(
+    val parent: TextScope?,
+    val owner: SvgNode,
     val style: SvgStyle,
     val font: SkikoTextFont,
-    val nativeFont: Font,
+    val selection: SkikoTextFont.FontList,
     val metrics: FontMetrics,
     val documentFonts: SvgFontChoices?,
     val positions: SvgTextPositions?,
@@ -999,7 +1044,17 @@ private class TextScope(
     val visible: Boolean,
     val bidiScope: SvgBidiScope?,
 ) {
+    val nativeFont = selection.font
     val usedSize = nativeFont.size
+    val pointerBox: SvgTextPointerBox? = svgTextPointerBox(owner, style, parent?.pointerBox)
+    var horizontalBox: SvgTextLineBox? = null
+    var uprightBox: SvgTextLineBox? = null
+    private var measuredHeight = Float.NaN
+    val lineHeight: Float
+        get() {
+            if (measuredHeight.isNaN()) measuredHeight = style.textLineAdvance(font.size)
+            return measuredHeight
+        }
     val inverted = (style.legacyVerticalGlyphAngle() ?: 0) >= 180
     val upright = onPath == null && style.usesUprightVerticalOrientation()
     val mixed = onPath == null && style.usesMixedVerticalOrientation()
@@ -1010,6 +1065,7 @@ private class TextCharacter(
     val dx: Float, val dy: Float, val rotate: Float, val space: Boolean,
     val lineAdvance: Float?, val tab: Boolean = false,
 ) {
+    var breakBox: SvgTextLineBox? = null
     var alternate: List<SvgFontReference>? = null
     var alternateEnd = 0
     var alternateContinuation = false
@@ -1161,11 +1217,29 @@ private class TextPiece(
     val advance: Float get() = width + spacing + dx
 }
 
+// Upright glyphs in a mixed vertical line must not change how an adjacent sideways
+// span is rasterized. Keep computing the character cells individually for hit testing.
+private fun endOfGlyphBatch(visual: List<TextPiece>, start: Int): Int {
+    val first = visual[start]
+    var end = start + 1
+    while (end < visual.size) {
+        val next = visual[end]
+        if (next.run !== first.run || next.fragment !== first.fragment || next.scale != first.scale ||
+            next.glyphStart != visual[end - 1].glyphEnd || next.upright || next.character.rotate != 0f ||
+            next.dx != 0f || next.character.dy != 0f || next.spacing != 0f
+        ) break
+        end++
+    }
+    return end
+}
+
 private class TextChunk(
     val first: Int, val after: Int, val origin: TextCharacter, val paragraphRtl: Boolean?, val wrapped: Boolean = false,
     val alignmentEnd: Int = after,
     val trailingSpaceLimit: Float? = null, val indent: Float = 0f, val inlinePosition: SvgInlineLinePosition? = null,
+    val breakBox: SvgTextLineBox? = null,
 ) {
+    var lineStep = 0f
     fun visualPieces(pieces: List<TextPiece>, rtl: Boolean): List<TextPiece> = svgBidiLineVisualOrder(
         pieces.subList(first, after), alignmentEnd - first, rtl, { it.character.offset }, TextPiece::level, TextPiece::bidiBoundaryBefore,
     )

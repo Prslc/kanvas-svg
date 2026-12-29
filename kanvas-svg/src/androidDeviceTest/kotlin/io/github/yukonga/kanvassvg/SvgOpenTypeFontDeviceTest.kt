@@ -8,6 +8,33 @@ import org.junit.Test
 
 class SvgOpenTypeFontDeviceTest {
     @Test
+    fun compositeFaceUsesOnlyTheRangeContainingTheCharacter() {
+        val loads = mutableListOf<String>()
+        val bitmap = requireNotNull(renderSvgImage("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24">
+                <style>
+                    @font-face { font-family: Composite; src: url(included.ttf) format('truetype'); unicode-range: U+0056 }
+                    @font-face { font-family: Composite; src: url(excluded.ttf) format('truetype'); unicode-range: U+0066 }
+                </style>
+                <text x="2" y="20" font-family="Composite" font-size="20">V</text>
+            </svg>
+        """.trimIndent(), renderOptions = SvgRenderOptions {
+            maxRasterScale = 1f
+            imageResolver = SvgImageResolver { href ->
+                loads.add(href)
+                SvgImageResource("font/ttf", fixture)
+            }
+        })).bitmap.asAndroidBitmap()
+        try {
+            assertEquals(listOf("included.ttf"), loads)
+            assertEquals(Color.BLACK, bitmap.getPixel(5, 16))
+            assertEquals(Color.TRANSPARENT, bitmap.getPixel(12, 10))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
     fun openTypeSettingsAffectShapedGlyphsAndVariationMetrics() {
         val svg = """
             <svg xmlns="http://www.w3.org/2000/svg" width="32" height="128" font-family="Fixture" font-size="20">

@@ -16,14 +16,19 @@ import org.jetbrains.skia.TextBlob
 import org.jetbrains.skia.impl.use
 
 internal class TextFragment(
+    private val owner: SvgNode,
     private val style: SvgStyle,
     private val opacityGroups: List<SvgTextOpacityGroup>,
     private val baseline: Float,
     decorations: TextDecorations?,
     val onPath: Boolean,
+    private val shaping: SkikoTextShaping,
 ) {
     private var outline: PathBuilder? = null
+    private var characterCells: SvgTextCells? = null
     private var glyphRuns: MutableList<SvgTextRun>? = null
+    private var chunk = -1
+    private var upright = false
     private var colored: MutableList<PlacedTextBlob>? = null
     private var positioned: MutableList<PlacedTextBlob>? = null
     private var colorBounds: RectF? = null
@@ -32,46 +37,58 @@ internal class TextFragment(
     private val overline = decorations?.overline?.let { DecorationPath(it, opacityGroups) }
     private val strike = decorations?.strike?.let { DecorationPath(it, opacityGroups) }
 
+    // An absolute position or new line starts a new fill operation, unlike dx/dy.
+    // Preserve the paint order of color glyphs before switching orientation.
+    fun startChunk(index: Int, nextUpright: Boolean) {
+        if (chunk >= 0 && (chunk != index || colored != null && upright != nextUpright)) appendGlyphs(pendingRuns())
+        chunk = index
+        upright = nextUpright
+    }
+
+    private fun pendingRuns(): MutableList<SvgTextRun> = glyphRuns ?: ArrayList<SvgTextRun>().also { glyphRuns = it }
+
+    fun cells(pointerBox: SvgTextPointerBox?): SvgTextCells = characterCells ?: SvgTextCells(pointerBox).also { characterCells = it }
+
     fun addGlyphs(
         run: SkikoGlyphRun, start: Int, end: Int, origin: Float, transform: Matrix33,
         colorFonts: MutableMap<Int, Boolean>, forClip: Boolean,
         local: Matrix33 = transform, warp: ((Point) -> Point)? = null,
+        batch: Boolean = false,
     ) {
         val color = !forClip && run.isColor(colorFonts)
         var bitmapGlyphs: MutableList<Int>? = null
-        if (!color) {
+        if (!color && !batch) {
             for (index in start until end) {
                 val point = run.positions[index] ?: continue
-                val glyph = run.font.getPath(run.glyphs[index])
+                val glyph = shaping.outline(run.font, run.glyphs[index])
                 if (glyph != null) {
-                    glyph.use {
-                        if (!it.isEmpty) {
-                            val x = point.x - origin
-                            val y = point.y
-                            val base = if (warp == null) transform else local
-                            val placement = if (x == 0f && y == 0f) base else base.makeConcat(Matrix33.makeTranslate(x, y))
-                            addOutline(it, placement, warp)
-                        }
-                    }
+                    if (glyph.isEmpty) continue
+                    val x = point.x - origin
+                    val y = point.y
+                    val base = if (warp == null) transform else local
+                    val placement = if (x == 0f && y == 0f) base else base.makeConcat(Matrix33.makeTranslate(x, y))
+                    addOutline(glyph, placement, warp)
                 } else if (!forClip) {
                     val bitmaps = bitmapGlyphs ?: ArrayList<Int>().also { bitmapGlyphs = it }
                     bitmaps.add(index)
                 }
             }
         }
-        val glyphCount = if (color) end - start else bitmapGlyphs?.size ?: 0
+        val glyphCount = if (color || batch) end - start else bitmapGlyphs?.size ?: 0
         if (glyphCount == 0) return
-        val glyphs = ShortArray(glyphCount) { run.glyphs[bitmapGlyphs?.get(it) ?: (start + it)] }
+        val glyphs = if (glyphCount == run.glyphs.size) run.glyphs
+        else ShortArray(glyphCount) { run.glyphs[bitmapGlyphs?.get(it) ?: (start + it)] }
         val bounds = run.font.getBounds(glyphs)
         if (bounds.all { it.isEmpty }) return
         val positions = Array(glyphCount) {
             val point = run.positions[bitmapGlyphs?.get(it) ?: (start + it)] ?: Point.ZERO
-            Point(point.x - origin, point.y)
+            if (origin == 0f) point else Point(point.x - origin, point.y)
         }
         val blob = TextBlob.makeFromPos(glyphs, positions, run.font) ?: return
         val draws = if (color) colored ?: ArrayList<PlacedTextBlob>().also { colored = it }
         else positioned ?: ArrayList<PlacedTextBlob>().also { positioned = it }
-        draws.add(PlacedTextBlob(blob, transform))
+        val m = transform.mat
+        draws.add(PlacedTextBlob(blob, transform, m[0] == 1f && m[1] == 0f && m[3] == 0f && m[4] == 1f))
         val matrix = Matrix(transform)
         val mapped = RectF()
         val output = if (color) colorBounds ?: RectF().also { colorBounds = it }
@@ -97,9 +114,9 @@ internal class TextFragment(
                 addOutline(glyphPath, base.makeConcat(fromFont), warp)
             }
             if (glyph.hasChildren) {
-                val runs = glyphRuns ?: ArrayList<SvgTextRun>().also { glyphRuns = it }
+                val runs = pendingRuns()
                 appendGlyphs(runs)
-                runs.add(SvgFontGraphicsRun(SvgFontGraphics(glyph, Matrix(transform.makeConcat(fromFont))), style, opacityGroups))
+                runs.add(SvgFontGraphicsRun(SvgFontGraphics(glyph, Matrix(transform.makeConcat(fromFont))), owner, style, opacityGroups))
             }
         }
     }
@@ -187,11 +204,12 @@ internal class TextFragment(
     }
 
     private fun appendGlyphs(destination: MutableList<SvgTextRun>) {
-        if (outline == null && colored == null && positioned == null) return
+        if (outline == null && colored == null && positioned == null && characterCells == null) return
         destination.add(SkikoTextRun(
             Path(outline?.detach()), style, opacityGroups,
-            colorBounds, positionBounds, colored.orEmpty(), positioned.orEmpty(),
+            colorBounds, positionBounds, colored.orEmpty(), positioned.orEmpty(), characterCells, owner, chunk,
         ))
+        characterCells = null
         outline?.close()
         outline = null
         colorBounds = null
@@ -215,9 +233,13 @@ internal class TextFragment(
     }
 }
 
-private class PlacedTextBlob(val blob: TextBlob, val matrix: Matrix33) {
+private class PlacedTextBlob(val blob: TextBlob, val matrix: Matrix33, private val translateOnly: Boolean) {
     fun draw(canvas: Canvas, paint: SkPaint) {
         val native = canvas.native
+        if (translateOnly) {
+            native.drawTextBlob(blob, matrix.mat[2], matrix.mat[5], paint)
+            return
+        }
         val save = native.save()
         try {
             native.concat(matrix)
@@ -236,6 +258,9 @@ private class SkikoTextRun(
     override val positionedGlyphBounds: RectF? = null,
     private val colored: List<PlacedTextBlob> = emptyList(),
     private val positioned: List<PlacedTextBlob> = emptyList(),
+    override val characterCells: SvgTextCells? = null,
+    override val owner: SvgNode? = null,
+    override val chunkIndex: Int = -1,
 ) : SvgTextRun {
     private var closed = false
 

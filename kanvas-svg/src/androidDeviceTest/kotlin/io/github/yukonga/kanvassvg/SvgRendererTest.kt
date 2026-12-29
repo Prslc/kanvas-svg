@@ -783,12 +783,19 @@ class SvgRendererTest {
 
     @Test
     fun uprightVerticalTextKeepsGlyphsUnrotated() {
-        fun compare(text: String, top: Int, centers: String) = render("""
+        val font = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+            typeface = Typeface.create(Typeface.SANS_SERIF, 400, false)
+            textSize = 6f
+        }
+        fun compare(text: String, top: Int) = render("""
             <text x="20" y="$top" font-size="6" writing-mode="vertical-rl" style="text-orientation: upright">$text</text>
         """) { actual ->
-            // Match the single painted outline while positioning each horizontal glyph independently.
+            // Center the horizontal glyphs using their advances. Relative shifts keep them in
+            // the same painted chunk (§11.9), unlike an absolute x/y list.
+            val halfWidths = text.map { font.measureText(it.toString()) * .5f }
+            val dx = text.indices.joinToString(" ") { i -> (-halfWidths[i] - if (i == 0) 0f else halfWidths[i - 1]).toString() }
             render("""
-                <text x="20 20" y="$centers" font-size="6" text-anchor="middle" dominant-baseline="central">$text</text>
+                <text x="20" y="${top + 3}" dx="$dx" dy="0 6" font-size="6" dominant-baseline="central">$text</text>
             """) { expected ->
                 for (x in 0 until expected.width) for (y in 0 until expected.height) {
                     val expectedAlpha = Color.alpha(expected.getPixel(x, y))
@@ -798,9 +805,9 @@ class SvgRendererTest {
                 }
             }
         }
-        compare("A", 1, "4")
-        compare("B", 7, "10")
-        compare("AB", 1, "4 10")
+        compare("A", 1)
+        compare("B", 7)
+        compare("AB", 1)
     }
 
     @Test

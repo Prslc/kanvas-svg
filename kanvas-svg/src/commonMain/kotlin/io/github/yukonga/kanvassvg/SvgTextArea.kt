@@ -80,6 +80,10 @@ internal class SvgTextArea(style: SvgStyle, viewport: SvgViewport) : SvgTextClip
         return baselines
     }
 
+    override fun contains(x: Float, y: Float): Boolean = x in this.x..right && y in this.y..bottom
+
+    override fun intersect(bounds: RectF): Boolean = bounds.intersect(x, y, right, bottom)
+
     override fun apply(canvas: Canvas) {
         if (right.isFinite() && bottom.isFinite()) {
             canvas.clipRect(x, y, right, bottom)

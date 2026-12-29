@@ -14,22 +14,35 @@ private const val SVG_MAX_FONT_LOOKUPS = 256
 
 internal val svgGenericFontFamilies = setOf("serif", "sans-serif", "monospace", "cursive", "fantasy", "system-ui")
 
+// A composite face can contain several independent sources. Do not fetch a
+// range until a character (or the space used for metrics) actually needs it.
+internal class SvgFontResource(val coverage: List<IntRange>, load: () -> SvgResolvedFont?) {
+    private val loaded = lazy(load)
+    val face: SvgResolvedFont? get() = loaded.value
+
+    fun covers(point: Int, work: SvgFontWork): Boolean = coverage.isEmpty() || work.covers(coverage, point)
+
+    fun close() {
+        if (loaded.isInitialized()) face?.releaseSvgFont()
+    }
+}
+
 internal class SvgFontResources(
     private val fallback: SvgFontResources?,
-    private val load: (String, Int, Boolean) -> SvgResolvedFont?,
+    private val load: (String, Int, Boolean) -> List<SvgFontResource>?,
 ) {
     constructor(resolver: SvgFontResolver, maxBytes: Int) : this(null, boundedFontLoader(resolver, maxBytes))
 
     private data class Key(val family: String, val weight: Int, val italic: Boolean)
 
-    private val faces = HashMap<Key, SvgResolvedFont?>()
+    private val faces = HashMap<Key, List<SvgFontResource>?>()
 
-    fun hasFamily(family: String): Boolean = resolve(family, 400, false) != null || svgHasFontFamily(family)
+    fun hasFamily(family: String): Boolean = resolve(family, 400, false)?.any { it.face != null } == true || svgHasFontFamily(family)
 
-    fun resolve(family: SvgFontFamily, weight: Int, italic: Boolean): SvgResolvedFont? =
+    fun resolve(family: SvgFontFamily, weight: Int, italic: Boolean): List<SvgFontResource>? =
         resolve(family.name, weight, italic, allowGeneric = family.quoted)
 
-    private fun resolve(family: String, weight: Int, italic: Boolean, allowGeneric: Boolean = true): SvgResolvedFont? {
+    private fun resolve(family: String, weight: Int, italic: Boolean, allowGeneric: Boolean = true): List<SvgFontResource>? {
         if (family.isEmpty()) return null
         val name = family.lowercase()
         if (!allowGeneric && name in svgGenericFontFamilies) return null
@@ -39,19 +52,20 @@ internal class SvgFontResources(
     }
 
     fun close() {
-        for (face in faces.values) face?.releaseSvgFont()
+        for (family in faces.values) family?.forEach(SvgFontResource::close)
         faces.clear()
     }
 }
 
-private fun boundedFontLoader(resolver: SvgFontResolver, maxBytes: Int): (String, Int, Boolean) -> SvgResolvedFont? {
+private fun boundedFontLoader(resolver: SvgFontResolver, maxBytes: Int): (String, Int, Boolean) -> List<SvgFontResource>? {
     var remaining = maxBytes.coerceAtLeast(0)
     return load@{ family, weight, italic ->
         if (remaining <= 0) return@load null
         val bytes = resolver.resolve(family, weight, italic) ?: return@load null
         if (bytes.size !in 1..remaining) return@load null
         remaining -= bytes.size
-        svgLoadFont(bytes, weight, italic)
+        val resource = SvgFontResource(emptyList()) { svgLoadFont(bytes, weight, italic) }
+        if (resource.face == null) null else listOf(resource)
     }
 }
 

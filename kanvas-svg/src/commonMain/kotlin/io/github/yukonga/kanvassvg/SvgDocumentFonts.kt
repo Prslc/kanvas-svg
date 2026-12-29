@@ -12,15 +12,73 @@ internal typealias SvgFontTargetLookup = (String, SvgNode, String?) -> SvgFontTa
 internal fun SvgStyles.passesFontConditions(node: SvgNode, target: SvgFontTargetLookup): Boolean =
     node.passesRenderingConditions(fonts) { documentFonts.supportsFamily(it, target) }
 
+internal interface SvgVariationMap {
+    fun supports(base: Int, selector: Int, hasBase: Boolean): Boolean
+}
+
+// Families can be inherited by thousands of scopes. Count their text once when
+// parsing, and separately bound actual face lookups and candidate/glyph comparisons.
+internal class SvgFontWork(private var cmapBytes: Int = SvgParseOptions.DEFAULT_MAX_BYTES) {
+    private val variationMaps by lazy { HashMap<Int, SvgVariationMap?>() }
+    private var nameUnits = SVG_MAX_WORK * 64
+    private var lookups = SVG_MAX_WORK
+    private var probes = SVG_MAX_WORK * 32
+
+    fun variationMap(id: Int, read: () -> SvgVariationMap?): SvgVariationMap? {
+        if (id !in variationMaps) variationMaps[id] = read()
+        return variationMaps[id]
+    }
+
+    fun readCmap(bytes: Int) {
+        require(bytes in 0..cmapBytes) { "SVG font table work exceeds limits" }
+        cmapBytes -= bytes
+    }
+
+    fun names(units: Int) {
+        require(units <= nameUnits) { "SVG font family work exceeds limits" }
+        nameUnits -= units
+    }
+
+    fun lookup(name: String? = null) {
+        require(lookups > 0) { "SVG font lookup work exceeds limits" }
+        lookups--
+        if (name != null) names(name.length)
+    }
+
+    fun probe(count: Int = 1) {
+        require(count <= probes) { "SVG font matching work exceeds limits" }
+        probes -= count
+    }
+}
+
+private data class FontSelectionKey(
+    val family: String, val size: Float, val weight: String?, val style: String?, val variant: String?, val stretch: String?,
+    val matchWebRanges: Boolean,
+)
+
 internal class SvgDocumentFonts(
     private val root: SvgNode,
     cssFaces: List<SvgFontFace>,
     detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
+    val work: SvgFontWork = SvgFontWork(),
 ) {
     private val fonts = HashMap<SvgNode, SvgDocumentFont>()
     private val glyphs = HashMap<SvgNode, SvgFontGlyph>()
     private val faces = HashMap<String, MutableList<SvgFontFace>>()
     private val sources = HashMap<SvgFontFace, SvgDocumentFont?>()
+    private val parsedFamilies = HashMap<String, List<SvgFontFamily>>()
+    private val selections = HashMap<FontSelectionKey, SvgFontChoices?>()
+
+    fun families(value: String?): List<SvgFontFamily> {
+        if (value == null) return emptyList()
+        return parsedFamilies.getOrPut(value) {
+            work.names(value.length)
+            val parsed = svgFontFamilies(value).orEmpty()
+            // Repeating the same face cannot extend its coverage. Keep quoted
+            // family names distinct from unquoted generic keywords.
+            if (parsed.size < 2) parsed else parsed.distinctBy { it.name.lowercase() to it.quoted }
+        }
+    }
 
     init {
         fun register(face: SvgFontFace) {
@@ -28,7 +86,7 @@ internal class SvgDocumentFonts(
         }
         fun index(node: SvgNode, parent: SvgNode?) {
             if (node.name == "font") {
-                val font = SvgDocumentFont(node)
+                val font = SvgDocumentFont(node, work)
                 fonts[node] = font
                 for (glyph in font.glyphs) glyphs[glyph.node] = glyph
             }
@@ -40,20 +98,39 @@ internal class SvgDocumentFonts(
         for (face in cssFaces) register(face)
     }
 
-    fun choices(style: SvgStyle, target: SvgFontTargetLookup): SvgFontChoices? {
+    fun choices(style: SvgStyle, target: SvgFontTargetLookup, webRanges: SvgFontResources? = null): SvgFontChoices? {
         if (faces.isEmpty()) return null
-        val families = style["font-family"]?.let(::svgFontFamilies) ?: return null
+        val value = style["font-family"] ?: return null
         val size = svgLength(style["font-size"], 16f, 16f)
-        val candidates = families.map { family ->
+        val key = FontSelectionKey(value, size, style["font-weight"], style["font-style"], style["font-variant"], style["font-stretch"], webRanges != null)
+        if (key in selections) return selections[key]
+        val families = families(value)
+        work.probe(families.size)
+        val candidates = families.mapIndexed { index, family ->
+            work.names(family.name.length)
             val name = family.name.lowercase()
             val matching = if (!family.quoted && name in svgGenericFontFamilies) emptyList() else faces[name].orEmpty()
+            work.probe(matching.size)
             val entries = matching.mapNotNull { face ->
                 if (!face.supportsSize(size)) return@mapNotNull null
-                source(face, target)?.let { SvgFontCandidate(it, face.coverage, face.score(style)) }
+                // An unhinted URL may supply either an SVG font or a native one.
+                // Probing its MIME type is itself a load, so defer the SVG probe too.
+                if (face.uris.isNotEmpty() && face.webSources.isNotEmpty() && face.coverage.isNotEmpty() &&
+                    !work.covers(face.coverage, ' '.code)
+                ) {
+                    SvgFontCandidate(null, face.coverage, face.score(style)) { source(face, target) }
+                } else source(face, target)?.let { SvgFontCandidate(it, face.coverage, face.score(style)) }
             }
-            SvgFontFamilyChoice(family, entries.sortedBy { it.score })
+            // Backends with their own cluster matcher select these faces there.
+            val ranges = if (webRanges != null && matching.any { it.webSources.isNotEmpty() && it.coverage.isNotEmpty() }) {
+                work.lookup(family.name)
+                webRanges.resolve(family, fontFaceWeight(style), key.style == "italic" || key.style == "oblique")
+            } else null
+            SvgFontFamilyChoice(family, index, entries.sortedBy { it.score }, ranges)
         }
-        return SvgFontChoices(candidates).takeIf { candidates.any { it.fonts.isNotEmpty() } }
+        val selected = if (candidates.any { it.fonts.isNotEmpty() || it.ranges != null }) SvgFontChoices(candidates, work) else null
+        selections[key] = selected
+        return selected
     }
 
     fun alternates(node: SvgNode, style: SvgStyle, target: SvgFontTargetLookup): List<SvgFontReference>? {
@@ -89,13 +166,30 @@ internal class SvgDocumentFonts(
 
     fun webFont(
         family: String, weight: Int, italic: Boolean, load: (SvgFontSource, String?) -> SvgResolvedFont?,
-    ): SvgResolvedFont? {
+    ): List<SvgFontResource>? {
         val candidates = faces[family.lowercase()] ?: return null
+        work.probe(candidates.size)
         val slant = if (italic) "italic" else "normal"
-        return candidates.asReversed().filter { it.webSources.isNotEmpty() }
-            .sortedBy { it.matchScore(weight, slant) }.firstNotNullOfOrNull { face ->
-                face.webSources.firstNotNullOfOrNull { load(it, face.base) }
+        val ordered = candidates.asReversed().filter { it.webSources.isNotEmpty() }.sortedBy { it.matchScore(weight, slant) }
+        fun resource(face: SvgFontFace) = SvgFontResource(face.coverage) {
+            face.webSources.firstNotNullOfOrNull {
+                work.lookup()
+                load(it, face.base)
             }
+        }
+        // CSS Fonts 4 §4.5.1, §5.2: only ranges of the selected style
+        // constitute a composite face, in reverse order of declaration.
+        val ranged = ordered.filter { it.coverage.isNotEmpty() }
+        for (face in ordered) {
+            if (ranged.any { work.probe(); face.sameStyle(it) }) {
+                return candidates.asReversed().mapNotNull { part ->
+                    if (part.webSources.isNotEmpty() && face.sameStyle(part)) resource(part) else null
+                }
+            }
+            val single = resource(face)
+            if (single.face != null) return listOf(single)
+        }
+        return null
     }
 
     fun supportsFamily(name: String, target: SvgFontTargetLookup): Boolean =
@@ -105,6 +199,7 @@ internal class SvgDocumentFonts(
         face.font?.let { return it }
         if (face in sources) return sources[face]
         val font = face.uris.firstNotNullOfOrNull { source ->
+            work.lookup()
             val resolved = target(source.href, source.origin ?: root, face.base) ?: return@firstNotNullOfOrNull null
             resolved.styles.documentFonts.fontAt(resolved.node)
         }
@@ -118,6 +213,15 @@ internal class SvgDocumentFonts(
         else -> null
     }
 }
+
+private fun fontFaceWeight(style: SvgStyle): Int = when (val value = style["font-weight"]) {
+    "bold", "bolder" -> 700
+    "lighter" -> 300
+    else -> value?.toIntOrNull()?.coerceIn(1, 1000) ?: 400
+}
+
+private val normalFontStyle = listOf("normal")
+private val normalFontWeight = listOf(400..400)
 
 internal class SvgFontFace(
     attributes: Map<String, String>,
@@ -158,13 +262,14 @@ internal class SvgFontFace(
 
     fun supportsSize(size: Float): Boolean = sizes?.any { abs(it - size) <= 0.5f } ?: true
 
+    fun sameStyle(other: SvgFontFace): Boolean =
+        styles.ifEmpty { normalFontStyle } == other.styles.ifEmpty { normalFontStyle } &&
+            weights.ifEmpty { normalFontWeight } == other.weights.ifEmpty { normalFontWeight } &&
+            stretches == other.stretches && variants == other.variants
+
     fun score(style: SvgStyle): Int {
         val slant = style["font-style"]?.substringBefore(' ') ?: "normal"
-        val weight = when (val value = style["font-weight"]) {
-            "bold", "bolder" -> 700
-            "lighter" -> 300
-            else -> value?.toIntOrNull() ?: 400
-        }
+        val weight = fontFaceWeight(style)
         val stretch = style["font-stretch"] ?: "normal"
         val stretchScore = if (stretch in stretches || "all" in stretches) 0 else 1
         val variantScore = if ((style["font-variant"] ?: "normal") in variants) 0 else 1
@@ -194,18 +299,31 @@ internal class SvgFontFace(
 
 internal class SvgFontSource(val href: String, val origin: SvgNode?)
 
-internal class SvgFontCandidate(val font: SvgDocumentFont, val coverage: List<IntRange>, val score: Int)
-internal class SvgFontFamilyChoice(val family: SvgFontFamily, val fonts: List<SvgFontCandidate>) {
-    val native = SvgFontMatch.Native(family)
+internal class SvgFontCandidate(
+    val font: SvgDocumentFont?, val coverage: List<IntRange>, val score: Int, private val deferred: (() -> SvgDocumentFont?)? = null,
+) {
+    fun resolve(): SvgDocumentFont? = font ?: deferred?.invoke()
 }
 
-internal class SvgFontChoices(private val families: List<SvgFontFamilyChoice>) {
-    val primary: SvgDocumentFont?
-        get() = families.firstOrNull()?.fonts?.firstOrNull()?.font
+internal class SvgFontFamilyChoice(family: SvgFontFamily, index: Int, val fonts: List<SvgFontCandidate>, resources: List<SvgFontResource>?) {
+    val native = SvgFontMatch.Native(family, index)
+    val ranges = resources?.map { SvgFontMatch.Native(family, index, it) }
+    val hasDocumentFont = fonts.any { it.font != null }
+}
+
+internal class SvgFontChoices(private val families: List<SvgFontFamilyChoice>, private val work: SvgFontWork) {
+    val hasWebRanges = families.any { it.ranges != null }
+    private val deferred = if (hasWebRanges || families.any { it.hasDocumentFont }) null else families.flatMap { it.fonts }
+    val primary = families.firstOrNull()?.fonts?.firstNotNullOfOrNull { it.font }
 
     fun namedGlyph(name: String): SvgFontGlyph? = families.firstNotNullOfOrNull { family ->
+        work.probe()
         family.fonts.firstNotNullOfOrNull { candidate ->
-            candidate.font.glyphs.firstOrNull { name in it.names || name == (it.node["id"] ?: it.node["xml:id"]) }
+            work.probe()
+            candidate.resolve()?.glyphs?.firstOrNull {
+                work.probe(1 + it.names.size)
+                name in it.names || name == (it.node["id"] ?: it.node["xml:id"])
+            }
         }
     }
 
@@ -215,21 +333,34 @@ internal class SvgFontChoices(private val families: List<SvgFontFamilyChoice>) {
         limit: Int,
         vertical: Boolean,
         language: String?,
-        nativeHasGlyph: (SvgFontFamily, Int) -> Boolean,
+        nativeHasGlyph: (SvgFontMatch.Native, Int) -> Boolean,
     ): SvgFontMatch? {
         val codePoint = svgFontCodePointAt(text, offset)
         val next = offset + if (codePoint > 0xffff) 2 else 1
+        // Leave native-only spans intact for the platform's cluster matcher.
+        if (deferred != null && deferred.none { work.covers(it.coverage, codePoint) && it.resolve() != null }) return null
         var missing: SvgFontGlyph? = null
         for (family in families) {
+            work.probe()
+            var documentFace = family.hasDocumentFont
             for (candidate in family.fonts) {
-                if (candidate.coverage.isNotEmpty() && candidate.coverage.none { codePoint in it }) continue
-                val font = candidate.font
+                work.probe()
+                if (candidate.coverage.isNotEmpty() && !work.covers(candidate.coverage, codePoint)) continue
+                val font = candidate.resolve() ?: continue
+                documentFace = true
                 font.match(text, offset, limit, vertical, language, candidate.coverage)?.let {
                     return SvgFontMatch.Document(it, offset + it.unicode.length)
                 }
                 if (missing == null) missing = font.missing
             }
-            if (family.fonts.isEmpty() && nativeHasGlyph(family.family, codePoint)) return family.native
+            if (documentFace) continue
+            val ranges = family.ranges
+            if (ranges == null) {
+                if (nativeHasGlyph(family.native, codePoint)) return family.native
+            } else for (part in ranges) {
+                work.probe()
+                if (checkNotNull(part.resource).covers(codePoint, work) && nativeHasGlyph(part, codePoint)) return part
+            }
         }
         return missing?.takeUnless { text[offset].category == CharCategory.FORMAT }?.let { SvgFontMatch.Document(it, next) }
     }
@@ -237,10 +368,15 @@ internal class SvgFontChoices(private val families: List<SvgFontFamilyChoice>) {
 
 internal sealed interface SvgFontMatch {
     class Document(val glyph: SvgFontGlyph, val end: Int) : SvgFontMatch
-    class Native(val family: SvgFontFamily) : SvgFontMatch
+    class Native(val family: SvgFontFamily, val index: Int, val resource: SvgFontResource? = null) : SvgFontMatch
 }
 
-internal class SvgDocumentFont(val node: SvgNode) {
+internal fun SvgFontWork.covers(coverage: List<IntRange>, point: Int): Boolean = coverage.any {
+    probe()
+    point in it
+}
+
+internal class SvgDocumentFont(val node: SvgNode, private val work: SvgFontWork) {
     private val face = node.children.firstOrNull { it.name == "font-face" }
     val units = face?.get("units-per-em").fontNumber()?.takeIf { it >= 1f } ?: 1000f
     val horizontalX = node["horiz-origin-x"].fontNumber() ?: 0f
@@ -263,19 +399,27 @@ internal class SvgDocumentFont(val node: SvgNode) {
     ): SvgFontGlyph? {
         val possible = byInitial[text[offset]] ?: return null
         var coveredUntil = offset
-        for (glyph in possible) {
+        candidates@ for (glyph in possible) {
+            work.probe()
             val after = offset + glyph.unicode.length
-            if (after > limit || !text.startsWith(glyph.unicode, offset)) continue
+            if (after > limit) continue
+            // byInitial matched the first unit. Charge only the remaining prefix
+            // actually examined; a long ligature can fail on the next character.
+            for (index in 1 until glyph.unicode.length) {
+                work.probe()
+                if (text[offset + index] != glyph.unicode[index]) continue@candidates
+            }
             if (glyph.orientation == if (vertical) "h" else "v") continue
             if (coverage.isNotEmpty()) {
                 while (coveredUntil < after) {
                     val codePoint = svgFontCodePointAt(text, coveredUntil)
-                    if (coverage.none { codePoint in it }) break
+                    if (!work.covers(coverage, codePoint)) break
                     coveredUntil += if (codePoint > 0xffff) 2 else 1
                 }
                 if (coveredUntil < after) continue
             }
             if (glyph.languages.isNotEmpty() && (language == null || glyph.languages.none { preferred ->
+                work.probe()
                 language.equals(preferred, ignoreCase = true) || language.length > preferred.length &&
                     language[preferred.length] == '-' && language.startsWith(preferred, ignoreCase = true)
             })) continue
@@ -451,7 +595,8 @@ private fun svgFontKern(node: SvgNode): SvgFontKern? {
     return SvgFontKern(selector(1) ?: return null, selector(2) ?: return null, node["k"].fontNumber() ?: 0f)
 }
 
-private val unicodeRange = Regex("[uU]\\+([a-fA-F0-9]{1,6})(?:-([a-fA-F0-9]{1,6}))?|[uU]\\+([a-fA-F0-9]{0,5})(\\?{1,6})")
+// Anchor both alternatives together: a wildcard range must not match a shorter hex prefix.
+private val unicodeRange = Regex("[uU]\\+(?:([a-fA-F0-9]{1,6})(?:-([a-fA-F0-9]{1,6}))?|([a-fA-F0-9]{0,5})(\\?{1,6}))")
 
 private fun svgFontUnicodeRange(value: String): IntRange? {
     val match = unicodeRange.matchEntire(value) ?: return null
@@ -473,6 +618,7 @@ internal class SvgFontGraphics(val glyph: SvgFontGlyph, val transform: Matrix)
 
 internal class SvgFontGraphicsRun(
     override val fontGraphics: SvgFontGraphics,
+    override val owner: SvgNode,
     override val style: SvgStyle,
     override val opacityGroups: List<SvgTextOpacityGroup>,
 ) : SvgTextRun {
@@ -505,8 +651,13 @@ internal fun parseSvgCssFontFace(body: String, href: String?, origin: SvgNode): 
         val rawProperty = declarations.until(":;").trim().lowercase()
         if (declarations.take() != ':') continue
         val property = if (rawProperty == "font-width") "font-stretch" else rawProperty
-        descriptors[property] = declarations.until(";").trim()
+        val value = declarations.until(";").trim()
         declarations.take()
+        if (property == "unicode-range" && value.split(',').any { item ->
+                val range = svgFontUnicodeRange(item.trim())
+                range == null || range.isEmpty() || range.last > 0x10ffff
+            }) continue
+        descriptors[property] = value
     }
     if (descriptors["font-family"].isNullOrBlank()) return null
     val sources = CssCursor(descriptors["src"] ?: return null)

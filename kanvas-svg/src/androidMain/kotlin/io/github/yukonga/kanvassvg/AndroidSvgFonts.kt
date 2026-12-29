@@ -31,10 +31,12 @@ private val MISSING_TYPEFACE = Any()
 internal class AndroidTypefaceChoice(
     val typeface: Typeface,
     val variationAxes: Set<String>?,
+    val source: SvgResolvedFont? = null,
 )
 
 internal actual class SvgResolvedFont(
     private val family: FontFamily,
+    private val font: Font,
     val intrinsicWeight: Int,
     val intrinsicItalic: Boolean,
     val variationAxes: Set<String>,
@@ -42,6 +44,16 @@ internal actual class SvgResolvedFont(
     private val defaultWeight: Int,
     private val defaultItalic: Boolean,
 ) {
+    // Paint.hasGlyph includes Android's system fallback chain. A glyph from
+    // there must not preempt a later declared family or another unicode range.
+    private val cmap by lazy { font.buffer.characterMap(font.ttcIndex) }
+
+    fun hasGlyph(point: Int, paint: Paint): Boolean = cmap?.contains(point) ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val text = String(Character.toChars(point))
+        val shaped = TextRunShaper.shapeTextRun(text, 0, text.length, 0, text.length, 0f, 0f, false, paint)
+        shaped.glyphCount() > 0 && shaped.getGlyphId(0) != 0 && shaped.getFont(0).sourceIdentifier == font.sourceIdentifier
+    } else paint.hasGlyph(String(Character.toChars(point)))
+
     fun select(
         weight: Int,
         italic: Boolean,
@@ -60,7 +72,7 @@ internal actual class SvgResolvedFont(
             val slant = if (effItalic) FontStyle.FONT_SLANT_ITALIC else FontStyle.FONT_SLANT_UPRIGHT
             Typeface.CustomFallbackBuilder(family).setStyle(FontStyle(effWeight, slant)).build()
         }
-        return AndroidTypefaceChoice(tf, variationAxes)
+        return AndroidTypefaceChoice(tf, variationAxes, this)
     }
 }
 
@@ -74,6 +86,7 @@ internal actual fun svgLoadFont(bytes: ByteArray, weight: Int, italic: Boolean):
     val defaultTypeface = Typeface.CustomFallbackBuilder(family).setStyle(FontStyle(weight, slant)).build()
     SvgResolvedFont(
         family = family,
+        font = font,
         intrinsicWeight = font.style.weight,
         intrinsicItalic = font.style.slant == FontStyle.FONT_SLANT_ITALIC,
         variationAxes = axes,
@@ -97,15 +110,17 @@ internal fun textTypeface(
     synthesizeWeight: Boolean,
     synthesizeStyle: Boolean,
     resources: SvgFontResources?,
+    matching: SvgDocumentFonts,
 ): AndroidTypefaceChoice {
     var genericAliasBase: Typeface? = null
-    for (candidate in family?.let(::svgFontFamilies).orEmpty()) {
-        textTypeface(candidate, weight, italic, synthesizeWeight, synthesizeStyle, resources)?.let { return it }
+    for (candidate in matching.families(family)) {
+        textTypeface(candidate, weight, italic, synthesizeWeight, synthesizeStyle, resources, matching)?.let { return it }
         if (!candidate.quoted && genericAliasBase == null) {
             val lower = candidate.name.lowercase(Locale.ROOT)
             if (lower == "arial" || lower == "helvetica") genericAliasBase = Typeface.SANS_SERIF
         }
     }
+    matching.work.lookup()
     return selectSystemTypeface(genericAliasBase ?: Typeface.DEFAULT, weight, italic, synthesizeWeight, synthesizeStyle)
 }
 
@@ -116,10 +131,15 @@ internal fun textTypeface(
     synthesizeWeight: Boolean,
     synthesizeStyle: Boolean,
     resources: SvgFontResources?,
+    matching: SvgDocumentFonts,
 ): AndroidTypefaceChoice? {
-    resources?.resolve(candidate, weight, italic)?.let {
-        return it.select(weight, italic, synthesizeWeight, synthesizeStyle)
+    matching.work.lookup(candidate.name)
+    resources?.resolve(candidate, weight, italic)?.let { parts ->
+        return parts.firstNotNullOfOrNull { part ->
+            if (part.covers(' '.code, matching.work)) part.face?.select(weight, italic, synthesizeWeight, synthesizeStyle) else null
+        }
     }
+    if (resources != null) matching.work.lookup(candidate.name)
     val name = candidate.name.lowercase(Locale.ROOT)
     val key = SystemTypefaceChoiceKey(name, candidate.quoted, weight, italic, synthesizeWeight, synthesizeStyle)
     systemTypefaceChoiceCache[key]?.let { return it }
@@ -225,37 +245,102 @@ private fun ByteBuffer.tag(offset: Int): String = String(
     ),
 )
 
-internal fun sfntVariationAxes(buffer: ByteBuffer, ttcIndex: Int = 0): Set<String> {
-    val limit = buffer.limit()
-    if (limit < 12) return emptySet()
-    val dirOffset = if (buffer.tag(0) == "ttcf") {
-        if (limit < 16 || ttcIndex < 0) return emptySet()
-        val numFonts = buffer.u32(8)
-        val entryOffset = 12L + ttcIndex.toLong() * 4L
-        if (ttcIndex.toLong() >= numFonts || entryOffset + 4L > limit) return emptySet()
-        val dir = buffer.u32(entryOffset.toInt())
-        if (dir + 12L > limit) return emptySet()
+private fun ByteBuffer.sfntTable(ttcIndex: Int, name: String): IntRange? {
+    val limit = limit()
+    if (limit < 12) return null
+    val dirOffset = if (tag(0) == "ttcf") {
+        if (limit < 16 || ttcIndex < 0) return null
+        val entry = 12L + ttcIndex * 4L
+        if (ttcIndex >= u32(8) || entry + 4 > limit) return null
+        val dir = u32(entry.toInt())
+        if (dir + 12 > limit) return null
         dir.toInt()
     } else 0
-    val numTables = buffer.u16(dirOffset + 4)
-    val recordsStart = dirOffset.toLong() + 12L
-    var fvarOffset = -1
-    var fvarLength = 0
-    for (i in 0 until numTables) {
-        val rec = recordsStart + i.toLong() * 16L
-        if (rec + 16L > limit) break
-        val recInt = rec.toInt()
-        if (buffer.tag(recInt) == "fvar") {
-            val off = buffer.u32(recInt + 8)
-            val len = buffer.u32(recInt + 12)
-            if (off >= 0L && len >= 16L && off + len <= limit) {
-                fvarOffset = off.toInt()
-                fvarLength = len.toInt()
+    for (index in 0 until u16(dirOffset + 4)) {
+        val record = dirOffset + 12L + index * 16
+        if (record + 16 > limit) return null
+        val start = record.toInt()
+        if (tag(start) != name) continue
+        val offset = u32(start + 8)
+        val end = offset + u32(start + 12)
+        return if (end <= limit) offset.toInt() until end.toInt() else null
+    }
+    return null
+}
+
+// Android 29–30 expose neither the selected font of a text run nor a
+// per-font glyph lookup. Read the Unicode subtable directly, without a copy.
+private fun ByteBuffer.characterMap(ttcIndex: Int): AndroidCharacterMap? {
+    val table = sfntTable(ttcIndex, "cmap") ?: return null
+    val size = table.last + 1 - table.first
+    if (size < 4) return null
+    val records = u16(table.first + 2)
+    if (records > (size - 4) / 8) return null
+    var bmp: AndroidCharacterMap? = null
+    for (index in 0 until records) {
+        val record = table.first + 4 + 8 * index
+        val platform = u16(record)
+        val encoding = u16(record + 2)
+        if (platform != 0 && !(platform == 3 && (encoding == 1 || encoding == 10))) continue
+        val offset = u32(record + 4)
+        if (offset + 16 > size) continue
+        val start = table.first + offset.toInt()
+        when (val format = u16(start)) {
+            4 -> {
+                val length = u16(start + 2)
+                val count = u16(start + 6) / 2
+                if (offset + length <= size && 16 + count * 8 <= length) {
+                    bmp = AndroidCharacterMap(this, start, format, count, start + length)
+                }
             }
-            break
+            12, 13 -> {
+                val length = u32(start + 4)
+                val count = u32(start + 12)
+                if (offset + length <= size && 16 + count * 12 <= length) {
+                    return AndroidCharacterMap(this, start, format, count.toInt(), start + length.toInt())
+                }
+            }
         }
     }
-    if (fvarOffset < 0) return emptySet()
+    return bmp
+}
+
+private class AndroidCharacterMap(
+    private val data: ByteBuffer, private val start: Int, private val format: Int, private val count: Int, private val end: Int,
+) {
+    fun contains(point: Int): Boolean {
+        var low = 0
+        var high = count
+        while (low < high) {
+            val mid = (low + high) ushr 1
+            val last = if (format == 4) data.u16(start + 14 + mid * 2).toLong() else data.u32(start + 20 + mid * 12)
+            if (last < point) low = mid + 1 else high = mid
+        }
+        if (low == count) return false
+        if (format != 4) {
+            val group = start + 16 + low * 12
+            val first = data.u32(group)
+            return first <= point && (data.u32(group + 8) != 0L || format == 12 && first < point)
+        }
+        val segment = start + 16 + 2 * (count + low)
+        val first = data.u16(segment)
+        if (point < first) return false
+        val delta = data.u16(segment + count * 2)
+        val offset = segment + count * 4
+        val range = data.u16(offset)
+        if (range == 0) return ((point + delta) and 0xffff) != 0
+        val glyph = offset.toLong() + range + 2 * (point - first)
+        if (glyph + 2 > end) return false
+        val id = data.u16(glyph.toInt())
+        return id != 0 && ((id + delta) and 0xffff) != 0
+    }
+}
+
+internal fun sfntVariationAxes(buffer: ByteBuffer, ttcIndex: Int = 0): Set<String> {
+    val table = buffer.sfntTable(ttcIndex, "fvar") ?: return emptySet()
+    val fvarOffset = table.first
+    val fvarLength = table.last + 1 - table.first
+    if (fvarLength < 16) return emptySet()
     val axesArrayOffset = buffer.u16(fvarOffset + 4)
     val axisCount = buffer.u16(fvarOffset + 8).coerceAtMost(64)
     val axisSize = buffer.u16(fvarOffset + 10)
@@ -264,7 +349,7 @@ internal fun sfntVariationAxes(buffer: ByteBuffer, ttcIndex: Int = 0): Set<Strin
     return buildSet {
         for (i in 0 until axisCount) {
             val axisPos = fvarOffset.toLong() + axesArrayOffset.toLong() + i.toLong() * axisSize.toLong()
-            if (axisPos + 4L > fvarEnd || axisPos + 4L > limit) break
+            if (axisPos + 4L > fvarEnd) break
             add(buffer.tag(axisPos.toInt()))
         }
     }
