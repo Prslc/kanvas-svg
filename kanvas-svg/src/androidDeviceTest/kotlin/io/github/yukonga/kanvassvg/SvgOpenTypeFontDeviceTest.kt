@@ -1,14 +1,75 @@
 package io.github.yukonga.kanvassvg
 
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.os.Build
 import android.util.Base64
 import androidx.compose.ui.graphics.asAndroidBitmap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SvgOpenTypeFontDeviceTest {
+    @Test
+    fun systemVariationCacheMatchesPlatformAndKeepsUnsupportedAxesUnapplied() {
+        fun checkFace(base: Typeface, settings: String) {
+            val choice = AndroidTypefaceChoice(base, null)
+            fun paint() = Paint().apply {
+                typeface = base
+                textSize = 36f
+            }
+            val reference = paint()
+            val supported = reference.setFontVariationSettings(settings)
+            val first = paint()
+            assertEquals(supported, first.applySvgFontVariations(choice, settings))
+            val second = paint()
+            assertEquals(supported, second.applySvgFontVariations(choice, settings))
+            if (supported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                assertSame(first.typeface, second.typeface)
+            } else {
+                assertEquals(reference.fontVariationSettings, second.fontVariationSettings)
+            }
+            val text = "Sample 123"
+            assertEquals(reference.measureText(text), second.measureText(text), 0f)
+        }
+        for (settings in listOf("'wght' 675", "'wght' 350", "'ZZZZ' 42", "'wght' 675")) {
+            checkFace(Typeface.SANS_SERIF, settings)
+            checkFace(Typeface.MONOSPACE, settings)
+        }
+    }
+
+    @Test
+    fun repeatedSystemVariationsPreserveGlyphsAcrossSizesAndWeights() {
+        fun pixels(weight: Int, size: Int): IntArray {
+            val bitmap = requireNotNull(renderSvgImage(
+                """
+                <svg xmlns="http://www.w3.org/2000/svg" width="180" height="48">
+                  <text x="2" y="38" font-family="sans-serif" font-size="$size"
+                        style="font-variation-settings: 'wght' $weight">Sample 123</text>
+                </svg>
+                """.trimIndent(), renderOptions = SvgRenderOptions { maxRasterScale = 1f },
+            )).bitmap.asAndroidBitmap()
+            try {
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                return pixels
+            } finally {
+                bitmap.recycle()
+            }
+        }
+
+        val first = pixels(675, 24)
+        assertFalse(first.contentEquals(pixels(675, 14)))
+        val probe = Paint().apply { typeface = Typeface.SANS_SERIF }
+        if (probe.setFontVariationSettings("'wght' 350")) {
+            assertFalse(first.contentEquals(pixels(350, 24)))
+        }
+        assertTrue(first.contentEquals(pixels(675, 24)))
+    }
+
     @Test
     fun compositeFaceUsesOnlyTheRangeContainingTheCharacter() {
         val loads = mutableListOf<String>()
