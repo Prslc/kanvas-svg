@@ -1,5 +1,7 @@
 package io.github.yukonga.kanvassvg
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.Typeface
@@ -43,29 +45,43 @@ class SvgOpenTypeFontDeviceTest {
 
     @Test
     fun repeatedSystemVariationsPreserveGlyphsAcrossSizesAndWeights() {
-        fun pixels(weight: Int, size: Int): IntArray {
-            val bitmap = requireNotNull(renderSvgImage(
-                """
-                <svg xmlns="http://www.w3.org/2000/svg" width="180" height="48">
-                  <text x="2" y="38" font-family="sans-serif" font-size="$size"
-                        style="font-variation-settings: 'wght' $weight">Sample 123</text>
-                </svg>
-                """.trimIndent(), renderOptions = SvgRenderOptions { maxRasterScale = 1f },
-            )).bitmap.asAndroidBitmap()
+        val text = "Sample 123"
+        fun Bitmap.readAndRecycle(): IntArray {
             try {
-                val pixels = IntArray(bitmap.width * bitmap.height)
-                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val pixels = IntArray(width * height)
+                getPixels(pixels, 0, width, 0, 0, width, height)
                 return pixels
             } finally {
-                bitmap.recycle()
+                recycle()
             }
         }
 
+        fun platformPixels(weight: Int): IntArray {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                typeface = Typeface.SANS_SERIF
+                textSize = 24f
+                setFontVariationSettings("'wght' $weight")
+            }
+            val bitmap = Bitmap.createBitmap(180, 48, Bitmap.Config.ARGB_8888)
+            Canvas(bitmap).drawText(text, 2f, 38f, paint)
+            return bitmap.readAndRecycle()
+        }
+
+        fun pixels(weight: Int, size: Int) = requireNotNull(renderSvgImage(
+            """
+            <svg xmlns="http://www.w3.org/2000/svg" width="180" height="48">
+              <text x="2" y="38" font-family="sans-serif" font-size="$size"
+                    style="font-variation-settings: 'wght' $weight">$text</text>
+            </svg>
+            """.trimIndent(), renderOptions = SvgRenderOptions { maxRasterScale = 1f },
+        )).bitmap.asAndroidBitmap().readAndRecycle()
+
         val first = pixels(675, 24)
         assertFalse(first.contentEquals(pixels(675, 14)))
-        val probe = Paint().apply { typeface = Typeface.SANS_SERIF }
-        if (probe.setFontVariationSettings("'wght' 350")) {
-            assertFalse(first.contentEquals(pixels(350, 24)))
+        // Only a fallback font might support wght, leaving these Latin glyphs unchanged.
+        val lighter = pixels(350, 24)
+        if (!platformPixels(675).contentEquals(platformPixels(350))) {
+            assertFalse(first.contentEquals(lighter))
         }
         assertTrue(first.contentEquals(pixels(675, 24)))
     }
