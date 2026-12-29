@@ -8,6 +8,7 @@ import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.Rect
 import android.graphics.RectF
+import android.graphics.Typeface
 import android.graphics.fonts.Font
 import android.graphics.text.MeasuredText
 import android.graphics.text.PositionedGlyphs
@@ -17,6 +18,7 @@ import android.icu.lang.UProperty
 import android.icu.text.BreakIterator
 import android.os.Build
 import android.os.LocaleList
+import android.util.LruCache
 import androidx.compose.ui.graphics.PathSegment
 import androidx.compose.ui.graphics.asComposePath
 import io.github.yukonga.kanvassvg.graphics.Canvas as SvgCanvas
@@ -30,6 +32,8 @@ import java.util.Locale
 import java.util.WeakHashMap
 
 private const val MAX_ANDROID_FONT_METADATA_CACHE = 128
+private const val MAX_ANDROID_VARIATION_CACHE = 32
+private const val MAX_CACHED_VARIATION_SETTINGS_LENGTH = 128
 private val androidFontMetadataLock = Any()
 private val androidColorFontCache = WeakHashMap<Font, Boolean>()
 private val androidCentralBaselineRatioCache = WeakHashMap<Font, Float>()
@@ -1910,6 +1914,28 @@ private class TextCurve(reference: SvgTextPath, private val step: () -> Unit) {
     }
 }
 
+// Creating a variation also creates a new native font collection. Reuse only immutable
+// system faces, never Paint instances or fonts supplied by a document's resolver.
+private data class VariationKey(val base: Typeface, val settings: String)
+private val systemVariations = LruCache<VariationKey, Typeface>(MAX_ANDROID_VARIATION_CACHE)
+
+internal fun Paint.applySvgFontVariations(choice: AndroidTypefaceChoice, settings: String): Boolean {
+    // LegacyGlyphs copies Paint.fontVariationSettings, which assigning a Typeface alone does not set.
+    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S || choice.variationAxes != null ||
+        settings.length > MAX_CACHED_VARIATION_SETTINGS_LENGTH
+    ) {
+        return setFontVariationSettings(settings)
+    }
+    val key = VariationKey(choice.typeface, settings)
+    systemVariations.get(key)?.let {
+        typeface = it
+        return true
+    }
+    if (!setFontVariationSettings(settings)) return false
+    systemVariations.put(key, typeface)
+    return true
+}
+
 private data class TextFont(
     val family: String?,
     val size: Float,
@@ -1971,7 +1997,8 @@ private data class TextFont(
             if (opticalSizing && knownAxes != null && "opsz" in knownAxes) put("opsz", size)
             putAll(variations)
         }
-        val variationsApplied = mergedVariations.isNotEmpty() && setFontVariationSettings(
+        val variationsApplied = mergedVariations.isNotEmpty() && applySvgFontVariations(
+            choice,
             mergedVariations.entries.joinToString(", ") { (tag, value) -> "'$tag' $value" },
         )
         val enabledFeatures = features.resolve(this@TextFont.letterSpacing != 0f)

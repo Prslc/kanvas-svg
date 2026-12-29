@@ -1,14 +1,91 @@
 package io.github.yukonga.kanvassvg
 
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.os.Build
 import android.util.Base64
 import androidx.compose.ui.graphics.asAndroidBitmap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SvgOpenTypeFontDeviceTest {
+    @Test
+    fun systemVariationCacheMatchesPlatformAndKeepsUnsupportedAxesUnapplied() {
+        fun checkFace(base: Typeface, settings: String) {
+            val choice = AndroidTypefaceChoice(base, null)
+            fun paint() = Paint().apply {
+                typeface = base
+                textSize = 36f
+            }
+            val reference = paint()
+            val supported = reference.setFontVariationSettings(settings)
+            val first = paint()
+            assertEquals(supported, first.applySvgFontVariations(choice, settings))
+            val second = paint()
+            assertEquals(supported, second.applySvgFontVariations(choice, settings))
+            if (supported && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                assertSame(first.typeface, second.typeface)
+            } else {
+                assertEquals(reference.fontVariationSettings, second.fontVariationSettings)
+            }
+            val text = "Sample 123"
+            assertEquals(reference.measureText(text), second.measureText(text), 0f)
+        }
+        for (settings in listOf("'wght' 675", "'wght' 350", "'ZZZZ' 42", "'wght' 675")) {
+            checkFace(Typeface.SANS_SERIF, settings)
+            checkFace(Typeface.MONOSPACE, settings)
+        }
+    }
+
+    @Test
+    fun repeatedSystemVariationsPreserveGlyphsAcrossSizesAndWeights() {
+        val text = "Sample 123"
+        fun Bitmap.readAndRecycle(): IntArray {
+            try {
+                val pixels = IntArray(width * height)
+                getPixels(pixels, 0, width, 0, 0, width, height)
+                return pixels
+            } finally {
+                recycle()
+            }
+        }
+
+        fun platformPixels(weight: Int): IntArray {
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
+                typeface = Typeface.SANS_SERIF
+                textSize = 24f
+                setFontVariationSettings("'wght' $weight")
+            }
+            val bitmap = Bitmap.createBitmap(180, 48, Bitmap.Config.ARGB_8888)
+            Canvas(bitmap).drawText(text, 2f, 38f, paint)
+            return bitmap.readAndRecycle()
+        }
+
+        fun pixels(weight: Int, size: Int) = requireNotNull(renderSvgImage(
+            """
+            <svg xmlns="http://www.w3.org/2000/svg" width="180" height="48">
+              <text x="2" y="38" font-family="sans-serif" font-size="$size"
+                    style="font-variation-settings: 'wght' $weight">$text</text>
+            </svg>
+            """.trimIndent(), renderOptions = SvgRenderOptions { maxRasterScale = 1f },
+        )).bitmap.asAndroidBitmap().readAndRecycle()
+
+        val first = pixels(675, 24)
+        assertFalse(first.contentEquals(pixels(675, 14)))
+        // Only a fallback font might support wght, leaving these Latin glyphs unchanged.
+        val lighter = pixels(350, 24)
+        if (!platformPixels(675).contentEquals(platformPixels(350))) {
+            assertFalse(first.contentEquals(lighter))
+        }
+        assertTrue(first.contentEquals(pixels(675, 24)))
+    }
+
     @Test
     fun compositeFaceUsesOnlyTheRangeContainingTheCharacter() {
         val loads = mutableListOf<String>()
