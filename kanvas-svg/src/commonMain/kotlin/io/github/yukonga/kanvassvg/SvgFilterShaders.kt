@@ -475,7 +475,12 @@ internal object SvgFilterShaders {
         }
     """
 
-    const val MORPHOLOGY_1D: String = """
+    const val MAX_MORPHOLOGY_RADIUS = 32
+    val MORPHOLOGY_1D = morphology1D(MAX_MORPHOLOGY_RADIUS)
+
+    // SkSL and AGSL require a constant loop bound. A raster pipeline may execute
+    // masked-off loop bodies as well, so bound its program by the actual kernel.
+    fun morphology1D(radiusLimit: Int): String = """
         uniform shader src;
         uniform float4 bounds; // left, top, right, bottom
         uniform float4 params; // x=stepX, y=stepY, z=radius(int 1..32), w=dilate(0/1)
@@ -485,7 +490,7 @@ internal object SvgFilterShaders {
             float radius = params.z;
             float dilate = params.w;
             float4 acc = dilate > 0.5 ? float4(0.0) : float4(1.0);
-            for (int i = -32; i <= 32; i++) {
+            for (int i = -$radiusLimit; i <= $radiusLimit; i++) {
                 float fi = float(i);
                 if (fi < -radius || fi > radius) continue;
                 float2 p = coord + float2(fi * params.x, fi * params.y);

@@ -309,10 +309,10 @@ private class FilterGraph(
         }
     }
 
-    private fun allocate(count: Int): LongArray {
+    private fun allocate(count: Int, scratch: LongArray? = null): LongArray {
         samples -= count
         require(samples >= 0) { "SVG filter sample limit exceeded" }
-        return LongArray(count)
+        return scratch ?: LongArray(count)
     }
 
     private inline fun raster(
@@ -703,47 +703,58 @@ private class FilterGraph(
         }
         var real = materialize(input.inRegion(extent))
         if (horizontal > 0) real = morphologyAxis(real, horizontal, srgb, horizontal = true, dilate)
-        if (vertical > 0) real = morphologyAxis(real, vertical, srgb, horizontal = false, dilate)
+        // The first pass owns its plane. Buffer a complete column before overwriting it;
+        // a lone vertical pass must not overwrite a named input that another step can read.
+        if (vertical > 0) real = morphologyAxis(real, vertical, srgb, horizontal = false, dilate, if (horizontal > 0) real.data else null)
         return real.inRegion(region)
     }
 
-    private fun morphologyAxis(input: FilterPlane, radius: Int, srgb: Boolean, horizontal: Boolean, dilate: Boolean): FilterPlane {
+    private fun morphologyAxis(
+        input: FilterPlane, radius: Int, srgb: Boolean, horizontal: Boolean, dilate: Boolean, scratch: LongArray? = null,
+    ): FilterPlane {
         val region = input.extent
         val length = if (horizontal) region.width else region.height
         val lines = if (horizontal) region.height else region.width
         if (!dilate && 2L * radius >= length) return FilterPlane(region, srgb = srgb)
         budget.charge(8L * region.area)
         val row = allocate(length)
-        val data = allocate(region.area)
-        val deque = IntArray(length)
+        val data = allocate(region.area, scratch)
         val stride = if (horizontal) 1 else region.width
         val from = if (dilate) 0 else radius
-        val until = if (dilate) length else length - radius
+        val until = length - from
+        val span = 2 * radius + 1
         for (line in 0 until lines) {
             val start = if (horizontal) line * region.width else line
             for (p in 0 until length) {
                 row[p] = if (horizontal) input.pixel(region.left + p, region.top + line, srgb)
                 else input.pixel(region.left + line, region.top + p, srgb)
             }
-            for (shift in BLUE..ALPHA step 16) {
-                var head = 0
-                var tail = 0
-                var next = 0
-                for (p in from until until) {
-                    while (head < tail && deque[head] < p - radius) head++
-                    val end = min(length - 1, p + radius)
-                    while (next <= end) {
-                        val value = channel(row[next], shift)
-                        while (head < tail) {
-                            val last = channel(row[deque[tail - 1]], shift)
-                            if (if (dilate) last > value else last < value) break
-                            tail--
-                        }
-                        deque[tail++] = next++
-                    }
-                    val index = start + p * stride
-                    data[index] = data[index] or (channel(row[deque[head]], shift).toLong() shl shift)
+            // Filter Effects 1 §9.17: transparent black outside the input makes the
+            // erosion border zero. Fresh storage is zeroed; a reused column isn't.
+            if (scratch != null && !dilate) {
+                for (p in 0 until radius) {
+                    data[start + p * stride] = 0L
+                    data[start + (length - 1 - p) * stride] = 0L
                 }
+            }
+            // Every window in a block of at most 2r+1 outputs contains the same pivot.
+            // Build suffix extrema up to it, then accumulate prefixes to its right.
+            // The next block starts reading strictly after the overwritten suffix.
+            var first = from
+            while (first < until) {
+                val end = min(until, first + span)
+                val pivot = max(0, end - 1 - radius)
+                for (p in pivot - 1 downTo max(0, first - radius)) {
+                    row[p] = extrema(row[p], row[p + 1], dilate)
+                }
+                var right = row[pivot]
+                var next = pivot + 1
+                for (p in first until end) {
+                    val last = min(length - 1, p + radius)
+                    while (next <= last) right = extrema(right, row[next++], dilate)
+                    data[start + p * stride] = extrema(row[max(0, p - radius)], right, dilate)
+                }
+                first = end
             }
         }
         return FilterPlane(region, data = data, srgb = srgb)
@@ -1442,6 +1453,19 @@ private fun straight(pixel: Long, shift: Int): Double {
 
 private fun packed(a: Int, r: Int, g: Int, b: Int): Long =
     (a.toLong() shl ALPHA) or (r.toLong() shl RED) or (g.toLong() shl GREEN) or b.toLong()
+
+// Four unsigned 16-bit comparisons at once. Setting each minuend's high bit
+// prevents any borrow across channels. When the high bits differ, the larger
+// channel is simply the one with that bit set. Expand the winners to lane masks.
+private const val LANE_LOW_BITS = 0x7fff7fff7fff7fffL
+
+private fun extrema(p: Long, q: Long, dilate: Boolean): Long {
+    val differing = p xor q
+    val compareLow = (p or LANE_LOW_BITS.inv()) - (q and LANE_LOW_BITS)
+    val winners = ((compareLow and differing.inv()) or (p and differing)) and LANE_LOW_BITS.inv()
+    val mask = (winners ushr 15) * CHANNEL_MAX
+    return (if (dilate) q else p) xor (differing and mask)
+}
 
 private fun packNormalized(a: Double, r: Double, g: Double, b: Double): Long {
     val alpha = quantize(a)

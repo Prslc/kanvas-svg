@@ -99,6 +99,22 @@ class SvgAndroidFilterChannelParityDeviceTest {
     }
 
     @Test
+    fun mergingAShiftedAlphaBlurStillConvertsTheColoredForeground() {
+        compare(
+            """
+                <feGaussianBlur in="SourceAlpha" stdDeviation="1 0"/>
+                <feOffset dx="20" result="shade"/>
+                <feMerge><feMergeNode in="shade"/><feMergeNode in="SourceGraphic"/></feMerge>
+            """,
+            """
+                <rect width="16" height="64" fill="blue"/>
+                <rect x="20" width="16" height="64" fill="red" fill-opacity=".5"/>
+            """,
+            8 to 0xff0000ff.toInt(), 28 to 0xffbc0000.toInt(), 63 to 0,
+        )
+    }
+
+    @Test
     fun oppositeOffsetsDoNotRestorePixelsOutsideTheIntermediateRegion() {
         compare(
             """<feOffset dx="16"/><feOffset dx="-16"/>""",

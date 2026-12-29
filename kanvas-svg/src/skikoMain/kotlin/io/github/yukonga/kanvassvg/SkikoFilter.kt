@@ -50,7 +50,10 @@ private val linearArithmeticEffect: RuntimeEffect? by lazy { compileSksl(SvgFilt
 private val linearCompositeEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.LINEAR_COMPOSITE) }
 private val linearDropShadowEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.LINEAR_DROP_SHADOW) }
 private val componentTransferLutEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.COMPONENT_TRANSFER_LUT) }
-private val morphologyEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.MORPHOLOGY_1D) }
+// Both axes share the same bounded set of immutable programs; only uniforms differ.
+private val morphologyEffects by lazy {
+    Array(SvgFilterShaders.MAX_MORPHOLOGY_RADIUS) { i -> lazy { compileSksl(SvgFilterShaders.morphology1D(i + 1)) } }
+}
 private val turbulenceEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.TURBULENCE) }
 private val displacementMapEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.DISPLACEMENT_MAP) }
 private val displacementFloodEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.DISPLACEMENT_FLOOD) }
@@ -374,20 +377,23 @@ private fun buildSvgImageFilter(
     fun linearMorphology(op: PlatformFilterOp.Morphology, index: Int): ImageFilter? {
         // Skiko's runtime filter cannot declare a sampling halo. Request the entire input
         // surface, or fall back if a later crop/transform could discard required neighbors.
-        if (!useCropRects || op.region != graph.sourceRegion || op.radiusX > 32 || op.radiusY > 32) return null
+        if (!useCropRects || op.region != graph.sourceRegion ||
+            maxOf(op.radiusX, op.radiusY) > SvgFilterShaders.MAX_MORPHOLOGY_RADIUS
+        ) return null
         if (index != graph.outputIndex && (graph.needsIntermediateCrop || graph.ops.any { it.region != fullSurface })) return null
-        val effect = morphologyEffect ?: return null
         var current = inputFilter(op.input)
-        fun pass(dx: Float, dy: Float, radius: Int) {
+        fun pass(dx: Float, dy: Float, radius: Int): Boolean {
+            val effect = morphologyEffects[radius - 1].value ?: return false
             val builder = RuntimeShaderBuilder(effect).also(owned::add)
             val bounds = graph.sourceRegion
             builder.uniform("bounds", bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
             builder.uniform("params", dx, dy, radius.toFloat(), if (op.dilate) 1f else 0f)
             builder.uniform("linearSpace", 1f)
             current = ImageFilter.makeRuntimeShader(builder, "src", current).also(owned::add)
+            return true
         }
-        if (op.radiusX > 0) pass(1f, 0f, op.radiusX)
-        if (op.radiusY > 0) pass(0f, 1f, op.radiusY)
+        if (op.radiusX > 0 && !pass(1f, 0f, op.radiusX)) return null
+        if (op.radiusY > 0 && !pass(0f, 1f, op.radiusY)) return null
         return current?.let { applyCrop(it, op.region) }
     }
 
@@ -420,7 +426,7 @@ private fun buildSvgImageFilter(
                 val sy = op.sigmaY * invScaleY
                 if (sx <= 0f && sy <= 0f) {
                     ImageFilter.makeOffset(0f, 0f, inputFilter(op.input), crop).also(owned::add)
-                } else if (op.srgb) {
+                } else if (op.srgb || graph.isAlphaOnly(op.input)) {
                     ImageFilter.makeBlur(sx, sy, tile, inputFilter(op.input), crop).also(owned::add)
                 } else {
                     val linIn = wrapSrgbToLinear(inputFilter(op.input)) ?: return null

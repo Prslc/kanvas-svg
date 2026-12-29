@@ -216,21 +216,52 @@ internal class PlatformSvgFilterGraph(
     val outputIndex: Int,
     val estimatedWork: Long,
 ) {
-    // Filter Effects 1 §9.4: even full-surface intermediate results must be clipped before
-    // a later primitive can sample beyond their edges (e.g. two opposite offsets).
-    val needsIntermediateCrop = ops.any { op ->
-        when (op) {
-            is PlatformFilterOp.Offset -> op.input >= 0 && (op.dx != 0f || op.dy != 0f)
-            is PlatformFilterOp.GaussianBlur -> op.input >= 0 && (op.sigmaX > 0f || op.sigmaY > 0f)
-            is PlatformFilterOp.DropShadow -> op.input >= 0 && (op.dx != 0f || op.dy != 0f || op.sigmaX > 0f || op.sigmaY > 0f)
-            is PlatformFilterOp.Morphology -> op.input >= 0 && (op.radiusX > 0 || op.radiusY > 0)
-            is PlatformFilterOp.DisplacementMap -> op.input >= 0 && (op.scaleX != 0f || op.scaleY != 0f)
-            is PlatformFilterOp.ConvolveMatrix -> op.input >= 0
-            is PlatformFilterOp.Lighting -> op.input >= 0
-            is PlatformFilterOp.Tile -> op.input >= 0
-            is PlatformFilterOp.Flood, is PlatformFilterOp.Turbulence, is PlatformFilterOp.ColorMatrix,
-            is PlatformFilterOp.ComponentTransfer, is PlatformFilterOp.Blend, is PlatformFilterOp.Composite,
-            is PlatformFilterOp.Merge -> false
+    // Filter Effects 1 §9.4: a spatial operation can read beyond the hard clip.
+    // Mark its actual input, not every result in the graph. Point operations only
+    // read the output pixel and cannot bring an out-of-bounds sample back inside.
+    private var crops: BooleanArray? = null
+    val needsIntermediateCrop: Boolean get() = crops != null
+    fun needsCrop(index: Int): Boolean = crops?.get(index) == true
+
+    // SourceAlpha is premultiplied black. These operations cannot introduce RGB,
+    // so neither transfer curve changes any channel. Never infer this from pixels.
+    private var alphaOnly: BooleanArray? = null
+    fun isAlphaOnly(ref: Int): Boolean = ref == PLATFORM_FILTER_SOURCE_ALPHA || ref >= 0 && alphaOnly?.get(ref) == true
+
+    init {
+        for ((index, op) in ops.withIndex()) {
+            val spatialInput = when (op) {
+                is PlatformFilterOp.Offset -> op.input.takeIf { op.dx != 0f || op.dy != 0f }
+                is PlatformFilterOp.GaussianBlur -> op.input.takeIf { op.sigmaX > 0f || op.sigmaY > 0f }
+                is PlatformFilterOp.DropShadow -> op.input.takeIf { op.dx != 0f || op.dy != 0f || op.sigmaX > 0f || op.sigmaY > 0f }
+                is PlatformFilterOp.Morphology -> op.input.takeIf { op.radiusX > 0 || op.radiusY > 0 }
+                is PlatformFilterOp.DisplacementMap -> op.input.takeIf { op.scaleX != 0f || op.scaleY != 0f }
+                is PlatformFilterOp.ConvolveMatrix -> op.input
+                is PlatformFilterOp.Lighting -> op.input
+                is PlatformFilterOp.Tile -> op.input
+                is PlatformFilterOp.Flood, is PlatformFilterOp.Turbulence, is PlatformFilterOp.ColorMatrix,
+                is PlatformFilterOp.ComponentTransfer, is PlatformFilterOp.Blend, is PlatformFilterOp.Composite,
+                is PlatformFilterOp.Merge -> null
+            }
+            if (spatialInput != null && spatialInput >= 0) {
+                val flags = crops ?: BooleanArray(ops.size).also { crops = it }
+                flags[spatialInput] = true
+            }
+            val preservesAlphaOnly = when (op) {
+                is PlatformFilterOp.Offset -> isAlphaOnly(op.input)
+                is PlatformFilterOp.GaussianBlur -> isAlphaOnly(op.input)
+                is PlatformFilterOp.Morphology -> isAlphaOnly(op.input)
+                is PlatformFilterOp.Tile -> isAlphaOnly(op.input)
+                is PlatformFilterOp.Merge -> op.inputs.all { isAlphaOnly(it) }
+                is PlatformFilterOp.Flood, is PlatformFilterOp.Turbulence, is PlatformFilterOp.ColorMatrix,
+                is PlatformFilterOp.ComponentTransfer, is PlatformFilterOp.Blend, is PlatformFilterOp.Composite,
+                is PlatformFilterOp.DisplacementMap, is PlatformFilterOp.ConvolveMatrix, is PlatformFilterOp.Lighting,
+                is PlatformFilterOp.DropShadow -> false
+            }
+            if (preservesAlphaOnly) {
+                val flags = alphaOnly ?: BooleanArray(ops.size).also { alphaOnly = it }
+                flags[index] = true
+            }
         }
     }
 }

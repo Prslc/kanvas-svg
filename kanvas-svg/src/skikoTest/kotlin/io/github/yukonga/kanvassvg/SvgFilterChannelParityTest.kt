@@ -53,6 +53,81 @@ class SvgFilterChannelParityTest {
     }
 
     @Test
+    fun morphologyMatchesEveryWindowIncludingShortFinalBlocksAndTransparentBorders() = svgRasterTest {
+        val width = 13
+        val height = 8
+        fun rgb(x: Int, y: Int) = ((x * 37 + y * 13) % 256 shl 16) or
+            ((x * 11 + y * 79) % 256 shl 8) or ((x * 53 + y * 7) % 256)
+        val source = buildString {
+            for (y in 0 until height) for (x in 0 until width) {
+                val color = rgb(x, y).toString(16).padStart(6, '0')
+                append("<rect x='$x' y='$y' width='1' height='1' fill='#$color'/>")
+            }
+        }
+        for (dilate in listOf(true, false)) for ((rx, ry) in listOf(2 to 1, 1 to 3, 13 to 2)) {
+            val op = if (dilate) "dilate" else "erode"
+            val doc = parseSvgDocumentResult("""
+                <svg xmlns="http://www.w3.org/2000/svg" width="$width" height="$height">
+                    <filter id="f" x="0" y="0" width="100%" height="100%" color-interpolation-filters="sRGB">
+                        <feMorphology operator="$op" radius="$rx $ry"/>
+                    </filter>
+                    <g filter="url(#f)">$source</g>
+                </svg>
+            """.trimIndent()).getOrThrow()
+            val pixels = doc.renderResult(SvgRenderOptions { softwareFiltering = true; maxRasterScale = 1f })
+                .getOrThrow().bitmap.toPixelMap()
+            // Independent 2D reference, not two separable passes. Outside samples are transparent black.
+            for (y in 0 until height) for (x in 0 until width) {
+                var expected = 0
+                for (shift in 0..24 step 8) {
+                    var channel = if (dilate) 0 else 255
+                    for (j in y - ry..y + ry) for (i in x - rx..x + rx) {
+                        val pixel = if (i in 0 until width && j in 0 until height) rgb(i, j) or (255 shl 24) else 0
+                        val sample = pixel ushr shift and 255
+                        channel = if (dilate) maxOf(channel, sample) else minOf(channel, sample)
+                    }
+                    expected = expected or (channel shl shift)
+                }
+                assertEquals(expected, pixels[x, y].toArgb(), "$op $rx $ry at $x,$y")
+            }
+        }
+    }
+
+    @Test
+    fun dilationUsesTheRequestedRadiusOnEachAxisAcrossRenders() = svgRasterTest {
+        for ((rx, ry) in listOf(3 to 2, 1 to 4, 2 to 3)) {
+            compare(
+                primitives = """<feMorphology operator="dilate" radius="$rx $ry"/>""",
+                source = """<rect x="32" y="32" width="1" height="1" fill="#00ff00"/>""",
+            ) { pixels ->
+                assertEquals(0xff00ff00.toInt(), pixels[32 - rx, 32 + ry].toArgb())
+                assertEquals(0xff00ff00.toInt(), pixels[32 + rx, 32 - ry].toArgb())
+                assertEquals(0, pixels[33 + rx, 32].toArgb())
+                assertEquals(0, pixels[32, 31 - ry].toArgb())
+            }
+        }
+    }
+
+    @Test
+    fun anAlphaOnlyBranchStillMergesColoredLayersInLinearLight() = svgRasterTest {
+        compare(
+            primitives = """
+                <feGaussianBlur in="SourceAlpha" stdDeviation="1 0"/>
+                <feOffset dx="20" result="shade"/>
+                <feMerge><feMergeNode in="shade"/><feMergeNode in="SourceGraphic"/></feMerge>
+            """,
+            source = """
+                <rect width="16" height="64" fill="blue"/>
+                <rect x="20" width="16" height="64" fill="red" fill-opacity=".5"/>
+            """,
+        ) { pixels ->
+            assertEquals(0xff0000ff.toInt(), pixels[8, 32].toArgb())
+            assertEquals(0xffbc0000.toInt(), pixels[28, 32].toArgb())
+            assertEquals(0, pixels[63, 32].toArgb())
+        }
+    }
+
+    @Test
     fun aNonpositiveMorphologyRadiusPreservesBothAxesAndTheNamedResult() = svgRasterTest {
         for (radius in listOf("1 0", "0 1", "1 -1", "-1 1")) {
             compare(

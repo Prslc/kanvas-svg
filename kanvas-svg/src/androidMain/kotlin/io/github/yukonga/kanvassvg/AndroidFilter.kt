@@ -36,7 +36,7 @@ import kotlin.math.roundToInt
 
 // Amortize HardwareRenderer/ImageReader synchronization only on non-trivial offscreen surfaces.
 private const val ANDROID_OFFSCREEN_GPU_MIN_PIXELS = 4_096L
-private const val ANDROID_MORPHOLOGY_MAX_RADIUS = 32
+private const val ANDROID_MORPHOLOGY_MAX_RADIUS = SvgFilterShaders.MAX_MORPHOLOGY_RADIUS
 private const val ANDROID_PER_PRIMITIVE_MAX_OPS = 32
 
 internal var androidTier1FilterExecutions: Int = 0
@@ -416,8 +416,11 @@ private object AndroidRenderEffectBuilder {
         fun nonNullEffect(ref: Int): RenderEffect =
             inputEffect(ref) ?: RenderEffect.createOffsetEffect(0f, 0f)
 
-        fun toLinear(input: RenderEffect?): RenderEffect? =
-            if (!hasAgsl) null else AndroidAgslShaders.srgbToLinearEffect(input)
+        fun linearInput(ref: Int): RenderEffect? = when {
+            graph.isAlphaOnly(ref) -> nonNullEffect(ref)
+            hasAgsl -> AndroidAgslShaders.srgbToLinearEffect(inputEffect(ref))
+            else -> null
+        }
 
         fun toSrgb(input: RenderEffect): RenderEffect? =
             if (!hasAgsl) null else AndroidAgslShaders.linearToSrgbEffect(input)
@@ -444,10 +447,10 @@ private object AndroidRenderEffectBuilder {
                     }
                     if (op.sigmaX <= 0f && op.sigmaY <= 0f) {
                         nonNullEffect(op.input)
-                    } else if (op.srgb) {
+                    } else if (op.srgb || graph.isAlphaOnly(op.input)) {
                         blurEffect(op.sigmaX, op.sigmaY, tile, inputEffect(op.input))
                     } else {
-                        val linIn = toLinear(inputEffect(op.input)) ?: return null
+                        val linIn = linearInput(op.input) ?: return null
                         val blurred = blurEffect(op.sigmaX, op.sigmaY, tile, linIn)
                         toSrgb(blurred) ?: return null
                     }
@@ -457,7 +460,7 @@ private object AndroidRenderEffectBuilder {
                     if (op.srgb) {
                         dropShadowEffect(op.dx, op.dy, op.sigmaX, op.sigmaY, op.colorArgb, inputEffect(op.input), mask)
                     } else {
-                        val linIn = toLinear(inputEffect(op.input)) ?: return null
+                        val linIn = linearInput(op.input) ?: return null
                         val fa = Color.alpha(op.colorArgb)
                         val linR = (svgSrgbToLinearChannel(Color.red(op.colorArgb) / 255.0) * 255.0).roundToInt().coerceIn(0, 255)
                         val linG = (svgSrgbToLinearChannel(Color.green(op.colorArgb) / 255.0) * 255.0).roundToInt().coerceIn(0, 255)
@@ -493,8 +496,8 @@ private object AndroidRenderEffectBuilder {
                     if (op.srgb) {
                         RenderEffect.createBlendModeEffect(nonNullEffect(op.second), nonNullEffect(op.first), mode)
                     } else {
-                        val linFirst = toLinear(inputEffect(op.first)) ?: return null
-                        val linSecond = toLinear(inputEffect(op.second)) ?: return null
+                        val linFirst = linearInput(op.first) ?: return null
+                        val linSecond = linearInput(op.second) ?: return null
                         val blended = RenderEffect.createBlendModeEffect(linSecond, linFirst, mode)
                         toSrgb(blended) ?: return null
                     }
@@ -526,8 +529,8 @@ private object AndroidRenderEffectBuilder {
                         if (op.srgb) {
                             RenderEffect.createBlendModeEffect(nonNullEffect(op.second), nonNullEffect(op.first), mode)
                         } else {
-                            val linFirst = toLinear(inputEffect(op.first)) ?: return null
-                            val linSecond = toLinear(inputEffect(op.second)) ?: return null
+                            val linFirst = linearInput(op.first) ?: return null
+                            val linSecond = linearInput(op.second) ?: return null
                             val composited = RenderEffect.createBlendModeEffect(linSecond, linFirst, mode)
                             toSrgb(composited) ?: return null
                         }
@@ -535,16 +538,16 @@ private object AndroidRenderEffectBuilder {
                 }
                 is PlatformFilterOp.Merge -> {
                     if (op.inputs.isEmpty()) return null
-                    if (op.srgb) {
+                    if (op.srgb || graph.isAlphaOnly(index)) {
                         var merged = nonNullEffect(op.inputs[0])
                         for (i in 1 until op.inputs.size) {
                             merged = RenderEffect.createBlendModeEffect(merged, nonNullEffect(op.inputs[i]), AndroidBlendMode.SRC_OVER)
                         }
                         merged
                     } else {
-                        var merged = toLinear(inputEffect(op.inputs[0])) ?: return null
+                        var merged = linearInput(op.inputs[0]) ?: return null
                         for (i in 1 until op.inputs.size) {
-                            val layer = toLinear(inputEffect(op.inputs[i])) ?: return null
+                            val layer = linearInput(op.inputs[i]) ?: return null
                             merged = RenderEffect.createBlendModeEffect(merged, layer, AndroidBlendMode.SRC_OVER)
                         }
                         toSrgb(merged) ?: return null
@@ -584,7 +587,7 @@ private object AndroidRenderEffectBuilder {
                     AndroidAgslShaders.tileEffect(op, inputEffect(op.input)) ?: return null
                 }
             }
-            results[index] = if (crop != null && index != graph.outputIndex) {
+            results[index] = if (crop != null && graph.needsCrop(index)) {
                 RenderEffect.createBlendModeEffect(crop, built, AndroidBlendMode.SRC_IN)
             } else built
         }
@@ -1025,7 +1028,7 @@ private object AndroidPerPrimitiveGpuExecutor {
                                 rec.drawBitmap(inp.bitmap, 0f, 0f, null)
                             } ?: return null
                         } else {
-                            val blurEff = if (op.srgb) {
+                            val blurEff = if (op.srgb || graph.isAlphaOnly(op.input)) {
                                 AndroidRenderEffectBuilder.blurEffect(op.sigmaX, op.sigmaY, tile, null)
                             } else {
                                 val linIn = AndroidAgslShaders.srgbToLinearEffect(null) ?: return null
