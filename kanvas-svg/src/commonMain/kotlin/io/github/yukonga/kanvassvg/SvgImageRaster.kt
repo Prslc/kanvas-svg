@@ -322,7 +322,12 @@ public class SvgRenderOptions private constructor(
 
     override fun equals(other: Any?): Boolean =
         this === other || other is SvgRenderOptions &&
-            viewport == other.viewport &&
+            sampleTimeMillis == other.sampleTimeMillis && interactionState === other.interactionState &&
+            samePresentation(other)
+
+    // Only proven static runs in a non-interactive frame may compare without the sample.
+    internal fun samePresentation(other: SvgRenderOptions): Boolean =
+        viewport == other.viewport &&
             maxLayoutSide == other.maxLayoutSide &&
             maxRasterSide == other.maxRasterSide &&
             maxRasterScale == other.maxRasterScale &&
@@ -340,9 +345,7 @@ public class SvgRenderOptions private constructor(
             targetId == other.targetId &&
             softwareFiltering == other.softwareFiltering &&
             displayListCachePolicy == other.displayListCachePolicy &&
-            sampleTimeMillis == other.sampleTimeMillis &&
-            cssVariables == other.cssVariables &&
-            interactionState === other.interactionState
+            cssVariables == other.cssVariables
 
     override fun hashCode(): Int {
         var result = viewport.hashCode()
@@ -786,47 +789,73 @@ public class ParsedSvgDocument internal constructor(
         options: SvgRenderOptions = SvgRenderOptions.Default,
     ): SvgResult<List<SvgLinkRegion>> {
         val explicitViewport = options.viewport
-        val viewport = if (explicitViewport == null) null else {
-            if (explicitViewport.width > options.maxLayoutSide || explicitViewport.height > options.maxLayoutSide) {
-                return SvgResult.Failure(
-                    SvgFailureReason.InvalidOptions,
-                    "Viewport ${explicitViewport.width}x${explicitViewport.height} exceeds maxLayoutSide ${options.maxLayoutSide}",
-                )
-            }
-            SvgViewport(explicitViewport.width.toFloat(), explicitViewport.height.toFloat(), dpi = options.renderDpi)
+        if (explicitViewport != null &&
+            (explicitViewport.width > options.maxLayoutSide || explicitViewport.height > options.maxLayoutSide)
+        ) {
+            return SvgResult.Failure(
+                SvgFailureReason.InvalidOptions,
+                "Viewport ${explicitViewport.width}x${explicitViewport.height} exceeds maxLayoutSide ${options.maxLayoutSide}",
+            )
         }
         val cachePolicy = options.displayListCachePolicy
-        val interacting = options.interactionState?.hasActiveInteraction == true
+        val interacting = cachePolicy == SvgDisplayListCachePolicy.Auto && options.interactionState?.hasActiveInteraction == true
         val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto &&
             (interacting || options.sampleTimeMillis != 0L && (isAnimated || options.mayChangeSvgSelectors()))
         val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled && !skipAutoDynamicFrame
-        val cacheKey = if (useCache) DisplayListCacheKey(options, size.width.toBits(), size.height.toBits()) else null
-        if (cacheKey != null && size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
-            displayListCache.tryReplay(cacheKey, canvas, size.width, size.height)?.let { entry ->
-                return SvgResult.Success(entry.linkRegions)
-            }
+        val width = size.width
+        val height = size.height
+        if (useCache && width.isFinite() && height.isFinite() && width > 0f && height > 0f) {
+            displayListCache.tryReplayDocument(options, canvas, width, height)?.let { return it }
         }
-        var usedExternalCallbacks = false
-        val trackedImageResolver = options.imageResolver?.let { resolver ->
-            SvgImageResolver { href ->
-                usedExternalCallbacks = true
-                resolver.resolve(href)
+        return drawFrame(
+            canvas, size, options,
+            cacheKey = if (useCache) DisplayListCacheKey(options, width.toBits(), height.toBits()) else null,
+            allowStaticRuns = skipAutoDynamicFrame && !interacting,
+        )
+    }
+
+    private fun drawFrame(
+        canvas: ComposeCanvas,
+        size: Size,
+        options: SvgRenderOptions,
+        cacheKey: DisplayListCacheKey?,
+        allowStaticRuns: Boolean,
+    ): SvgResult<List<SvgLinkRegion>> {
+        val viewport = options.viewport?.let { SvgViewport(it.width.toFloat(), it.height.toFloat(), dpi = options.renderDpi) }
+        val hasCallbacks = options.imageResolver != null || options.fontResolver != null || options.styleSheetLoader != null
+        val imageResolver: SvgImageResolver?
+        val fontResolver: SvgFontResolver?
+        val styleSheetLoader: ((String) -> String?)?
+        val canCache: (() -> Boolean)?
+        if (cacheKey != null && options.displayListCachePolicy == SvgDisplayListCachePolicy.Auto && hasCallbacks) {
+            var usedExternalCallbacks = false
+            imageResolver = options.imageResolver?.let { resolver ->
+                SvgImageResolver { href ->
+                    usedExternalCallbacks = true
+                    resolver.resolve(href)
+                }
             }
-        }
-        val trackedFontResolver = options.fontResolver?.let { resolver ->
-            SvgFontResolver { family, weight, italic ->
-                usedExternalCallbacks = true
-                resolver.resolve(family, weight, italic)
+            fontResolver = options.fontResolver?.let { resolver ->
+                SvgFontResolver { family, weight, italic ->
+                    usedExternalCallbacks = true
+                    resolver.resolve(family, weight, italic)
+                }
             }
-        }
-        val trackedStyleSheetLoader: ((String) -> String?)? = options.styleSheetLoader?.let { loader ->
-            { href ->
-                usedExternalCallbacks = true
-                loader.load(href)
+            styleSheetLoader = options.styleSheetLoader?.let { loader ->
+                { href ->
+                    usedExternalCallbacks = true
+                    loader.load(href)
+                }
             }
+            canCache = { !usedExternalCallbacks }
+        } else {
+            imageResolver = options.imageResolver
+            fontResolver = options.fontResolver
+            styleSheetLoader = options.styleSheetLoader?.let { it::load }
+            canCache = null
         }
         val fonts = if (parseOptions.input == SvgInput.Default) {
-            trackedFontResolver?.let { SvgFontResources(it, parseOptions.maxBytes) }
+            fontResolver?.let { SvgFontResources(it, parseOptions.maxBytes) }
         } else null
         return try {
             drawSvgToCanvasResult(
@@ -840,10 +869,10 @@ public class ParsedSvgDocument internal constructor(
                 input = parseOptions.input,
                 fragment = options.fragment,
                 documentViewport = viewport,
-                imageResolver = trackedImageResolver,
+                imageResolver = imageResolver,
                 darkMode = options.darkMode,
                 fonts = fonts,
-                styleSheetLoader = trackedStyleSheetLoader,
+                styleSheetLoader = styleSheetLoader,
                 additionalCss = options.additionalCss,
                 defaultFontFamily = options.defaultFontFamily,
                 defaultColor = options.currentColor.toCssColorString(),
@@ -855,18 +884,12 @@ public class ParsedSvgDocument internal constructor(
                 sampleTimeMillis = options.sampleTimeMillis,
                 cssVariables = options.cssVariables,
                 interaction = options.interactionState,
-                frame = if (skipAutoDynamicFrame && !interacting && options.imageResolver == null &&
-                    options.fontResolver == null && options.styleSheetLoader == null
-                ) SvgStaticFrame(canvas, displayListCache, options, size.width, size.height) else null,
-                cache = if (useCache) displayListCache else null,
+                frame = if (allowStaticRuns && !hasCallbacks) {
+                    SvgStaticFrame(canvas, displayListCache, options, size.width, size.height)
+                } else null,
+                cache = if (cacheKey != null) displayListCache else null,
                 cacheKey = cacheKey,
-                canCache = {
-                    when (cachePolicy) {
-                        SvgDisplayListCachePolicy.Auto -> !usedExternalCallbacks
-                        SvgDisplayListCachePolicy.Always -> true
-                        SvgDisplayListCachePolicy.Disabled -> false
-                    }
-                },
+                canCache = canCache,
             )
         } finally {
             fonts?.close()

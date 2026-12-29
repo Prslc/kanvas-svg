@@ -440,6 +440,107 @@ class SvgDrawingParityTest {
     }
 
     @Test
+    fun wholeDocumentReplayNeverSubstitutesAnAnimatedFramesStaticRun() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+              <path d="M0 0H40V40H0Z" fill="red"/>
+              <rect x="40" width="40" height="40" fill="blue">
+                <set attributeName="fill" to="lime" begin=".25s" dur="1s"/>
+              </rect>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        try {
+            // The time-independent path is stored with time-zero options before the first full draw.
+            for (time in listOf(500L, 750L, 0L, 0L)) {
+                draw(doc, SvgRenderOptions { sampleTimeMillis = time }) { x, _ ->
+                    when {
+                        x < 40 -> 0xffff0000.toInt()
+                        time == 0L -> 0xff0000ff.toInt()
+                        else -> 0xff00ff00.toInt()
+                    }
+                }
+            }
+        } finally {
+            doc.clearCache()
+        }
+    }
+
+    @Test
+    fun replayKeepsViewportDpiAndExactTargetSizeSeparateUnderAHostClip() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%">
+              <a href="#ink"><rect width=".25in" height="100%" fill="red"/></a>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        fun drawTile(size: Size, viewportWidth: Int, dpi: Float, inkWidth: Float) {
+            val target = Bitmap.createBitmap(72, 24, Bitmap.Config.ARGB_8888)
+            try {
+                val canvas = target.newCanvas()
+                canvas.translate(4f, 4f)
+                canvas.clipRect(4f, 0f, 64f, 16f, antiAlias = false)
+                val options = SvgRenderOptions { viewport = SvgSize(viewportWidth, 16); renderDpi = dpi }
+                val links = doc.drawResult(canvas.asComposeCanvas(), size, options).getOrThrow()
+                assertEquals(SvgRect(0f, 0f, inkWidth, size.height), links.single().bounds)
+                val pixels = target.asImageBitmap().toPixelMap()
+                assertEquals(0, pixels[6, 8].toArgb())
+                assertEquals(0xffff0000.toInt(), pixels[12, 8].toArgb())
+                assertEquals(0, pixels[inkWidth.toInt() + 6, 8].toArgb())
+            } finally {
+                target.recycle()
+            }
+        }
+        try {
+            val size = Size(64f, 16f)
+            drawTile(size, 64, 96f, 24f)
+            drawTile(size, 64, 48f, 12f)
+            drawTile(size, 128, 96f, 12f)
+            drawTile(size, 64, 96f, 24f)
+            assertTrue(doc.displayListCacheHits > 0)
+            drawTile(Size(64.5f, 16f), 64, 96f, 24.1875f)
+            drawTile(Size(64f, 8f), 64, 96f, 24f)
+        } finally {
+            doc.clearCache()
+        }
+    }
+
+    @Test
+    fun animatedRunKeepsTheHostClipFractionalTargetAndLiveLinkCoordinates() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+              <path d="M0 0H24V8H0Z" fill="blue"/>
+              <a href="#moving"><rect x="4" width="2" height="8" fill="red">
+                <set attributeName="x" to="8" begin=".5s" dur="1s"/>
+              </rect></a>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        try {
+            for (width in listOf(16f, 16.25f)) for (time in listOf(250L, 750L)) {
+                val target = Bitmap.createBitmap(84, 8, Bitmap.Config.ARGB_8888)
+                try {
+                    val canvas = target.newCanvas()
+                    canvas.translate(4f, 0f)
+                    canvas.scale(4f, 1f)
+                    canvas.clipRect(1f, 0f, 20f, 8f, antiAlias = false)
+                    val options = SvgRenderOptions { sampleTimeMillis = time }
+                    val links = doc.drawResult(canvas.asComposeCanvas(), Size(width, 8f), options).getOrThrow()
+                    val x = if (time == 250L) 4f else 8f
+                    assertEquals(SvgRect(x * width / 16f, 0f, width / 8f, 8f), links.single().bounds)
+                    val pixels = target.asImageBitmap().toPixelMap()
+                    val right = 4 + (4 * width).toInt()
+                    assertEquals(0, pixels[7, 4].toArgb())
+                    assertEquals(0xffff0000.toInt(), pixels[8 + 4 * x.toInt(), 4].toArgb())
+                    assertEquals(0xff0000ff.toInt(), pixels[right - 1, 4].toArgb())
+                    assertEquals(0, pixels[right, 4].toArgb())
+                } finally {
+                    target.recycle()
+                }
+            }
+        } finally {
+            doc.clearCache()
+        }
+    }
+
+    @Test
     fun staticRunsRespectTimeViewportCssAndSiblingOrder() = svgRasterTest {
         val document = parseSvgDocumentResult("""
             <svg width="40" height="20" viewBox="10 0 40 20">

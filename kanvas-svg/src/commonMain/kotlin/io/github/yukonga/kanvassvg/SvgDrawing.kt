@@ -1105,7 +1105,7 @@ private class SvgRenderer(
         for (run in runs) {
             val cells = run.characterCells ?: continue
             cells.pointerBox?.visit(cells, box)
-            val events = run.style["pointer-events"]?.lowercase() ?: "visiblepainted"
+            val events = run.style.pointerEvents()
             if (events != "bounding-box" && run.allowsPointer(events)) character(run)
         }
     }
@@ -1873,8 +1873,9 @@ private class SvgRenderer(
     }
 
     private fun drawChildren(node: SvgNode, style: SvgStyle, drawing: SvgDrawing, template: SvgUseShadow? = null) {
-        if (frame != null && node === document.root && drawing.target == null && drawing.canvas.supportsDisplayLists &&
-            !styles.hasStackLevels && !style.hasEffectsOrClip && !style.hasActiveMotionPath() && !isAnimatedNode(node, style) &&
+        if (frame != null && node === document.root && style.parent == null && style.useShadow == null && template == null &&
+            drawing.target == null && drawing.canvas.supportsDisplayLists && !styles.hasStackLevels &&
+            !style.hasEffectsOrClip && !style.hasActiveMotionPath() && !isAnimatedNode(node, style) &&
             (document.smilPlan.isAnimated || styles.hasCssAnimations)
         ) {
             drawAnimatedChildren(frame, node.children, style, drawing)
@@ -1909,11 +1910,22 @@ private class SvgRenderer(
         return node.name != "g" || node.children.all { isStaticGeometry(it, style) }
     }
 
+    private fun replayStaticRun(list: SvgDisplayList, canvas: Canvas, transform: RecordedTransform?): Boolean {
+        // drawInto keeps the exact target clip live. Only undo a CTM actually baked into the run.
+        if (transform == null) return list.replayInViewport(canvas)
+        var replayed = false
+        canvas.saved {
+            canvas.setMatrix(null)
+            replayed = list.replayInViewport(canvas)
+        }
+        return replayed
+    }
+
     // Record complete adjacent runs in output coordinates; keep the live root clip and sibling order on replay.
     private fun drawAnimatedChildren(frame: SvgStaticFrame, children: List<SvgNode>, parent: SvgStyle, drawing: SvgDrawing) {
         val canvas = drawing.canvas
-        val transform = Matrix().also(canvas::getMatrix)
-        val recordedTransform = RecordedTransform(transform)
+        var transform: Matrix? = null
+        var recordedTransform: RecordedTransform? = null
         var index = 0
         var runs = 0
         while (index < children.size) {
@@ -1923,13 +1935,14 @@ private class SvgRenderer(
                 index++
                 continue
             }
-            val key = frame.key(first, recordedTransform)
-            var hit: CachedDisplayList? = null
-            canvas.saved {
-                canvas.setMatrix(null)
-                hit = frame.cache.tryReplay(key, frame.canvas, frame.width, frame.height, budget.remaining, budget.remainingPixels)
+            val matrix = transform ?: Matrix().also {
+                canvas.getMatrix(it)
+                transform = it
+                if (!it.isIdentity) recordedTransform = RecordedTransform(it)
             }
-            val cached = hit
+            val cached = frame.cache.tryReplayRun(frame, first, recordedTransform, budget.remaining, budget.remainingPixels) {
+                replayStaticRun(it, canvas, recordedTransform)
+            }
             if (cached != null) {
                 budget.remaining -= cached.work
                 budget.remainingPixels -= cached.layerPixels
@@ -1946,20 +1959,22 @@ private class SvgRenderer(
             }
             val work = budget.remaining
             val pixels = budget.remainingPixels
+            val key = frame.key(first, recordedTransform)
+            val start = index
+            val limit = end
             val recorded = recordSvgDisplayList(frame.canvas, frame.width, frame.height) { target ->
-                target.concat(transform)
+                target.concat(matrix)
                 val layer = SvgDrawing(target, drawing.viewport)
-                for (i in index until end) draw(children[i], layer, parent)
+                for (i in start until limit) draw(children[i], layer, parent)
             }
             var replayed = false
             if (recorded != null) {
                 try {
-                    canvas.saved {
-                        canvas.setMatrix(null)
-                        replayed = recorded.replay(frame.canvas, frame.width, frame.height)
+                    replayed = replayStaticRun(recorded, canvas, recordedTransform)
+                    if (replayed) {
+                        frame.cache.put(CachedDisplayList(key, recorded, emptyList(), end,
+                            work - budget.remaining, pixels - budget.remainingPixels))
                     }
-                    if (replayed) frame.cache.put(CachedDisplayList(key, recorded, emptyList(), end,
-                        work - budget.remaining, pixels - budget.remainingPixels))
                 } finally {
                     if (!replayed) recorded.dispose()
                 }

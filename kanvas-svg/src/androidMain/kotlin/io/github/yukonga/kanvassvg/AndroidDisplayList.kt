@@ -13,21 +13,35 @@ internal actual class SvgDisplayList(
     node: RenderNode,
     actual val width: Float,
     actual val height: Float,
+    private val exactBounds: Boolean,
 ) {
     private var node: RenderNode? = node
 
     actual fun isValid(): Boolean = node?.hasDisplayList() == true
 
+    private fun drawableNode(hardwareAccelerated: Boolean): RenderNode? =
+        node?.takeIf { hardwareAccelerated && it.hasDisplayList() }
+
+    actual fun replayInViewport(canvas: Canvas): Boolean {
+        val node = drawableNode(canvas.isHardwareAccelerated) ?: return false
+        canvas.native.drawRenderNode(node)
+        return true
+    }
+
     actual fun replay(composeCanvas: ComposeCanvas, targetWidth: Float, targetHeight: Float): Boolean {
         val target = composeCanvas.nativeCanvas
-        val node = node ?: return false
-        if (!target.isHardwareAccelerated || !node.hasDisplayList()) return false
+        val node = drawableNode(target.isHardwareAccelerated) ?: return false
+        val scaled = targetWidth != width || targetHeight != height
+        // setClipToBounds already intersects the caller's clip with this exact rectangle.
+        // Fractional dimensions are rounded up in setPosition and still need the float clip.
+        if (exactBounds && !scaled) {
+            target.drawRenderNode(node)
+            return true
+        }
         val save = target.save()
         try {
             target.clipRect(0f, 0f, targetWidth, targetHeight)
-            if (targetWidth != width || targetHeight != height) {
-                target.scale(targetWidth / width, targetHeight / height)
-            }
+            if (scaled) target.scale(targetWidth / width, targetHeight / height)
             target.drawRenderNode(node)
         } finally {
             target.restoreToCount(save)
@@ -64,7 +78,8 @@ internal actual fun recordSvgDisplayList(
         node.endRecording()
         if (!complete) node.discardDisplayList()
     }
-    return SvgDisplayList(node, recordWidth, recordHeight)
+    val exactBounds = intW.toDouble() == recordWidth.toDouble() && intH.toDouble() == recordHeight.toDouble()
+    return SvgDisplayList(node, recordWidth, recordHeight, exactBounds)
 }
 
 internal actual fun withSvgPainterLayer(

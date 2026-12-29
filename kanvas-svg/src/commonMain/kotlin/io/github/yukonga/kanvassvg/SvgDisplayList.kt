@@ -12,6 +12,7 @@ import kotlin.concurrent.atomics.ExperimentalAtomicApi
 import kotlin.math.hypot
 
 private const val MAX_DISPLAY_LIST_CACHE_ENTRIES = 4
+private val EmptyLinkResult = SvgResult.Success(emptyList<SvgLinkRegion>())
 
 internal fun ComposeCanvas.svgDeviceScale(): Size {
     val axes = floatArrayOf(1f, 0f, 0f, 1f)
@@ -24,6 +25,8 @@ internal expect class SvgDisplayList {
     val height: Float
     fun isValid(): Boolean
     fun replay(composeCanvas: ComposeCanvas, targetWidth: Float, targetHeight: Float): Boolean
+    /** The live root already installed the exact output clip, including fractional edges. */
+    fun replayInViewport(canvas: Canvas): Boolean
     fun dispose()
 }
 
@@ -50,15 +53,28 @@ internal expect fun withSvgPainterLayer(
 
 /** A frame may borrow only time-independent, non-interactive content from the same document and viewport. */
 internal class SvgStaticFrame(
-    val canvas: ComposeCanvas, val cache: SvgDisplayListCache, options: SvgRenderOptions, val width: Float, val height: Float,
+    val canvas: ComposeCanvas, val cache: SvgDisplayListCache, private val options: SvgRenderOptions, val width: Float, val height: Float,
 ) {
-    private val presentation = options.newBuilder().apply {
-        sampleTimeMillis = 0L
-        interactionState = null
-    }.build()
+    private var presentation: SvgRenderOptions? = null
 
-    fun key(first: SvgNode, transform: RecordedTransform) =
-        DisplayListCacheKey(presentation, width.toBits(), height.toBits(), first, transform)
+    fun matches(key: DisplayListCacheKey, first: SvgNode, transform: RecordedTransform?): Boolean {
+        if (key.firstChild !== first || key.targetWidthBits != width.toBits() || key.targetHeightBits != height.toBits() ||
+            key.transform != transform
+        ) return false
+        presentation?.let { return it == key.options }
+        if (!options.samePresentation(key.options)) return false
+        presentation = key.options
+        return true
+    }
+
+    // Normalize and snapshot the CSS variables only when storing a new presentation.
+    fun key(first: SvgNode, transform: RecordedTransform?): DisplayListCacheKey {
+        val normalized = presentation ?: options.newBuilder().apply {
+            sampleTimeMillis = 0L
+            interactionState = null
+        }.build().also { presentation = it }
+        return DisplayListCacheKey(normalized, width.toBits(), height.toBits(), first, transform)
+    }
 }
 
 // A recorded run includes the live root CTM. Even a constant transform-origin can
@@ -81,12 +97,14 @@ internal data class DisplayListCacheKey(
 internal class CachedDisplayList(
     val key: DisplayListCacheKey,
     val displayList: SvgDisplayList,
-    val linkRegions: List<SvgLinkRegion>,
+    linkRegions: List<SvgLinkRegion>,
     val nextChild: Int = 0,
     val work: Int = 0,
     val layerPixels: Long = 0,
     val rasterScale: Size? = null,
 ) {
+    val result = if (linkRegions.isEmpty()) EmptyLinkResult else SvgResult.Success(linkRegions)
+
     // Starts at 1 for cache ownership; borrows increment while replaying so eviction never causes use-after-free.
     private val refCount = AtomicInt(1)
 
@@ -115,52 +133,87 @@ internal class SvgDisplayListCache {
     private val hits = AtomicInt(0)
     internal val hitCount: Int get() = hits.load()
 
-    fun tryReplay(
-        key: DisplayListCacheKey,
+    private inline fun find(matches: (DisplayListCacheKey) -> Boolean): CachedDisplayList? {
+        val snapshot = entries.load()
+        for (i in snapshot.indices) {
+            val entry = snapshot[i]
+            if (matches(entry.key)) return entry
+        }
+        return null
+    }
+
+    // Compare the whole-document key in place. Static child runs can have exactly the
+    // same presentation and dimensions as a document sampled at time zero.
+    fun tryReplayDocument(
+        options: SvgRenderOptions,
         composeCanvas: ComposeCanvas,
         targetWidth: Float,
         targetHeight: Float,
-        remainingWork: Int = Int.MAX_VALUE,
-        remainingPixels: Long = Long.MAX_VALUE,
-    ): CachedDisplayList? {
-        val match = entries.load().firstOrNull { it.key == key } ?: return null
+    ): SvgResult.Success<List<SvgLinkRegion>>? {
+        val widthBits = targetWidth.toBits()
+        val heightBits = targetHeight.toBits()
+        val match = find { key ->
+            key.firstChild == null && key.transform == null && key.targetWidthBits == widthBits &&
+                key.targetHeightBits == heightBits && key.options == options
+        } ?: return null
         // Vector recordings remain reusable under arbitrary host transforms. An embedded
         // root bitmap, however, was sampled at the resolution of the original canvas.
         if (match.rasterScale != null && match.rasterScale != composeCanvas.svgDeviceScale()) return null
+        return replay(match) { it.replay(composeCanvas, targetWidth, targetHeight) }?.result
+    }
+
+    inline fun tryReplayRun(
+        frame: SvgStaticFrame,
+        first: SvgNode,
+        transform: RecordedTransform?,
+        remainingWork: Int,
+        remainingPixels: Long,
+        draw: (SvgDisplayList) -> Boolean,
+    ): CachedDisplayList? {
+        val match = find { frame.matches(it, first, transform) } ?: return null
         require(match.work <= remainingWork) { "SVG expansion exceeds limits" }
         require(match.layerPixels <= remainingPixels) { "SVG intermediate bitmap budget exceeded" }
-        if (!match.tryAcquire()) return null
-        try {
-            if (!match.displayList.isValid()) {
-                evict(match)
+        return replay(match, draw)
+    }
+
+    private inline fun replay(match: CachedDisplayList, draw: (SvgDisplayList) -> Boolean): CachedDisplayList? {
+        return match.borrow { list ->
+            // Both backends validate before drawing. Only a failure needs distinguishing
+            // a discarded recording from a valid RenderNode on a software canvas.
+            if (!draw(list)) {
+                if (!list.isValid()) evict(match)
                 return null
             }
-            // An Android software canvas cannot replay a valid RenderNode. Keep it for the next hardware frame.
-            if (!match.displayList.replay(composeCanvas, targetWidth, targetHeight)) return null
             if (hits.addAndFetch(1) < 0) hits.store(0)
-            return match
+            match
+        }
+    }
+
+    // A snapshot can be superseded before either a replay or a validity probe.
+    private inline fun <T> CachedDisplayList.borrow(block: (SvgDisplayList) -> T): T? {
+        if (!tryAcquire()) return null
+        try {
+            return block(displayList)
         } finally {
-            match.release()
+            release()
         }
     }
 
     fun put(entry: CachedDisplayList) {
         while (true) {
             val current = entries.load()
-            val evicted = ArrayList<CachedDisplayList>(2)
             val next = ArrayList<CachedDisplayList>(MAX_DISPLAY_LIST_CACHE_ENTRIES)
             next.add(entry)
-            for (existing in current) {
-                if (existing.key == entry.key || !existing.displayList.isValid()) {
-                    evicted.add(existing)
-                } else if (next.size < MAX_DISPLAY_LIST_CACHE_ENTRIES) {
-                    next.add(existing)
-                } else {
-                    evicted.add(existing)
-                }
+            for (i in current.indices) {
+                if (next.size == MAX_DISPLAY_LIST_CACHE_ENTRIES) break
+                val existing = current[i]
+                if (existing.key != entry.key && existing.borrow { it.isValid() } == true) next.add(existing)
             }
             if (entries.compareAndSet(current, next)) {
-                for (old in evicted) old.release()
+                for (i in current.indices) {
+                    val old = current[i]
+                    if (old !in next) old.release()
+                }
                 return
             }
         }

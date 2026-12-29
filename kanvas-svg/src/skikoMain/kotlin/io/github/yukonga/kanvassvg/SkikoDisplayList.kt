@@ -18,12 +18,19 @@ internal actual class SvgDisplayList(
 ) {
     actual fun isValid(): Boolean = !picture.isClosed
 
+    actual fun replayInViewport(canvas: Canvas): Boolean {
+        if (picture.isClosed) return false
+        // drawPicture preserves the caller's matrix and clip.
+        canvas.native.drawPicture(picture)
+        return true
+    }
+
     actual fun replay(composeCanvas: ComposeCanvas, targetWidth: Float, targetHeight: Float): Boolean {
         if (picture.isClosed) return false
         val target = composeCanvas.skiaCanvas
         val save = target.save()
         try {
-            target.clipRect(SkRect.makeWH(targetWidth, targetHeight))
+            target.clipRect(0f, 0f, targetWidth, targetHeight, antiAlias = false)
             if (targetWidth != width || targetHeight != height) {
                 target.scale(targetWidth / width, targetHeight / height)
             }
