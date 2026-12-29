@@ -12,6 +12,7 @@ import kotlin.math.abs
 
 private const val MaxBytes = 2 * 1024 * 1024
 private const val MaxSide = 1024
+private val referenceFontFamily = System.getProperty("svgReferenceFontFamily")
 private const val PlanHeader = "source\trelation\treference\tstatus\treference_query\treference_fragment\tfuzzy"
 
 fun main(args: Array<String>) {
@@ -126,6 +127,7 @@ private fun raster(root: File, file: File, side: Int, fragment: String = "", vie
     val document = parseSvgDocument(file.readBytes(), SvgParseOptions { maxBytes = MaxBytes }) ?: return null
     return document.render(SvgRenderOptions {
         this.viewport = viewport
+        defaultFontFamily = referenceFontFamily
         maxLayoutSide = MaxSide
         maxRasterSide = side
         maxRasterScale = 1f

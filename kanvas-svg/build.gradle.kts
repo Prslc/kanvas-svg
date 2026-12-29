@@ -31,11 +31,14 @@ kotlin {
     iosArm64()
     iosSimulatorArm64()
     macosArm64()
+    // Browser tests require webpack to bundle the Skiko runtime alongside the test binary.
     js {
         browser { testTask { useKarma { useChromeHeadless() } } }
+        binaries.executable()
     }
     wasmJs {
         browser { testTask { useKarma { useChromeHeadless() } } }
+        binaries.executable()
     }
     applyDefaultHierarchyTemplate()
 
@@ -69,10 +72,14 @@ kotlin {
         named("appleMain") { dependsOn(skikoMain) }
         named("webMain") { dependsOn(skikoMain) }
 
-        named("desktopTest") { dependsOn(skikoHostTest) }
+        named("desktopTest") {
+            dependsOn(skikoHostTest)
+            kotlin.srcDir("src/jvmRendererTest/kotlin")
+        }
         named("appleTest") { dependsOn(skikoHostTest) }
 
         named("androidDeviceTest") {
+            kotlin.srcDir("src/jvmRendererTest/kotlin")
             dependencies {
                 implementation(libs.androidx.test.runner)
                 implementation(libs.junit)
@@ -86,6 +93,7 @@ val referenceRoot = providers.gradleProperty("svgReferenceRoot")
 val referencePlan = providers.gradleProperty("svgReferencePlan")
 val referenceViewport = providers.gradleProperty("svgReferenceViewport")
 val referenceCaptures = providers.gradleProperty("svgReferenceCaptures")
+val referenceFontFamily = providers.gradleProperty("svgReferenceFontFamily")
 val rootDirLayout = rootProject.layout.projectDirectory
 tasks.register<JavaExec>("svgReferenceAudit") {
     group = "verification"
@@ -99,6 +107,7 @@ tasks.register<JavaExec>("svgReferenceAudit") {
         val root = referenceRoot.orNull ?: error("Set -PsvgReferenceRoot to the local suite root")
         val plan = referencePlan.orNull ?: error("Set -PsvgReferencePlan to the inventory's TSV comparison plan")
         args(rootDirLayout.file(root).asFile.absolutePath, rootDirLayout.file(plan).asFile.absolutePath, audit.get().asFile.absolutePath)
+        referenceFontFamily.orNull?.let { systemProperty("svgReferenceFontFamily", it) }
         val viewport = referenceViewport.orNull
         viewport?.let { args(it) }
         referenceCaptures.orNull?.let {
