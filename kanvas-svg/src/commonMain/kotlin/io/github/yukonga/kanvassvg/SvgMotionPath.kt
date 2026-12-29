@@ -40,11 +40,10 @@ internal class ResolvedMotionPath(
     val authorPathLength: Double? = null,
 )
 
-internal fun SvgStyle.hasActiveMotionPath(): Boolean {
-    if (this["offset-path"]?.let { !it.equals("none", ignoreCase = true) } == true) return true
-    val pos = this["offset-position"]?.trim()?.lowercase()
-    return pos != null && pos != "normal" && pos != "auto"
-}
+// Motion Path 1 §2.1: none creates no offset transform. offset-position only
+// supplies the starting position for a path that does not define its own.
+internal fun SvgStyle.hasActiveMotionPath(): Boolean =
+    this["offset-path"]?.let { !it.equals("none", ignoreCase = true) } == true
 
 internal fun validMotionPathProperty(property: String, value: String): Boolean = when (property) {
     "offset-path" -> validCssOffsetPath(value)
@@ -350,17 +349,6 @@ internal fun computeMotionPathMatrix(
             anchorX = box.left + pos.left(box.width(), fontSize, viewport)
             anchorY = box.top + pos.top(box.height(), fontSize, viewport)
         }
-    }
-
-    // CSS Motion Path 1 §2.5: explicit `offset-position` translates the anchor even when `offset-path: none`.
-    if (rawPath.equals("none", ignoreCase = true)) {
-        val posRaw = style["offset-position"]?.trim() ?: return null
-        if (posRaw.equals("normal", true) || posRaw.equals("auto", true)) return null
-        val pos = cssObjectPosition(posRaw) ?: return null
-        val ref = coordBoxBounds(if (node.isXhtml) "border-box" else "view-box") ?: return null
-        val px = ref.left + pos.left(ref.width(), fontSize, viewport)
-        val py = ref.top + pos.top(ref.height(), fontSize, viewport)
-        return Matrix().apply { setTranslate(px - anchorX, py - anchorY) }
     }
 
     val sample = sampleOffsetPath(
