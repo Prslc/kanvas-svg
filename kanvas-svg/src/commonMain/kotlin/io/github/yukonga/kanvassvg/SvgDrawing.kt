@@ -3484,7 +3484,7 @@ private class SvgRenderer(
             chargePixels(width, height)
             val area = width.toLong() * height
             require(area in 0..Int.MAX_VALUE) { "SVG mask exceeds size limits" }
-            ByteArray(area.toInt())
+            FloatArray(area.toInt())
         } else null
         var strip: IntArray? = null
         val stripHeight = minOf(64, height)
@@ -3518,28 +3518,32 @@ private class SvgRenderer(
                     Canvas(bitmap).drawLuminanceMask(maskBitmap, alpha)
                     continue
                 }
-                if (lower != null || luminance || alpha < 1f) {
-                    val pixels = strip ?: IntArray(width * stripHeight).also { strip = it }
-                    var y = 0
-                    while (y < height) {
-                        val rows = minOf(stripHeight, height - y)
-                        maskBitmap.getPixels(pixels, 0, width, 0, y, width, rows)
-                        val count = width * rows
-                        val baseOffset = y * width
-                        for (i in 0 until count) {
-                            val color = pixels[i]
-                            val light = if (!luminance) 1f else maskLuminance(color, linearMask)
-                            val coverage = (Color.alpha(color) * light * alpha).roundToInt()
-                            val offset = baseOffset + i
-                            val combined = if (lower == null || index == mask.layers.lastIndex) coverage
-                                else compositeMask(layer.composite, coverage, lower[offset].toInt() and 255)
-                            if (index == 0) pixels[i] = combined shl 24 else lower?.set(offset, combined.toByte())
-                        }
-                        if (index == 0) maskBitmap.setPixels(pixels, 0, width, 0, y, width, rows)
-                        y += rows
-                    }
+                if (lower == null && !luminance && alpha == 1f) {
+                    Canvas(bitmap).drawBitmap(maskBitmap, 0f, 0f, intersectPaint)
+                    continue
                 }
-                if (index == 0) Canvas(bitmap).drawBitmap(maskBitmap, 0f, 0f, intersectPaint)
+                // CSS Masking §7.10: composite all layers before multiplying the destination.
+                // A single linearRGB or translucent alpha mask needs just one strip of coverage.
+                val pixels = strip ?: IntArray(width * stripHeight).also { strip = it }
+                val coverage = lower ?: FloatArray(pixels.size)
+                var y = 0
+                while (y < height) {
+                    val rows = minOf(stripHeight, height - y)
+                    maskBitmap.getPixels(pixels, 0, width, 0, y, width, rows)
+                    val count = width * rows
+                    val base = if (lower == null) 0 else y * width
+                    for (i in 0 until count) {
+                        val value = maskCoverage(pixels[i], luminance, linearMask) * alpha
+                        coverage[base + i] = if (index == mask.layers.lastIndex) value
+                            else compositeMask(layer.composite, value, coverage[base + i])
+                    }
+                    if (index == 0) {
+                        bitmap.getPixels(pixels, 0, width, 0, y, width, rows)
+                        for (i in 0 until count) pixels[i] = maskedPixel(pixels[i], coverage[base + i])
+                        bitmap.setPixels(pixels, 0, width, 0, y, width, rows)
+                    }
+                    y += rows
+                }
             } finally {
                 maskBitmap.recycle()
             }
@@ -4305,14 +4309,6 @@ private fun opacity(value: String?): Float = svgLength(value, 1f, 1f).coerceIn(0
 private fun withAlpha(color: Int, alpha: Float): Int = (color and 0x00ffffff) or ((Color.alpha(color) * alpha).roundToInt() shl 24)
 
 private fun fillType(value: String?): Path.FillType = if (value == "evenodd") Path.FillType.EVEN_ODD else Path.FillType.WINDING
-
-internal fun maskLuminance(color: Int, linear: Boolean): Float = if (linear) {
-    (0.2126 * srgbToLinear(Color.red(color)) +
-        0.7152 * srgbToLinear(Color.green(color)) +
-        0.0722 * srgbToLinear(Color.blue(color))).toFloat()
-} else {
-    (0.2126f * Color.red(color) + 0.7152f * Color.green(color) + 0.0722f * Color.blue(color)) / 255f
-}
 
 private fun size(
     value: String?, extent: Float, viewport: Float, userSpace: Boolean, fontSize: Float = 16f, units: SvgViewport? = null,

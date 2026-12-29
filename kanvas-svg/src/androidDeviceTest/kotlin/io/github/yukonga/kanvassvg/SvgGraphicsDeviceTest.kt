@@ -80,6 +80,37 @@ class SvgGraphicsDeviceTest {
     }
 
     @Test
+    fun clippedLuminancePreservesFractionalCoverageUntilDestinationIn() {
+        val document = checkNotNull(parseSvgDocument("""
+            <svg width="16" height="32">
+              <mask id="light" maskUnits="userSpaceOnUse" x="4" y="0" width="8" height="32" opacity=".75">
+                <rect width="16" height="32" fill="#782d69" fill-opacity=".333333"/>
+              </mask>
+              <rect width="16" height="32" fill="lime"/>
+              <g fill="blue" fill-opacity=".9">
+                <rect width="16" height="8" mask="url(#light)"/>
+                <rect width="16" height="8" y="8" mask-image="url(#light), none"/>
+                <rect width="16" height="8" y="16" mask-image="none, url(#light)"/>
+                <rect width="16" height="8" y="24" mask="url(#light) intersect, none"/>
+              </g>
+            </svg>
+        """.trimIndent()))
+        val bitmap = document.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.asAndroidBitmap()
+        try {
+            // Premultiplied RGB = (40, 15, 35). Coverage is 16.31925/255, not 16/255:
+            // multiplying by the blue layer's alpha before rounding gives 15 rather than 14.
+            for (y in intArrayOf(4, 12, 20)) {
+                assertEquals(Color.rgb(0, 240, 15), bitmap.getPixel(8, y))
+                assertEquals(Color.GREEN, bitmap.getPixel(3, y))
+                assertEquals(Color.GREEN, bitmap.getPixel(12, y))
+            }
+            assertEquals(Color.GREEN, bitmap.getPixel(8, 28))
+        } finally {
+            bitmap.recycle()
+        }
+    }
+
+    @Test
     fun directLinearLayerSamplesAtCanvasScaleAndKeepsLocalLinkBounds() {
         val document = parseSvgDocumentResult("""
             <svg width="1" height="1" color-interpolation="linearRGB">

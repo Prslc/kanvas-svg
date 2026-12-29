@@ -7,6 +7,7 @@ import android.graphics.BitmapShader as AndroidBitmapShader
 import android.graphics.BlendMode as AndroidBlendMode
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.ComposeShader as AndroidComposeShader
 import android.graphics.DashPathEffect as AndroidDashPathEffect
 import android.graphics.LinearGradient as AndroidLinearGradient
@@ -24,7 +25,7 @@ import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
-import io.github.yukonga.kanvassvg.maskLuminance
+import io.github.yukonga.kanvassvg.maskLuminanceMatrix
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.ceil
@@ -231,23 +232,15 @@ internal actual class Canvas private constructor(
     actual fun drawMutableBitmap(bitmap: Bitmap, paint: Paint) = drawBitmap(bitmap, 0f, 0f, paint)
 
     actual fun drawLuminanceMask(mask: Bitmap, opacity: Float) {
-        val paint = AndroidPaint(0).apply { blendMode = AndroidBlendMode.DST_IN }
-        // The layer is bitmap-backed, even when the SVG is drawn onto a hardware canvas.
-        // ColorMatrixColorFilter operates on straight RGB and would discard the original alpha.
-        val width = mask.width
-        val height = mask.height
-        val rows = minOf(64, height)
-        val pixels = IntArray(width * rows)
-        var y = 0
-        while (y < height) {
-            val count = minOf(rows, height - y)
-            mask.getPixels(pixels, 0, width, 0, y, width, count)
-            for (index in 0 until width * count) {
-                val color = pixels[index]
-                pixels[index] = (Color.alpha(color) * maskLuminance(color, false) * opacity).roundToInt() shl 24
-            }
-            mask.setPixels(pixels, 0, width, 0, y, width, count)
-            y += count
+        // ColorMatrixColorFilter reads straight RGB. Drawing black behind the completed mask
+        // changes (a·RGB, a) to (a·RGB, 1) without changing any premultiplied channel bytes.
+        // Use a fresh canvas so this covers even the transparent area outside the mask clip.
+        AndroidCanvas(mask.native).drawColor(AndroidColor.BLACK, AndroidBlendMode.DST_OVER)
+        mask.native.setHasAlpha(false)
+        val paint = AndroidPaint(0).apply {
+            isFilterBitmap = false
+            colorFilter = ColorMatrixColorFilter(maskLuminanceMatrix(opacity))
+            blendMode = AndroidBlendMode.DST_IN
         }
         native.drawBitmap(mask.native, 0f, 0f, paint)
     }

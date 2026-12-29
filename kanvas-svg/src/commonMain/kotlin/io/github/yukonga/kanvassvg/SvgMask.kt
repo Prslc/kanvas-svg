@@ -1,5 +1,6 @@
 package io.github.yukonga.kanvassvg
 
+import io.github.yukonga.kanvassvg.graphics.Color
 import io.github.yukonga.kanvassvg.graphics.RectF
 import kotlin.math.floor
 import kotlin.math.roundToInt
@@ -10,15 +11,53 @@ private val maskBoxes = setOf("border-box", "padding-box", "content-box", "fill-
 private val maskRepeats = setOf("repeat", "no-repeat", "space", "round")
 private val maskSides = setOf("left", "right", "top", "bottom", "center")
 
-internal fun compositeMask(operation: String, source: Int, destination: Int): Int {
-    val product = source * destination
-    val result = when (operation) {
-        "subtract" -> source * 255 - product
-        "intersect" -> product
-        "exclude" -> (source + destination) * 255 - 2 * product
-        else -> (source + destination) * 255 - product
+// CSS Masking §7.10.1 uses the luminanceToAlpha coefficients from Filter Effects §9.6.
+private const val MASK_RED = 0.2126
+private const val MASK_GREEN = 0.7152
+private const val MASK_BLUE = 0.0722
+
+// getPixels returns straight RGB. Recover the stored premultiplied bytes for sRGB;
+// linearRGB instead requires converting the straight channels before multiplying by alpha.
+private fun premul(channel: Int, alpha: Int): Int = (channel * alpha + 127) / 255
+
+internal fun maskCoverage(color: Int, luminance: Boolean, linear: Boolean): Float {
+    val alpha = Color.alpha(color)
+    if (!luminance || alpha == 0) return alpha / 255f
+    val red = Color.red(color)
+    val green = Color.green(color)
+    val blue = Color.blue(color)
+    if (linear) {
+        val light = MASK_RED * srgbToLinear(red) + MASK_GREEN * srgbToLinear(green) + MASK_BLUE * srgbToLinear(blue)
+        return (light * alpha / 255).toFloat()
     }
-    return (result + 127) / 255
+    return (MASK_RED.toFloat() * premul(red, alpha) + MASK_GREEN.toFloat() * premul(green, alpha) +
+        MASK_BLUE.toFloat() * premul(blue, alpha)) / 255f
+}
+
+// For sRGB already composited over opaque black, RGB includes the mask's alpha exactly once.
+internal fun maskLuminanceMatrix(opacity: Float): FloatArray = floatArrayOf(
+    0f, 0f, 0f, 0f, 0f,
+    0f, 0f, 0f, 0f, 0f,
+    0f, 0f, 0f, 0f, 0f,
+    MASK_RED.toFloat() * opacity, MASK_GREEN.toFloat() * opacity, MASK_BLUE.toFloat() * opacity, 0f, 0f,
+)
+
+internal fun compositeMask(operation: String, source: Float, destination: Float): Float = when (operation) {
+    "subtract" -> source * (1f - destination)
+    "intersect" -> source * destination
+    "exclude" -> source * (1f - destination) + destination * (1f - source)
+    else -> source + destination * (1f - source)
+}
+
+// DST_IN affects every premultiplied component. Round only after multiplying by the
+// final coverage, then return straight ARGB for Bitmap.setPixels.
+internal fun maskedPixel(color: Int, coverage: Float): Int {
+    if (coverage >= 1f) return color
+    val alpha = Color.alpha(color)
+    val result = (alpha * coverage).roundToInt()
+    if (result == 0) return 0
+    fun channel(value: Int): Int = ((premul(value, alpha) * coverage).roundToInt() * 255 + result / 2) / result
+    return Color.argb(result, channel(Color.red(color)), channel(Color.green(color)), channel(Color.blue(color)))
 }
 
 // Splitting at top-level commas keeps data URLs, colors and CSS math intact.
