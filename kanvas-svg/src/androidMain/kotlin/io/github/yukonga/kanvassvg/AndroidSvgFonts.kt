@@ -40,10 +40,11 @@ internal actual class SvgResolvedFont(
     val intrinsicWeight: Int,
     val intrinsicItalic: Boolean,
     val variationAxes: Set<String>,
-    private val defaultTypeface: Typeface,
+    defaultTypeface: Typeface,
     private val defaultWeight: Int,
     private val defaultItalic: Boolean,
 ) {
+    private val defaultChoice = AndroidTypefaceChoice(defaultTypeface, variationAxes, this)
     // Paint.hasGlyph includes Android's system fallback chain. A glyph from
     // there must not preempt a later declared family or another unicode range.
     private val cmap by lazy { font.buffer.characterMap(font.ttcIndex) }
@@ -66,12 +67,9 @@ internal actual class SvgResolvedFont(
         val effItalic = if (!synthesizeStyle && italic && !intrinsicItalic && "ital" !in variationAxes && "slnt" !in variationAxes) {
             false
         } else italic
-        val tf = if (effWeight == defaultWeight && effItalic == defaultItalic) {
-            defaultTypeface
-        } else {
-            val slant = if (effItalic) FontStyle.FONT_SLANT_ITALIC else FontStyle.FONT_SLANT_UPRIGHT
-            Typeface.CustomFallbackBuilder(family).setStyle(FontStyle(effWeight, slant)).build()
-        }
+        if (effWeight == defaultWeight && effItalic == defaultItalic) return defaultChoice
+        val slant = if (effItalic) FontStyle.FONT_SLANT_ITALIC else FontStyle.FONT_SLANT_UPRIGHT
+        val tf = Typeface.CustomFallbackBuilder(family).setStyle(FontStyle(effWeight, slant)).build()
         return AndroidTypefaceChoice(tf, variationAxes, this)
     }
 }

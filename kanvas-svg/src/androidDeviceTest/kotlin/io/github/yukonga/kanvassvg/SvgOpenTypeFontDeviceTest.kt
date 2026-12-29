@@ -4,6 +4,8 @@ import android.graphics.Color
 import android.util.Base64
 import androidx.compose.ui.graphics.asAndroidBitmap
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class SvgOpenTypeFontDeviceTest {
@@ -31,6 +33,35 @@ class SvgOpenTypeFontDeviceTest {
             assertEquals(Color.TRANSPARENT, bitmap.getPixel(12, 10))
         } finally {
             bitmap.recycle()
+        }
+    }
+
+    @Test
+    fun repeatedTextUsesTheFontResolverOfEachRender() {
+        fun labels(family: String) = requireNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="64" height="48" font-family="$family" font-size="20"
+                 style="font-feature-settings: 'liga' on">
+                <text x="2" y="20">fi</text>
+                <text x="60" y="42" text-anchor="end">fi</text>
+            </svg>
+        """.trimIndent()))
+        val document = labels("RunFixture, sans-serif")
+        val normal = SvgRenderOptions { maxRasterScale = 1f }
+        val custom = SvgRenderOptions {
+            maxRasterScale = 1f
+            fontResolver = SvgFontResolver { family, _, _ -> fixture.takeIf { family == "RunFixture" } }
+        }
+        val branded = requireNotNull(document.render(custom)).bitmap.asAndroidBitmap()
+        val fallback = requireNotNull(document.render(normal)).bitmap.asAndroidBitmap()
+        val system = requireNotNull(labels("sans-serif").render(normal)).bitmap.asAndroidBitmap()
+        try {
+            assertEquals(Color.BLACK, branded.getPixel(7, 8))
+            assertFalse(branded.sameAs(system))
+            assertTrue(fallback.sameAs(system))
+        } finally {
+            branded.recycle()
+            fallback.recycle()
+            system.recycle()
         }
     }
 

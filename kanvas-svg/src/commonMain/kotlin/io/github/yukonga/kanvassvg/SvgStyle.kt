@@ -392,6 +392,7 @@ internal class SvgStyles(
     private var mutableCssFontFaces: ArrayList<SvgFontFace>? = null
     val documentFonts by lazy { SvgDocumentFonts(root, cssFontFaces, detachedSubtrees) }
     val fonts: SvgFontResources?
+    var textLayoutCache: SvgTextLayoutCache? = null
     // Relational selectors and filtered sibling positions can themselves depend on
     // :hover/:active. Never reuse their results across different pointer snapshots.
     private class SelectorSnapshot(val pointer: SvgInteractionState?) {

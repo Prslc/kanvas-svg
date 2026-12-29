@@ -32,6 +32,37 @@ class SvgTextPlacementDeviceTest {
     }
 
     @Test
+    fun repeatedBidiRunsKeepTheirOwnInkAnchorsAndCells() {
+        val font = "font-family='sans-serif' font-size='18'"
+        val suffix = "سلام &#x1f469;&#x200d;&#x1f680;"
+        val first = "<text $font x='10' y='28' fill='red'><a href='#one'>A $suffix</a></text>"
+        val second = "<text $font x='230' y='70' text-anchor='end' fill='blue'><a href='#two'>Cafe&#x301; $suffix</a></text>"
+        val combined = requireNotNull(document(first + second).render(options))
+        val pixels = combined.bitmap.asAndroidBitmap()
+        val upper = render(first)
+        val lower = render(second)
+        for (y in 0 until pixels.height) {
+            val expected = if (y < 44) upper else lower
+            for (x in 0 until pixels.width) assertEquals(expected.getPixel(x, y), pixels.getPixel(x, y))
+        }
+        assertEquals("#one", combined.hitTest(12f, 24f)?.href)
+        assertEquals("#two", combined.hitTest(228f, 66f)?.href)
+        assertNull(combined.hitTest(12f, 66f))
+    }
+
+    @Test
+    fun distinctEqualHashRunsKeepTheirOwnOutlines() {
+        val font = "font-family='sans-serif' font-size='20' text-decoration='underline'"
+        val first = "<text $font x='10' y='28'>Aa</text>"
+        val second = "<text $font x='10' y='68'>BB</text>"
+        val combined = render(first + second)
+        val expected = render(second)
+        for (y in 44 until combined.height) for (x in 0 until combined.width) {
+            assertEquals(expected.getPixel(x, y), combined.getPixel(x, y))
+        }
+    }
+
+    @Test
     fun nestedOpacityDoesNotLeakBetweenPlainRuns() {
         val pixels = render("""
             <g font-family="sans-serif" font-size="20" fill="red">

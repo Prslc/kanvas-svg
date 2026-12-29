@@ -10,11 +10,13 @@ import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.fonts.Font
 import android.graphics.text.MeasuredText
+import android.graphics.text.PositionedGlyphs
 import android.graphics.text.TextRunShaper
 import android.icu.lang.UCharacter
 import android.icu.lang.UProperty
 import android.icu.text.BreakIterator
 import android.os.Build
+import android.os.LocaleList
 import androidx.compose.ui.graphics.PathSegment
 import androidx.compose.ui.graphics.asComposePath
 import io.github.yukonga.kanvassvg.graphics.Canvas as SvgCanvas
@@ -55,8 +57,10 @@ private class AndroidTextRun(
         val y = (if (origin.y.isFinite()) origin.y else 0f) + origin.dy + scope.baseline
         require(x.isFinite() && y.isFinite()) { "Invalid SVG text position" }
         characterCells = SvgTextCells(scope.pointerBox, x, y, piece.width, font.textSize, center)
-        val ink = Rect()
-        font.getTextBounds(content, 0, content.size, ink)
+        val ink = piece.nativeRun?.ink ?: Rect().also {
+            font.getTextBounds(content, 0, content.size, it)
+            piece.nativeRun?.ink = it
+        }
         if (ink.isEmpty) return
         positionedGlyphBounds = SvgRectF(ink.left + x, ink.top + y, ink.right + x, ink.bottom + y)
         plainText = HorizontalText(content, font, piece.rtl, x, y)
@@ -143,8 +147,9 @@ private class HorizontalText(
     private val x: Float, private val y: Float,
 ) {
     fun draw(canvas: Canvas, color: Int) {
-        font.color = color
-        canvas.drawTextRun(text, 0, text.size, 0, text.size, x, y, rtl, font)
+        // A measurement paint can serve other runs with different fills.
+        val paint = if (font.color == color) font else Paint(font).apply { this.color = color }
+        canvas.drawTextRun(text, 0, text.size, 0, text.size, x, y, rtl, paint)
     }
 }
 
@@ -179,6 +184,9 @@ private class NativeGlyphs(
 }
 
 @TargetApi(Build.VERSION_CODES.S)
+private class ShapedRun(val glyphs: PositionedGlyphs)
+
+@TargetApi(Build.VERSION_CODES.S)
 private object TextShapingApi31 {
     fun centralBaseline(paint: Paint): Float? {
         // A space selects the face even when a particular run falls back for some glyphs.
@@ -200,7 +208,8 @@ private object TextShapingApi31 {
         val start = piece.character.offset
         val before = if (contextual) piece.contextStart else start
         val after = if (contextual) piece.contextEnd else piece.end
-        val shaped = TextRunShaper.shapeTextRun(content, start, piece.end - start, before, after - before, 0f, 0f, piece.rtl, paint)
+        val shaped = piece.nativeRun?.shaped?.glyphs
+            ?: TextRunShaper.shapeTextRun(content, start, piece.end - start, before, after - before, 0f, 0f, piece.rtl, paint)
         val count = shaped.glyphCount()
         if (count == 0) return false
         val centers = if (uprightCenter != null) HashMap<Font, Float>() else null
@@ -210,10 +219,18 @@ private object TextShapingApi31 {
                 (font.typographicCentralBaseline(paint.textSize) ?: uprightCenter) - uprightCenter
             }
         }
-        if (!contextual && (0 until count).none { index ->
-            val font = shaped.getFont(index)
-            colorFonts.getOrPut(font) { isColorFont(font) } || centerAdjustment(font) != 0f
-        }) return false
+        if (!contextual && piece.nativeRun?.shaped == null) {
+            var index = 0
+            while (index < count) {
+                val font = shaped.getFont(index)
+                if (colorFonts.getOrPut(font) { isColorFont(font) } || centerAdjustment(font) != 0f) break
+                // Font metadata is the same for every glyph in this face span.
+                index++
+                while (index < count && shaped.getFont(index) === font) index++
+            }
+            if (index == count) return false
+            piece.nativeRun?.shaped = ShapedRun(shaped)
+        }
 
         val run = piece.fragment.glyphs
         val metrics = glyphPaint.value
@@ -390,6 +407,74 @@ private const val MAX_TEXT_SOURCE_UNITS = 65_536
 private const val MAX_TEXT_PATH_STEPS = 16_384
 private const val MAX_TEXT_FONT_SIZE = 16_384f
 
+// Cache only whole, independent directional runs (SVG 2 §11.1.1). The source array is
+// immutable after collection. Bound both its retained size and the number of entries.
+private class NativeRun(
+    val paint: Paint, val rtl: Boolean, private val text: CharArray, private val start: Int, private val count: Int,
+) {
+    val width = paint.getTextRunAdvances(text, start, count, start, count, rtl, null, start)
+    var ink: Rect? = null
+    var emoji: Boolean? = null
+    var outline: Path? = null
+    var shaped: ShapedRun? = null
+
+    fun matches(font: Paint, rightToLeft: Boolean, content: CharArray, offset: Int, length: Int): Boolean {
+        if (paint !== font || rtl != rightToLeft || count != length) return false
+        for (i in 0 until count) if (text[start + i] != content[offset + i]) return false
+        return true
+    }
+}
+
+private class FontProbe(val face: AndroidTypefaceChoice, val paint: Paint) {
+    private var coverage: IntArray? = null
+
+    fun hasGlyph(point: Int): Boolean {
+        // Store the code point plus one, signed by the result; zero is an unused slot.
+        val entries = coverage ?: IntArray(64).also { coverage = it }
+        val slot = point and entries.lastIndex
+        val code = point + 1
+        val cached = entries[slot]
+        if (cached == code || cached == -code) return cached > 0
+        val present = face.source?.hasGlyph(point, paint) ?: paint.hasGlyph(String(Character.toChars(point)))
+        entries[slot] = if (present) code else -code
+        return present
+    }
+}
+
+private class AndroidTextCache : SvgTextLayoutCache {
+    private val paints = HashMap<TextFont, FontProbe>()
+    private val centers = HashMap<Paint, Float>()
+    private val runs = arrayOfNulls<NativeRun>(32)
+
+    fun probe(font: TextFont, face: AndroidTypefaceChoice): FontProbe {
+        val cached = paints[font]
+        if (cached != null && cached.face === face &&
+            (font.language != null || cached.paint.textLocales == LocaleList.getAdjustedDefault())
+        ) return cached
+        if (paints.size >= 32) paints.clear()
+        return FontProbe(face, font.paint(face)).also { paints[font] = it }
+    }
+
+    fun horizontalCenter(paint: Paint): Float {
+        centers[paint]?.let { return it }
+        val metric = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) TextShapingApi31.centralBaseline(paint) else null
+        val center = metric ?: baselineOffset("central", paint)
+        if (centers.size >= 32) centers.clear()
+        centers[paint] = center
+        return center
+    }
+
+    fun run(paint: Paint, rtl: Boolean, content: CharArray, start: Int, count: Int): NativeRun? {
+        if (content.size > 256 || count > 64) return null
+        var hash = paint.hashCode() * 31 + rtl.hashCode()
+        for (i in start until start + count) hash = hash * 31 + content[i].code
+        val slot = (hash xor (hash ushr 16)) and runs.lastIndex
+        val cached = runs[slot]
+        if (cached != null && cached.matches(paint, rtl, content, start, count)) return cached
+        return NativeRun(paint, rtl, content, start, count).also { runs[slot] = it }
+    }
+}
+
 private class SvgTextLayout(
     private val viewport: SvgViewport,
     private val styles: SvgStyles,
@@ -412,12 +497,10 @@ private class SvgTextLayout(
     private lateinit var rootScope: TextScope
     private var hasBidiScopes = false
     private var hasTabs = false
+    private val cache = styles.textLayoutCache as? AndroidTextCache ?: AndroidTextCache().also { styles.textLayoutCache = it }
     private val fonts = HashMap<TextFont, Paint>()
-    private class FontProbe(val paint: Paint, val source: SvgResolvedFont?)
     private val nativeFontProbes by lazy { HashMap<Pair<TextFont, SvgFontMatch.Native?>, FontProbe?>() }
-    private val manualTrackingFonts by lazy { HashMap<TextFont, Paint>() }
     private val noLigatureFonts by lazy { HashMap<Paint, Paint>() }
-    private val horizontalCenters by lazy { HashMap<Paint, Float>() }
     private val curves = SvgTextPathCache(pathForId) { reference ->
         TextCurve(reference) { require(++pathSteps <= MAX_TEXT_PATH_STEPS) { "SVG text path work exceeds its limit" } }
     }
@@ -631,8 +714,12 @@ private class SvgTextLayout(
         val documentFonts = styles.documentFonts.choices(style, fontTarget, styles.fonts)
         val primary = documentFonts?.primary
         val manualTracking = font.letterSpacing != 0f
-        val paint = if (manualTracking) manualTrackingFonts.getOrPut(font) { font.paint(styles.fonts, styles.documentFonts, manualTracking = true) }
-            else fonts.getOrPut(font) { font.paint(styles.fonts, styles.documentFonts) }
+        // Resolve once per layout as before, including all resource and font lookup charges.
+        val paint = fonts.getOrPut(font) {
+            val face = textTypeface(font.family, font.weight, font.italic, font.synthesizeWeight, font.synthesizeStyle,
+                styles.fonts, styles.documentFonts)
+            cache.probe(font, face).paint
+        }
         val dominant = when (val value = style["dominant-baseline"]) {
             null, "auto", "use-script", "no-change", "reset-size" -> parent?.dominant ?: style.defaultTextBaseline(onPath != null)
             else -> value
@@ -683,13 +770,8 @@ private class SvgTextLayout(
         )
     }
 
-    private fun horizontalCenter(paint: Paint): Float = horizontalCenters.getOrPut(paint) {
-        val center = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) TextShapingApi31.centralBaseline(paint) else null
-        center ?: baselineOffset("central", paint)
-    }
-
     private fun scopeBaselineOffset(value: String, paint: Paint): Float =
-        if (!sideways && value == "central") horizontalCenter(paint) else baselineOffset(value, paint)
+        if (!sideways && value == "central") cache.horizontalCenter(paint) else baselineOffset(value, paint)
 
     private fun measureStrut() {
         wrapLineAdvance = rootScope.lineHeight
@@ -873,9 +955,7 @@ private class SvgTextLayout(
                 match.resource != null -> match.resource.face?.select(font.weight, font.italic, font.synthesizeWeight, font.synthesizeStyle)
                 else -> textTypeface(match.family, font.weight, font.italic, font.synthesizeWeight, font.synthesizeStyle, styles.fonts, styles.documentFonts)
             }
-            nativeFontProbes[key] = choice?.let { face ->
-                FontProbe(font.paint(styles.fonts, styles.documentFonts, manualTracking = scope.letterSpacing != 0f, face = face), face.source)
-            }
+            nativeFontProbes[key] = choice?.let { cache.probe(font, it) }
         }
         return nativeFontProbes[key]
     }
@@ -887,7 +967,7 @@ private class SvgTextLayout(
         val limit = offsetAt(minOf(end, ligatureBoundaries[index]))
         return choices.match(text, character.offset, limit, sideways, scope.style.language) { match, codePoint ->
             val probe = nativeFallbackFont(scope, match) ?: return@match false
-            probe.source?.hasGlyph(codePoint, probe.paint) ?: probe.paint.hasGlyph(String(Character.toChars(codePoint)))
+            probe.hasGlyph(codePoint)
         }
     }
 
@@ -999,7 +1079,10 @@ private class SvgTextLayout(
             val contextEnd = offsetAt(after)
             val contextCount = contextEnd - contextStart
             val runAdvances = if (documentRun == null && split && after - start > 1) advances.value else null
-            val runWidth = documentRun?.advance ?: paint.getTextRunAdvances(
+            val nativeRun = if (!split && !sideways && documentRun == null && scope.bidiScope?.overrideDirection == null) {
+                cache.run(paint, runRtl, content, contextStart, contextCount)
+            } else null
+            val runWidth = documentRun?.advance ?: nativeRun?.width ?: paint.getTextRunAdvances(
                 content, contextStart, contextCount, contextStart, contextCount, runRtl, runAdvances, contextStart,
             )
             val fragment = fragments.lastOrNull()?.takeIf { it.scope === scope }
@@ -1027,7 +1110,8 @@ private class SvgTextLayout(
                 }
                 require(width.isFinite()) { "Invalid SVG text advance" }
                 val pieceEnd = if (next == after) contextEnd else characters[next].offset
-                val piece = TextPiece(character, pieceEnd, level.toByte(), width, index != first, fragment, contextStart, contextEnd, documentRun, paint)
+                val piece = TextPiece(character, pieceEnd, level.toByte(), width, index != first, fragment, contextStart, contextEnd,
+                    documentRun, paint, nativeRun)
                 if (input != null && bidi != null && index > first) {
                     val previous = input.offset(index - first - 1) + character.offset - characters[index - 1].offset
                     val offset = input.offset(index - first)
@@ -1129,7 +1213,7 @@ private class SvgTextLayout(
                 scope.style.canBatchText(piece.paint.textSize) && !piece.hasEmoji(content)
             ) {
                 val run = piece.fragment.glyphs
-                run.placeHorizontal(content, piece, horizontalCenter(piece.paint))
+                run.placeHorizontal(content, piece, cache.horizontalCenter(piece.paint))
                 return listOf(run)
             }
         }
@@ -1138,11 +1222,11 @@ private class SvgTextLayout(
         val modernShaping = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
         val glyphBounds = RectF()
         val cellMatrix = FloatArray(9)
-        val glyph = Path()
+        val glyph by lazy(LazyThreadSafetyMode.NONE) { Path() }
         val transform = Matrix()
-        val tangent = Matrix()
-        val stretchTransform = Matrix()
-        val endpoint = FloatArray(2)
+        val tangent by lazy(LazyThreadSafetyMode.NONE) { Matrix() }
+        val stretchTransform by lazy(LazyThreadSafetyMode.NONE) { Matrix() }
+        val endpoint by lazy(LazyThreadSafetyMode.NONE) { FloatArray(2) }
         var x = 0f
         var lineStart = 0f
         var y = rootScope.blockPositionOffset
@@ -1265,7 +1349,7 @@ private class SvgTextLayout(
                     scope.paint.getTextPath("…", 0, 1, 0f, 0f, glyph)
                     val baseline = y + scope.baseline + scope.mixedSidewaysBaseline
                     if (upright) {
-                        transform.setTranslate(-baseline - glyphWidth * .5f, marker + markerWidth * .5f + horizontalCenter(scope.paint))
+                        transform.setTranslate(-baseline - glyphWidth * .5f, marker + markerWidth * .5f + cache.horizontalCenter(scope.paint))
                     } else {
                         transform.setTranslate(marker, baseline)
                         if (sideways) transform.postRotate(sidewaysAngle)
@@ -1309,7 +1393,7 @@ private class SvgTextLayout(
                 ) {
                     val uprightGlyph = piece.upright
                     val documentRun = piece.documentRun
-                    val center = if (documentRun == null && (uprightGlyph || !forClip)) horizontalCenter(piece.paint) else 0f
+                    val center = if (documentRun == null && (uprightGlyph || !forClip)) cache.horizontalCenter(piece.paint) else 0f
                     transform.setScale(if (uprightGlyph) 1f else piece.scale, if (uprightGlyph) piece.scale else 1f)
                     if (sideways && scope.inverted) {
                         val pivotX = if (uprightGlyph) piece.glyphWidth * 0.5f else midpoint
@@ -1336,6 +1420,7 @@ private class SvgTextLayout(
                         fragment.glyphs.cells(scope.pointerBox).add(cellMatrix, piece.width / piece.scale, piece.paint.textSize,
                             uprightGlyph, piece.glyphWidth, center, documentRun, character.tab)
                     }
+                    val cachedOutline = piece.nativeRun?.outline
                     if (paintGlyph && documentRun != null) {
                         for (placement in documentRun.placements) {
                             if (placement.scale == 0f) continue
@@ -1361,6 +1446,8 @@ private class SvgTextLayout(
                                 fragment.addGraphics(SvgFontGraphics(placement.glyph, SvgMatrix(outlineTransform)))
                             }
                         }
+                    } else if (paintGlyph && cachedOutline != null) {
+                        fragment.glyphs.path.native.addPath(cachedOutline, transform)
                     } else if (paintGlyph) {
                         val hasNonAscii = piece.hasNonAscii(content)
                         val needsNativeShaping = hasNonAscii || piece.rtl
@@ -1372,16 +1459,19 @@ private class SvgTextLayout(
                             TextShapingApi31.place(piece, content, contextual, glyphPaint, colorFonts, transform, glyphBounds, uprightCenter)
                         } else false
                         if (!placed) {
-                            glyph.rewind()
-                            piece.outline(content, glyph)
-                            if (!modernShaping && needsNativeShaping && (contextual || glyph.isEmpty || piece.hasEmoji(content))) {
+                            val outline = if (piece.nativeRun == null) glyph.apply { rewind() } else Path()
+                            piece.outline(content, outline)
+                            if (!modernShaping && needsNativeShaping && (contextual || outline.isEmpty || piece.hasEmoji(content))) {
                                 // Old Android exposes the shaped run, but not individual glyphs or their font faces.
-                                legacyShaping.value.place(piece, content, contextual, glyph.isEmpty, transform, glyphBounds)
-                            } else if (!glyph.isEmpty) {
+                                legacyShaping.value.place(piece, content, contextual, outline.isEmpty, transform, glyphBounds)
+                            } else if (!outline.isEmpty) {
                                 if (onPath?.stretch == true) {
                                     stretchTransform.postTranslate(x, baseline)
-                                    onPath.curve.appendWarpedGlyph(glyph, stretchTransform, onPath.reversed, fragment.glyphs.path.native)
-                                } else fragment.glyphs.path.native.addPath(glyph, transform)
+                                    onPath.curve.appendWarpedGlyph(outline, stretchTransform, onPath.reversed, fragment.glyphs.path.native)
+                                } else {
+                                    piece.nativeRun?.outline = outline
+                                    fragment.glyphs.path.native.addPath(outline, transform)
+                                }
                             }
                         }
                     }
@@ -1488,6 +1578,7 @@ private class TextPiece(
     val contextEnd: Int,
     val documentRun: SvgFontRun?,
     val paint: Paint,
+    val nativeRun: NativeRun?,
 ) : SvgTextAdjustablePiece {
     val glyphWidth = width
     var upright = false
@@ -1510,7 +1601,9 @@ private class TextPiece(
         return false
     }
 
-    fun hasEmoji(content: CharArray): Boolean {
+    fun hasEmoji(content: CharArray): Boolean = nativeRun?.emoji ?: containsEmoji(content).also { nativeRun?.emoji = it }
+
+    private fun containsEmoji(content: CharArray): Boolean {
         var index = character.offset
         while (index < end) {
             val codePoint = Character.codePointAt(content, index, end)
@@ -1867,10 +1960,7 @@ private data class TextFont(
         variations = style["font-variation-settings"]?.let(::svgFontVariations).orEmpty(),
     )
 
-    fun paint(
-        resources: SvgFontResources?, matching: SvgDocumentFonts, manualTracking: Boolean = false, face: AndroidTypefaceChoice? = null,
-    ): Paint = Paint(if (optimizeSpeed) 0 else Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
-        val choice = face ?: textTypeface(family, weight, italic, synthesizeWeight, synthesizeStyle, resources, matching)
+    fun paint(choice: AndroidTypefaceChoice): Paint = Paint(if (optimizeSpeed) 0 else Paint.ANTI_ALIAS_FLAG or Paint.SUBPIXEL_TEXT_FLAG).apply {
         typeface = choice.typeface
         val knownAxes = choice.variationAxes
         fun supportsAxis(tag: String): Boolean = knownAxes == null || tag in knownAxes
@@ -1884,7 +1974,7 @@ private data class TextFont(
         val variationsApplied = mergedVariations.isNotEmpty() && setFontVariationSettings(
             mergedVariations.entries.joinToString(", ") { (tag, value) -> "'$tag' $value" },
         )
-        val enabledFeatures = features.resolve(manualTracking || this@TextFont.letterSpacing != 0f)
+        val enabledFeatures = features.resolve(this@TextFont.letterSpacing != 0f)
         if (enabledFeatures.isNotEmpty()) {
             fontFeatureSettings = enabledFeatures.entries.joinToString(", ") { (tag, value) -> "'$tag' $value" }
         }

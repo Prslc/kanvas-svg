@@ -70,6 +70,9 @@ private fun textPositionList(value: String?, relative: Float, fontSize: Float, v
 
 private fun Char.isTextPositionSpace(): Boolean = this == ' ' || this == '\t' || this == '\r' || this == '\n'
 
+/** Platform text measurements, owned by one render's styles rather than the parsed document. */
+internal interface SvgTextLayoutCache
+
 internal class SvgTextOpacityGroup(val alpha: Float, val linear: Boolean, val fillOnly: Boolean = false)
 
 internal interface SvgTextRun {
