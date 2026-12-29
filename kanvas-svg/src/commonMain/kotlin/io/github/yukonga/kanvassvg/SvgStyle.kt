@@ -147,8 +147,7 @@ internal fun buildSvgNodeIndex(root: SvgNode, detachedSubtrees: List<DetachedSvg
             hasColorInterp = node.name in smilAnimationElements && node["attributeName"]?.trim().equals("color-interpolation", true) ||
                 node["color-interpolation"]?.equals("sRGB", true) == false || inline != null &&
                 (inline.contains("color-interpolation", ignoreCase = true) || '\\' in inline) && run {
-                    val parsed = node.cachedInlineDeclarations
-                        ?: parseDeclarations(inline, chargeIndexWork).also { node.cachedInlineDeclarations = it }
+                    val parsed = node.inlineDeclarations(chargeIndexWork)
                     parsed.any { it.property == "color-interpolation" && !it.value.equals("sRGB", true) }
                 }
         }
@@ -906,17 +905,6 @@ internal class SvgStyles(
         }
     }
 
-    private fun inlineDeclarationsFor(node: SvgNode): List<Declaration> {
-        val raw = node["style"] ?: return emptyList()
-        node.cachedInlineDeclarations?.let { cached ->
-            spendSelectorWork(cached.size)
-            return cached
-        }
-        val parsed = parseDeclarations(raw, ::spendSelectorWork)
-        node.cachedInlineDeclarations = parsed
-        return parsed
-    }
-
     private fun staticPresentationFor(node: SvgNode, inline: List<Declaration>): SvgCachedPresentation {
         node.cachedPresentation?.let { return it }
         val attrs = node.attributes
@@ -985,7 +973,7 @@ internal class SvgStyles(
     ): SvgStyle {
         if (node.name == "#text") return SvgStyle(emptyMap(), parent, useShadow = shadow)
         val language = node.declaredLanguage() ?: parent?.language
-        val inline = inlineDeclarationsFor(node)
+        val inline = node.inlineDeclarations(::spendSelectorWork)
         val selectors = selectorsAt(sampleTimeMillis)
         val clipsViewport = node.name in clippedViewportElements &&
             (node.name != "svg" || links[node] != null || shadow?.root === node)
@@ -2456,6 +2444,24 @@ private fun parseSelectorList(cursor: CssCursor, context: SelectorContext): List
         if (cursor.peek() != ',') return selectors
         cursor.take()
     }
+}
+
+internal class SvgInlineDeclarations(val values: List<Declaration>, val work: Int)
+
+internal inline fun SvgNode.inlineDeclarations(crossinline charge: (Int) -> Unit): List<Declaration> {
+    val raw = this["style"] ?: return emptyList()
+    cachedInlineDeclarations?.let { cached ->
+        charge(cached.work)
+        return cached.values
+    }
+    // Count expanded declarations before duplicate properties are overwritten.
+    var work = 0
+    val values = parseDeclarations(raw) { amount ->
+        charge(amount)
+        work += amount
+    }
+    cachedInlineDeclarations = SvgInlineDeclarations(values, work)
+    return values
 }
 
 private fun parseDeclarations(source: String, charge: (Int) -> Unit = {}): List<Declaration> {

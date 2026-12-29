@@ -74,7 +74,7 @@ internal class SvgNode(
 ) {
     // Lazily cached immutable parsed declarations for this node's static attributes / inline style.
     @Volatile
-    internal var cachedInlineDeclarations: List<Declaration>? = null
+    internal var cachedInlineDeclarations: SvgInlineDeclarations? = null
 
     @Volatile
     internal var cachedPresentation: SvgCachedPresentation? = null

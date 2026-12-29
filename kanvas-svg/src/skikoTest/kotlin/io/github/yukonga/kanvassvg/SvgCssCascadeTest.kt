@@ -2,8 +2,24 @@ package io.github.yukonga.kanvassvg
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 
 class SvgCssCascadeTest {
+    @Test
+    fun cachedInlineStyleChargesOverwrittenDeclarations() {
+        val node = SvgNode("rect", mapOf("style" to "fill:red;fill:blue;stroke:black"), emptyList())
+        repeat(2) {
+            var work = 0
+            val values = node.inlineDeclarations { work += it }
+            assertEquals(3, work)
+            assertEquals(listOf("blue", "black"), values.map { it.value })
+        }
+        assertFailsWith<IllegalArgumentException> {
+            var remaining = 2
+            node.inlineDeclarations { remaining -= it; require(remaining >= 0) }
+        }
+    }
+
     @Test
     fun geometryValidatesAttributesAndDistinguishesExplicitInheritanceFromOmission() {
         val styled = ParsedStyles("""
