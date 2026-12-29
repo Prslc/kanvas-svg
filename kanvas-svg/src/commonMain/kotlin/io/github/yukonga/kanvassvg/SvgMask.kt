@@ -1,5 +1,6 @@
 package io.github.yukonga.kanvassvg
 
+import io.github.yukonga.kanvassvg.graphics.Bitmap
 import io.github.yukonga.kanvassvg.graphics.Color
 import io.github.yukonga.kanvassvg.graphics.RectF
 import kotlin.math.floor
@@ -15,6 +16,32 @@ private val maskSides = setOf("left", "right", "top", "bottom", "center")
 private const val MASK_RED = 0.2126
 private const val MASK_GREEN = 0.7152
 private const val MASK_BLUE = 0.0722
+
+internal class SvgMaskRaster(val bitmap: Bitmap, mode: String, composite: String) {
+    val operation = when (composite) {
+        "subtract" -> MaskOperation.Subtract
+        "intersect" -> MaskOperation.Intersect
+        "exclude" -> MaskOperation.Exclude
+        else -> MaskOperation.Add
+    }
+    var luminance = mode == "luminance"
+    var linear = false
+}
+
+// CSS Masking §7.8: each source combines with the isolated result of all lower layers.
+internal enum class MaskOperation {
+    Add, Subtract, Intersect, Exclude;
+
+    fun composite(source: Float, destination: Float): Float = when (this) {
+        Add -> source + destination * (1f - source)
+        Subtract -> source * (1f - destination)
+        Intersect -> source * destination
+        Exclude -> source * (1f - destination) + destination * (1f - source)
+    }
+}
+
+/** Apply the completed layers in bottom-to-top order, then intersect the target once. */
+internal expect fun compositeMasks(target: Bitmap, layers: List<SvgMaskRaster>)
 
 // getPixels returns straight RGB. Recover the stored premultiplied bytes for sRGB;
 // linearRGB instead requires converting the straight channels before multiplying by alpha.
@@ -58,6 +85,57 @@ internal fun maskedPixel(color: Int, coverage: Float): Int {
     if (result == 0) return 0
     fun channel(value: Int): Int = ((premul(value, alpha) * coverage).roundToInt() * 255 + result / 2) / result
     return Color.argb(result, channel(Color.red(color)), channel(Color.green(color)), channel(Color.blue(color)))
+}
+
+// A batch only needs a strip of floats. For stacks that cannot stay resident, preserve
+// the lower layers across batches in one full plane, independent of the layer count.
+internal class SvgMaskPixels(private val width: Int, private val height: Int, private val streaming: Boolean) {
+    private val stripHeight = minOf(64, height)
+    private val pixels = IntArray(width * stripHeight)
+    private val coverage = FloatArray(if (streaming) width * height else pixels.size)
+
+    fun composite(target: Bitmap, layers: List<SvgMaskRaster>, first: Boolean = true, last: Boolean = true) {
+        var y = 0
+        while (y < height) {
+            val rows = minOf(stripHeight, height - y)
+            val count = width * rows
+            val base = if (streaming) y * width else 0
+            for (index in layers.indices) {
+                val layer = layers[index]
+                layer.bitmap.getPixels(pixels, 0, width, 0, y, width, rows)
+                val operation = layer.operation
+                val bottom = first && index == 0
+                var previous = 0
+                var value = 0f
+                for (i in 0 until count) {
+                    val color = pixels[i]
+                    if (color != previous) {
+                        previous = color
+                        value = maskCoverage(color, layer.luminance, layer.linear)
+                    }
+                    coverage[base + i] = if (bottom) value else operation.composite(value, coverage[base + i])
+                }
+            }
+            if (last) {
+                target.getPixels(pixels, 0, width, 0, y, width, rows)
+                var previous = 0
+                var amount = 0f
+                var result = 0
+                for (i in 0 until count) {
+                    val color = pixels[i]
+                    val value = coverage[base + i]
+                    if (color != previous || value != amount) {
+                        previous = color
+                        amount = value
+                        result = maskedPixel(color, value)
+                    }
+                    pixels[i] = result
+                }
+                target.setPixels(pixels, 0, width, 0, y, width, rows)
+            }
+            y += rows
+        }
+    }
 }
 
 // Splitting at top-level commas keeps data URLs, colors and CSS math intact.
