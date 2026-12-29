@@ -15,6 +15,28 @@ import kotlin.test.assertTrue
 class SvgSmilAnimationTest {
 
     @Test
+    fun forwardAndParentTargetsShareTheSameDocumentOrderSandwich() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="40" height="10">
+                <defs><set href="#late" attributeName="x" to="12" dur="1s"/></defs>
+                <rect id="late" width="10" height="10" fill="red">
+                    <set attributeName="x" to="24" dur="0.5s"/>
+                </rect>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        fun sample(millis: Long) = doc.renderResult(SvgRenderOptions {
+            sampleTimeMillis = millis
+            maxRasterScale = 1f
+        }).getOrThrow().bitmap.toPixelMap()
+        val both = sample(250)
+        assertEquals(Color.Red, both[29, 5])
+        assertEquals(Color.Transparent, both[17, 5])
+        val earlier = sample(750)
+        assertEquals(Color.Red, earlier[17, 5])
+        assertEquals(Color.Transparent, earlier[29, 5])
+    }
+
+    @Test
     fun animateInterpolatesLengthsColorsAndSplineTimingWithFillFreeze() = svgRasterTest {
         val svg = """
             <svg xmlns="http://www.w3.org/2000/svg" width="100" height="40">

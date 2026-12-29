@@ -52,6 +52,7 @@ private val readmeAllowedAnimatedAttributes = setOf(
 )
 
 private val readmeUrlBearingAttributes = setOf("fill", "stroke", "clip-path", "mask", "filter")
+private val readmeSmilValueKeys = arrayOf("from", "to", "by", "values")
 
 private const val MAX_SMIL_ANIMATIONS = 1_024
 private const val MAX_SMIL_VALUES = 256
@@ -154,6 +155,11 @@ internal class SmilAnimationSpec(
     val valueTrack: SmilValueTrack?,
     val setValue: TypedAnimValue?,
 ) {
+    val dependencyPhase = when (attributeName) {
+        "color-interpolation", "font-size", "gradientUnits", "patternUnits", "maskUnits", "filterUnits" -> 0
+        "color" -> 1
+        else -> 2
+    }
     val implicitBy = valuesList == null && toValue == null && fromValue == null && byValue != null
     val transformTrack = if (tag == "animateTransform") compileTransformTrack(this) else null
     val motionTrack = if (tag == "animateMotion") SmilMotionTrack(this) else null
@@ -171,10 +177,38 @@ internal class SmilDocumentPlan(
     val links: Map<SvgNode, NodeLinks>,
 ) {
     val isAnimated = specs.isNotEmpty()
-    private val eventBegin = specs.any { spec -> spec.beginSpecs.any { it is SmilTimeSpec.Event } }
-    val usesEvents = eventBegin || specs.any { spec -> spec.endSpecs.any { it is SmilTimeSpec.Event } }
-    val timeline = SmilTimeline(specs)
-    val hasMixedPacing = specs.any { it.valueTrack?.mixedPacing == true }
+    private val eventBegin: Boolean
+    val usesEvents: Boolean
+    val hasMixedPacing: Boolean
+    val timeline: SmilTimeline
+
+    init {
+        // Instance times change on events and seeks, but their dependency graph does not.
+        var beginEvent = false
+        var endEvent = false
+        var dependencies = false
+        var mixed = false
+        for (i in specs.indices) {
+            val spec = specs[i]
+            if (spec.valueTrack?.mixedPacing == true) mixed = true
+            for (j in spec.beginSpecs.indices) when (spec.beginSpecs[j]) {
+                is SmilTimeSpec.Event -> beginEvent = true
+                is SmilTimeSpec.Syncbase, is SmilTimeSpec.Repeat -> dependencies = true
+                is SmilTimeSpec.Offset, SmilTimeSpec.Indefinite -> Unit
+            }
+            for (j in spec.endSpecs.indices) when (spec.endSpecs[j]) {
+                is SmilTimeSpec.Event -> endEvent = true
+                is SmilTimeSpec.Syncbase, is SmilTimeSpec.Repeat -> dependencies = true
+                is SmilTimeSpec.Offset, SmilTimeSpec.Indefinite -> Unit
+            }
+        }
+        eventBegin = beginEvent
+        usesEvents = beginEvent || endEvent
+        hasMixedPacing = mixed
+        timeline = SmilTimeline(specs, dependencies)
+    }
+    // Only the immutable membership is shared. Frozen snapshots and work charges are per frame.
+    val historySpecs by lazy { specs.groupBy { it.target } }
     // A lower paced track can have ended by the time a frozen `to` replays it.
     val pacedCoordinates: Map<SvgNode, Set<String>> = if (!hasMixedPacing) emptyMap() else {
         val attributes = HashMap<SvgNode, MutableSet<String>>()
@@ -218,13 +252,14 @@ internal data class SmilCoordinates(
 )
 
 internal class SmilNodeSample {
-    val attributes = HashMap<String, SmilSampledValue>()
+    val attributes = HashMap<String, SmilSampledValue>(2)
     var xml: MutableMap<String, String>? = null
         private set
     var css: MutableMap<String, String>? = null
         private set
     var scoped: ((SvgStyle, SmilCoordinates?, String?) -> SmilNodeSample)? = null
     var pacedCoordinates: Set<String>? = null
+    var cachedShape: SvgGeometry? = null
     private var dependencyPhase = -1
     private var dependencyStyle: SvgStyle? = null
 
@@ -261,9 +296,24 @@ internal class SmilNodeSample {
             SmilAttributeType.Css -> true
             SmilAttributeType.Auto -> isCssAnimatableProperty(attr)
         }
-        val destination = if (cssTarget) css ?: HashMap<String, String>().also { css = it }
-            else xml ?: HashMap<String, String>().also { xml = it }
+        val destination = if (cssTarget) css ?: HashMap<String, String>(2).also { css = it }
+            else xml ?: HashMap<String, String>(2).also { xml = it }
         destination[attr] = value
+    }
+
+    // Only typed geometry is already a normalized, context-free literal. XML
+    // attributes instead enter the cascade below the normal author declarations.
+    fun literalGeometry(inline: List<Declaration>): Map<String, String>? {
+        val values = css ?: return null
+        if (xml != null || inline.any { it.important }) return null
+        for (name in values.keys) {
+            when (name) {
+                "d" -> if (attributes[name]?.typed !is TypedAnimValue.SvgPathCommands) return null
+                "points" -> if (attributes[name]?.typed !is TypedAnimValue.NumList) return null
+                else -> return null
+            }
+        }
+        return values
     }
 
     fun excluding(properties: Set<String>): SmilNodeSample {
@@ -287,19 +337,6 @@ internal class SmilEvaluatedSample(
     fun xmlAttributesFor(node: SvgNode): Map<String, String>? = nodes[node]?.xml
     fun attribute(node: SvgNode, name: String): String? = nodes[node]?.attributes?.get(name)?.text
     fun getOrNode(node: SvgNode, name: String): String? = attribute(node, name) ?: node[name]
-
-    // The cascade (including !important and CSS animations) may have replaced the SMIL result.
-    fun pathCommands(node: SvgNode, data: String): List<PathCmd>? {
-        val sampled = nodes[node]?.attributes?.get("d") ?: return null
-        if (sampled.text != data) return null
-        return (sampled.typed as? TypedAnimValue.SvgPathCommands)?.commands
-    }
-
-    fun pointCoordinates(node: SvgNode, data: String): DoubleArray? {
-        val sampled = nodes[node]?.attributes?.get("points") ?: return null
-        if (sampled.text != data) return null
-        return (sampled.typed as? TypedAnimValue.NumList)?.numbers?.takeIf { it.size % 2 == 0 }
-    }
 
     fun supplementalTransform(node: SvgNode): Matrix? = nodeSupplementalTransforms[node]
     fun motionMatrix(node: SvgNode): Matrix? = nodeMotionMatrices[node]
@@ -340,7 +377,7 @@ internal fun validateReadmeSmilElement(
 
     // Inspect animated value attributes (`from`, `to`, `by`, `values`) to block CSS backslash escapes
     // (such as `\75rl(...)`) and ensure only local `#id` references on safe paint/effect properties.
-    for (valueKey in listOf("from", "to", "by", "values")) {
+    for (valueKey in readmeSmilValueKeys) {
         val raw = attributes[valueKey] ?: continue
         require('\\' !in raw) { "Readme SMIL value forbids backslash escapes" }
         if (!raw.contains("url(", ignoreCase = true)) continue
@@ -374,34 +411,31 @@ private fun extractReadmeLocalPaintId(value: String, allowFallback: Boolean): St
 
 private val emptySmilPlan = SmilDocumentPlan(emptyList(), emptyMap())
 
-internal fun compileSmilDocumentPlan(document: SvgDocument, input: SvgInput): SmilDocumentPlan {
-    val readme = input == SvgInput.Readme
-    val specs = ArrayList<SmilAnimationSpec>()
-    val compiler = SmilValueCompiler()
+internal class SmilSource(val node: SvgNode, val parent: SvgNode)
 
-    fun walk(node: SvgNode, parent: SvgNode?) {
-        if (!node.isXhtml && node.name in smilActiveAnimationElements) {
-            if (specs.size < MAX_SMIL_ANIMATIONS) {
-                parseSmilAnimationNode(specs.size, node, parent, document, readme, compiler)?.let(specs::add)
-            }
-            return
-        }
-        // Definitions can animate both referenced shapes and explicit href targets.
-        for (child in node.children) {
-            if (child.name != "#text") walk(child, node)
-        }
+internal fun compileSmilDocumentPlan(document: SvgDocument, animations: List<SmilSource>): SmilDocumentPlan {
+    if (animations.isEmpty()) return emptySmilPlan
+    val readme = document.input == SvgInput.Readme
+    val specs = ArrayList<SmilAnimationSpec>(minOf(animations.size, MAX_SMIL_ANIMATIONS))
+    val compiler = SmilValueCompiler()
+    var needsContext = false
+    for (i in animations.indices) {
+        if (specs.size >= MAX_SMIL_ANIMATIONS) break
+        val source = animations[i]
+        val spec = parseSmilAnimationNode(specs.size, source.node, source.parent, document, readme, compiler) ?: continue
+        if (spec.valueTrack?.needsContext == true) needsContext = true
+        specs.add(spec)
     }
-    walk(document.root, null)
     if (specs.isEmpty()) return emptySmilPlan
 
-    val links = if (specs.any { it.valueTrack?.needsContext == true }) document.nodeIndex.links else emptyMap()
+    val links = if (needsContext) document.nodeIndex.links else emptyMap()
     return SmilDocumentPlan(specs, links)
 }
 
 private fun parseSmilAnimationNode(
     index: Int,
     node: SvgNode,
-    parent: SvgNode?,
+    parent: SvgNode,
     document: SvgDocument,
     readme: Boolean,
     compiler: SmilValueCompiler,
@@ -411,9 +445,7 @@ private fun parseSmilAnimationNode(
     val target = if (href != null) {
         val targetId = svgHref(href) ?: return null
         document.ids[targetId] ?: return null
-    } else {
-        parent ?: return null
-    }
+    } else parent
     if (target.isXhtml || target.name in smilAnimationElements) return null
 
     val tag = node.name
@@ -472,7 +504,7 @@ private fun parseSmilAnimationNode(
     val repeatCount: SmilRepeatCount? = node["repeatCount"]?.trim()?.takeIf(String::isNotEmpty)?.let { raw ->
         if (raw.equals("indefinite", true)) SmilRepeatCount.Indefinite
         else {
-            val count = raw.toDoubleOrNull()
+            val count = smilNumber(raw)
             if (count == null || !count.isFinite() || count <= 0.0) return null
             SmilRepeatCount.Finite(count)
         }
@@ -532,7 +564,7 @@ private fun parseSmilAnimationNode(
     }
 
     val keyTimes = node["keyTimes"]?.let { raw ->
-        val nums = splitSmilSemicolonList(raw).map { it.toDoubleOrNull() ?: return null }
+        val nums = splitSmilSemicolonList(raw).map { smilNumber(it) ?: return null }
         if (nums.isEmpty() || nums.any { !it.isFinite() || it < 0.0 || it > 1.0 }) return null
         for (i in 1 until nums.size) if (nums[i] < nums[i - 1]) return null
         if (nums.first() != 0.0) return null
@@ -542,8 +574,8 @@ private fun parseSmilAnimationNode(
 
     val keySplines = node["keySplines"]?.let { raw ->
         val splines = splitSmilSemicolonList(raw).map { item ->
-            val coords = item.trim().split(Regex("[\\s,]+")).filter(String::isNotEmpty).map { it.toDoubleOrNull() ?: return null }
-            if (coords.size != 4 || coords.any { !it.isFinite() || it < 0.0 || it > 1.0 }) return null
+            val coords = parseDoubleList(item, spline = true) ?: return null
+            if (coords.size != 4 || coords.any { it < 0.0 || it > 1.0 }) return null
             SmilCubicSpline(coords[0], coords[1], coords[2], coords[3])
         }
         splines
@@ -551,7 +583,7 @@ private fun parseSmilAnimationNode(
 
     val keyPoints = if (tag == "animateMotion") {
         node["keyPoints"]?.let { raw ->
-            val pts = splitSmilSemicolonList(raw).map { it.toDoubleOrNull() ?: return null }
+            val pts = splitSmilSemicolonList(raw).map { smilNumber(it) ?: return null }
             if (pts.isEmpty() || pts.any { !it.isFinite() || it < 0.0 || it > 1.0 }) return null
             pts
         }
@@ -559,8 +591,10 @@ private fun parseSmilAnimationNode(
 
     val transformType = if (tag == "animateTransform") {
         val rawType = node["type"]?.trim()?.lowercase() ?: "translate"
-        if (rawType !in setOf("translate", "scale", "rotate", "skewx", "skewy")) return null
-        rawType
+        when (rawType) {
+            "translate", "scale", "rotate", "skewx", "skewy" -> rawType
+            else -> return null
+        }
     } else ""
 
     var mpathNode: SvgNode? = null
@@ -605,7 +639,9 @@ private fun parseSmilAnimationNode(
         calcMode = calcMode,
         additiveSum = additiveSum,
         accumulateSum = accumulateSum,
-        valuesList = valuesList,
+        // Value tracks already own their typed keyframes. Only the transform
+        // and motion compilers need the split strings during spec construction.
+        valuesList = if (tag == "animateTransform" || tag == "animateMotion") valuesList else null,
         fromValue = fromValue,
         toValue = toValue,
         byValue = byValue,
@@ -625,15 +661,33 @@ private fun parseSmilAnimationNode(
 }
 
 internal fun splitSmilSemicolonList(raw: String): List<String> {
-    val parts = raw.split(';')
-    val trimmed = parts.map { it.trim() }
-    // SMIL allows a trailing semicolon without adding an empty trailing value.
-    return if (trimmed.size > 1 && trimmed.last().isEmpty()) trimmed.dropLast(1) else trimmed
+    var separator = raw.indexOf(';')
+    if (separator < 0) return listOf(raw.trim())
+    val items = ArrayList<String>()
+    var start = 0
+    while (true) {
+        var end = if (separator < 0) raw.length else separator
+        while (start < end && raw[start].isWhitespace()) start++
+        while (end > start && raw[end - 1].isWhitespace()) end--
+        // SMIL ignores one trailing semicolon, not interior empty values.
+        if (separator < 0 && end == start) break
+        items.add(raw.substring(start, end))
+        if (separator < 0) break
+        start = separator + 1
+        separator = raw.indexOf(';', start)
+    }
+    return items
 }
+
+private val zeroBegin = listOf(SmilTimeSpec.Offset(0.0))
 
 private fun parseSmilTimingList(raw: String?, defaultZeroIfOmitted: Boolean, allowEvents: Boolean): List<SmilTimeSpec> {
     if (raw == null || raw.isBlank()) {
-        return if (defaultZeroIfOmitted) listOf(SmilTimeSpec.Offset(0.0)) else emptyList()
+        return if (defaultZeroIfOmitted) zeroBegin else emptyList()
+    }
+    if (';' !in raw) {
+        val spec = parseSingleSmilTimeSpec(raw, allowEvents) ?: return emptyList()
+        return listOf(spec)
     }
     val items = splitSmilSemicolonList(raw)
     val result = ArrayList<SmilTimeSpec>(minOf(items.size, MAX_SMIL_TIMING_TOKENS))
@@ -804,16 +858,27 @@ internal fun parseSmilClockSeconds(raw: String): Double? {
             return mins * 60.0 + secs
         }
     }
-    val lower = s.lowercase()
-    val (numPart, factor) = when {
-        lower.endsWith("ms") -> s.dropLast(2).trimEnd() to 0.001
-        lower.endsWith("min") -> s.dropLast(3).trimEnd() to 60.0
-        lower.endsWith("h") -> s.dropLast(1).trimEnd() to 3600.0
-        lower.endsWith("s") -> s.dropLast(1).trimEnd() to 1.0
-        else -> s to 1.0
+    var end = s.length
+    val factor = when (s.last().lowercaseChar()) {
+        's' -> {
+            end--
+            if (end > 0 && s[end - 1].lowercaseChar() == 'm') {
+                end--
+                0.001
+            } else 1.0
+        }
+        'h' -> { end--; 3600.0 }
+        'n' -> {
+            if (!s.endsWith("min", ignoreCase = true)) return null
+            end -= 3
+            60.0
+        }
+        else -> 1.0
     }
-    if (numPart.isEmpty() || numPart[0] == '+' || numPart[0] == '-') return null
-    val num = numPart.toDoubleOrNull() ?: return null
+    while (end > 0 && s[end - 1].isWhitespace()) end--
+    if (end == 0) return null
+    if (s[0] !in '0'..'9' && s[0] != '.') return null
+    val num = smilNumber(s, 0, end) ?: return null
     if (!num.isFinite() || num < 0.0) return null
     return (num * factor).takeIf(Double::isFinite)
 }
@@ -823,7 +888,9 @@ internal class SmilInterval(
     val end: Double, // Double.POSITIVE_INFINITY if indefinite active duration
     val simpleDur: Double, // Double.POSITIVE_INFINITY if dur="indefinite"
     val naturalActiveDur: Double = end - begin, // duration before `min` extension (SMIL 3.0 §5.4.3)
+    val naturalEnd: Double = minOf(end, smilBoundary(begin + naturalActiveDur)),
 ) {
+
     override fun equals(other: Any?): Boolean =
         other is SmilInterval && begin == other.begin && end == other.end &&
             simpleDur == other.simpleDur && naturalActiveDur == other.naturalActiveDur
@@ -833,12 +900,20 @@ internal class SmilInterval(
 }
 
 /** Immutable after construction. Reuse must preserve both the lookahead cutoff and its work charge. */
-internal class SmilTimeline(specs: List<SmilAnimationSpec>) {
+internal class SmilTimeline(private val specs: List<SmilAnimationSpec>, hasDependencies: Boolean) {
+    private val maxPasses = if (hasDependencies) MAX_SMIL_SYNCBASE_PASSES else 1
+    private val byId: Map<String, SmilAnimationSpec> = if (!hasDependencies) emptyMap() else {
+        val ids = HashMap<String, SmilAnimationSpec>()
+        for (spec in specs) {
+            if (spec.id != null && spec.id !in ids) ids[spec.id] = spec
+        }
+        ids
+    }
     private var lower = Double.NEGATIVE_INFINITY
     private var upper = Double.POSITIVE_INFINITY
     var work = 0
         private set
-    val intervals = resolveSmilIntervals(specs, SMIL_PLAN_HORIZON, emptyList(), this) { cost ->
+    val intervals = resolveSmilIntervals(specs, byId, maxPasses, SMIL_PLAN_HORIZON, emptyList(), this) { cost ->
         work += cost
         if (work > SVG_MAX_WORK * 4) {
             throw SvgLimitException(SvgFailureReason.ComplexityLimitExceeded, "SVG SMIL timeline resolution exceeds limits")
@@ -854,6 +929,9 @@ internal class SmilTimeline(specs: List<SmilAnimationSpec>) {
     }
 
     fun covers(horizon: Double): Boolean = horizon + 1e-9 >= lower && horizon + 1e-9 < upper
+
+    fun resolve(horizon: Double, events: List<SmilEventTrigger>, chargeWork: (Int) -> Unit): Array<List<SmilInterval>> =
+        resolveSmilIntervals(specs, byId, maxPasses, horizon, events, chargeWork = chargeWork)
 }
 
 /** Returns when every SMIL interval has ended given [events], 0 when none started, or null when indefinite. */
@@ -864,7 +942,7 @@ internal fun smilActiveUntilMillis(plan: SmilDocumentPlan, events: List<SmilEven
     var end = 0.0
     // Match the frame's initial charge before it resolves an event-dependent schedule.
     var remainingBudget = SVG_MAX_WORK - plan.specs.size
-    for (intervals in resolveSmilIntervals(plan.specs, horizon, events) { work ->
+    for (intervals in plan.timeline.resolve(horizon, events) { work ->
         remainingBudget -= work
         require(remainingBudget >= 0) { "SVG SMIL timeline resolution exceeds limits" }
     }) {
@@ -878,24 +956,18 @@ internal fun smilActiveUntilMillis(plan: SmilDocumentPlan, events: List<SmilEven
 
 private fun resolveSmilIntervals(
     specs: List<SmilAnimationSpec>,
+    byId: Map<String, SmilAnimationSpec>,
+    maxPasses: Int,
     horizonSeconds: Double,
     events: List<SmilEventTrigger>,
     timeline: SmilTimeline? = null,
     chargeWork: (Int) -> Unit,
 ): Array<List<SmilInterval>> {
-    val byId = HashMap<String, SmilAnimationSpec>()
-    for (spec in specs) {
-        if (spec.id != null && spec.id !in byId) byId[spec.id] = spec
-    }
     val current = Array<List<SmilInterval>>(specs.size) { emptyList() }
-    val hasDependencies = specs.any { s ->
-        s.beginSpecs.any { it is SmilTimeSpec.Syncbase || it is SmilTimeSpec.Repeat } ||
-            s.endSpecs.any { it is SmilTimeSpec.Syncbase || it is SmilTimeSpec.Repeat }
-    }
-    val maxPasses = if (hasDependencies) MAX_SMIL_SYNCBASE_PASSES else 1
     for (pass in 0 until maxPasses) {
         var changed = false
-        for (spec in specs) {
+        for (i in specs.indices) {
+            val spec = specs[i]
             chargeWork(1)
             val next = buildIntervalsForSpec(spec, byId, current, horizonSeconds, events, timeline, chargeWork)
             if (next != current[spec.index]) {
@@ -939,11 +1011,12 @@ private fun buildIntervalsForSpec(
     timeline: SmilTimeline?,
     chargeWork: (Int) -> Unit,
 ): List<SmilInterval> {
-    val beginTimes = collectInstanceTimes(spec, spec.beginSpecs, byId, resolved, events, chargeWork)
-    if (beginTimes.isEmpty()) return emptyList()
-    val endTimes = if (spec.endSpecs.isEmpty()) emptyList()
-        else collectInstanceTimes(spec, spec.endSpecs, byId, resolved, events, chargeWork)
-
+    val singleStart = if (spec.endSpecs.isEmpty()) spec.beginSpecs.singleOrNull() as? SmilTimeSpec.Offset else null
+    if (singleStart != null) {
+        // Exactly one timing token and one begin instance, even on later syncbase passes.
+        chargeWork(2)
+        if (resolved[spec.index].isNotEmpty()) return resolved[spec.index]
+    }
     val simpleDur = when (val d = spec.dur) {
         is SmilDuration.Finite -> d.seconds
         SmilDuration.Indefinite -> Double.POSITIVE_INFINITY
@@ -963,6 +1036,20 @@ private fun buildIntervalsForSpec(
         }
         active
     }
+
+    fun interval(begin: Double, duration: Double): SmilInterval {
+        var active = maxOf(duration, spec.minSeconds)
+        if (spec.maxSeconds != null) active = minOf(active, spec.maxSeconds)
+        val end = if (active.isFinite()) smilBoundary(begin + active) else Double.POSITIVE_INFINITY
+        val naturalEnd = if (duration < active) minOf(end, smilBoundary(begin + duration)) else end
+        return SmilInterval(begin, end, simpleDur, minOf(duration, active), naturalEnd)
+    }
+    if (singleStart != null) return listOf(interval(smilBoundary(singleStart.seconds), naturalRepeatActiveDur))
+
+    val beginTimes = collectInstanceTimes(spec, spec.beginSpecs, byId, resolved, events, chargeWork)
+    if (beginTimes.isEmpty()) return emptyList()
+    val endTimes = if (spec.endSpecs.isEmpty()) emptyList()
+        else collectInstanceTimes(spec, spec.endSpecs, byId, resolved, events, chargeWork)
 
     // SMIL 3.0 §5.4.3: an unresolved event, syncbase, repeat, or `indefinite` end spec leaves the end
     // constraint open until an instance time occurs, allowing the interval to run up to its active duration.
@@ -999,12 +1086,7 @@ private fun buildIntervalsForSpec(
             }
         }
         if (unextendedActiveDur.isNaN()) continue
-        var activeDur = unextendedActiveDur
-        if (activeDur < spec.minSeconds) activeDur = spec.minSeconds
-        if (spec.maxSeconds != null && activeDur > spec.maxSeconds) activeDur = spec.maxSeconds
-        val activeEnd = if (activeDur.isFinite()) smilBoundary(b + activeDur) else Double.POSITIVE_INFINITY
-
-        //Under restart="always", an earlier interval still active at `b` is cut short at `b`!
+        // Under restart="always", an earlier interval still active at `b` is cut short at `b`.
         if (spec.restart == SmilRestartMode.Always && result.isNotEmpty()) {
             val last = result.last()
             if (b >= last.begin && b < last.end) {
@@ -1013,8 +1095,9 @@ private fun buildIntervalsForSpec(
             }
         }
 
-        result.add(SmilInterval(b, activeEnd, simpleDur, minOf(unextendedActiveDur, activeDur)))
-        previousIntervalEnd = activeEnd
+        val next = interval(b, unextendedActiveDur)
+        result.add(next)
+        previousIntervalEnd = next.end
         hasStartedOnce = true
     }
     return result
@@ -1094,11 +1177,14 @@ private class ActiveSampleState(
 
 private fun sampleState(spec: SmilAnimationSpec, intervals: List<SmilInterval>, time: Double): ActiveSampleState? {
     // Intervals are disjoint and half-open. A later start supersedes a frozen interval.
-    val interval = intervals.lastOrNull { it.begin <= time } ?: return null
+    var index = intervals.lastIndex
+    while (index >= 0 && intervals[index].begin > time) index--
+    if (index < 0) return null
+    val interval = intervals[index]
     if (time >= interval.end && spec.fill != SmilFillMode.Freeze) return null
     val begin = interval.begin
     // A min extension holds the natural end value (§5.4.3), not a new repeat.
-    val end = minOf(interval.end, smilBoundary(begin + interval.naturalActiveDur))
+    val end = interval.naturalEnd
     val held = time >= end
     val elapsed = if (held) interval.naturalActiveDur else smilElapsed(time, begin, interval.simpleDur).coerceAtLeast(0.0)
     val ratio = svgSnapInteger(elapsed / interval.simpleDur)
@@ -1117,14 +1203,8 @@ private fun sampleState(spec: SmilAnimationSpec, intervals: List<SmilInterval>, 
     return ActiveSampleState(spec, begin, iteration.toLong(), progress, exactEnd, frozenAt)
 }
 
-private fun dependency(spec: SmilAnimationSpec) = when (spec.attributeName) {
-    "color-interpolation", "font-size", "gradientUnits", "patternUnits", "maskUnits", "filterUnits" -> 0
-    "color" -> 1
-    else -> 2
-}
-
 private fun compareSmilPriority(a: ActiveSampleState, b: ActiveSampleState): Int {
-    val phase = dependency(a.spec).compareTo(dependency(b.spec))
+    val phase = a.spec.dependencyPhase.compareTo(b.spec.dependencyPhase)
     if (phase != 0) return phase
     val cmp = a.activationTime.compareTo(b.activationTime)
     return if (cmp != 0) cmp else a.spec.index.compareTo(b.spec.index)
@@ -1148,7 +1228,7 @@ private class SmilHistory(
     )
     private class Snapshot(val style: SvgStyle, val values: SmilNodeSample?)
 
-    private val specs = plan.specs.groupBy { it.target }
+    private val specs = plan.historySpecs
     private val snapshots = HashMap<Key, Snapshot>()
     private val byStyle = HashMap<SvgStyle, SmilNodeSample?>()
     private var depth = 0
@@ -1191,7 +1271,7 @@ private class SmilHistory(
         for (spec in specs[node].orEmpty()) {
             chargeWork(1)
             if (spec.tag != "set" && spec.valueTrack == null) continue
-            if (until != null && spec.attributeName != until.attributeName && dependency(spec) >= dependency(until)) continue
+            if (until != null && spec.attributeName != until.attributeName && spec.dependencyPhase >= until.dependencyPhase) continue
             val times = intervals[spec.index]
             chargeWork(times.size)
             val state = sampleState(spec, times, time) ?: continue
@@ -1231,7 +1311,7 @@ internal fun evaluateSmilAnimations(
     rootViewBox: RectF?,
     chargeWork: (Int) -> Unit,
 ): SmilEvaluatedSample {
-    if (!plan.isAnimated || plan.specs.isEmpty()) return SmilEvaluatedSample.Empty
+    if (!plan.isAnimated) return SmilEvaluatedSample.Empty
     val t = (sampleTimeMillis.coerceAtLeast(0L)).toDouble() / 1000.0
     chargeWork(plan.specs.size)
 
@@ -1241,48 +1321,60 @@ internal fun evaluateSmilAnimations(
         chargeWork(timeline.work)
         timeline.intervals
     } else {
-        resolveSmilIntervals(plan.specs, horizon, events, chargeWork = chargeWork)
+        plan.timeline.resolve(horizon, events, chargeWork)
     }
 
+    // Sample contextual dependencies first, then order each sandwich by activation time
+    // and document order. Restarts can change priority even with a precompiled timeline.
+    val depth = plan.depth
+    fun compare(a: ActiveSampleState, b: ActiveSampleState): Int {
+        val level = if (depth == null) 0 else depth[a.spec.index].compareTo(depth[b.spec.index])
+        return if (level != 0) level else compareSmilPriority(a, b)
+    }
     val activeStates = ArrayList<ActiveSampleState>(plan.specs.size)
+    var sorted = true
+    var hasFrozen = false
+    var animatedInterpolation = false
+    var animatedDependencies = false
+    var hasContext = false
+    var readsDependencies = false
     for (spec in plan.specs) {
-        sampleState(spec, intervalsBySpec[spec.index], t)?.let(activeStates::add)
+        val state = sampleState(spec, intervalsBySpec[spec.index], t) ?: continue
+        if (sorted && activeStates.isNotEmpty() && compare(activeStates.last(), state) > 0) sorted = false
+        activeStates.add(state)
+        if (state.frozenAt != null) hasFrozen = true
+        when (spec.attributeName) {
+            "color-interpolation" -> {
+                animatedInterpolation = true
+                animatedDependencies = true
+            }
+            "color", "font-size" -> animatedDependencies = true
+        }
+        if (spec.valueTrack?.needsContext == true) {
+            hasContext = true
+            if (spec.dependencyPhase > 0) readsDependencies = true
+        }
     }
     if (activeStates.isEmpty()) return SmilEvaluatedSample.Empty
-
-    // SMIL Sandwich Model: sort by (activationTime ASC, documentOrderIndex ASC) so later-activated or later-declared
-    // animations sit higher in the sandwich (replacing or adding onto lower ones).
-    val depth = plan.depth
-    // Sandwich priority orders tracks of one attribute. Sample contextual dependencies
-    // first, regardless of the relative document order of different attributes.
-    activeStates.sortWith { a, b ->
-        val level = if (depth == null) 0 else depth[a.spec.index].compareTo(depth[b.spec.index])
-        if (level != 0) level else compareSmilPriority(a, b)
-    }
+    if (!sorted) activeStates.sortWith(::compare)
 
     val nodes = HashMap<SvgNode, SmilNodeSample>()
-    val transformOverrides = HashMap<SvgNode, Matrix>()
-    val motionOverrides = HashMap<SvgNode, Matrix>()
+    var transformOverrides: MutableMap<SvgNode, Matrix>? = null
+    var motionOverrides: MutableMap<SvgNode, Matrix>? = null
     val frame = SmilFrameValues(chargeWork)
     val viewports = if (plan.hasMixedPacing) HashMap<SvgStyle, SvgViewport>() else null
-    val history = if (activeStates.any { it.frozenAt != null }) {
+    val history = if (hasFrozen) {
         chargeWork(plan.specs.size)
         SmilHistory(plan, intervalsBySpec, baseStyles(), chargeWork)
     } else null
-    val animatedInterpolation = activeStates.any { it.spec.attributeName == "color-interpolation" }
-    val animatedDependencies = animatedInterpolation || activeStates.any {
-        it.spec.attributeName == "color" || it.spec.attributeName == "font-size"
-    }
-    val needsCascade = history != null || animatedDependencies && activeStates.any {
-        dependency(it.spec) > 0 && it.spec.valueTrack?.needsContext == true
-    }
+    val needsCascade = history != null || animatedDependencies && readsDependencies
     val dependencyStyles = if (needsCascade) baseStyles() else null
     val millis = sampleTimeMillis.toDouble()
-    val inherited = HashMap<SvgNode, SvgStyle>()
-    val underlying = HashMap<SvgNode, SvgStyle>()
+    val inherited = if (hasContext) HashMap<SvgNode, SvgStyle>() else null
+    val underlying = if (hasContext) HashMap<SvgNode, SvgStyle>() else null
     fun resolveStyle(node: SvgNode, withAnimations: Boolean): SvgStyle {
         val sample = if (withAnimations) nodes[node] else null
-        val cache = if (sample == null) underlying else inherited
+        val cache = requireNotNull(if (sample == null) underlying else inherited)
         return cache.getOrPut(node) {
             chargeWork(1)
             val parent = plan.links[node]?.parent?.let { resolveStyle(it, withAnimations = true) }
@@ -1359,7 +1451,7 @@ internal fun evaluateSmilAnimations(
             return
         }
         if (track.resamplingWork > 0) chargeWork(track.resamplingWork)
-        val phase = dependency(spec)
+        val phase = spec.dependencyPhase
         val style = if (base != null && phase > 0 && dependencyStyles != null &&
             (coordinates?.paintServer == null || coordinates.paintServer === spec.target)
         ) result.cascadedBase(phase, dependencyStyles, spec.target, base, time) else base
@@ -1382,8 +1474,10 @@ internal fun evaluateSmilAnimations(
 
     // Preserve the complete property sandwich, including lower <set> and fixed tracks. Only
     // those properties with a context-dependent track need to be replayed inside a shadow.
-    val scoped = HashMap<SvgNode, MutableMap<String, MutableList<ActiveSampleState>>>()
-    for (state in activeStates) {
+    val scoped = if (hasContext || plan.pacedCoordinates.isNotEmpty()) {
+        HashMap<SvgNode, MutableMap<String, MutableList<ActiveSampleState>>>()
+    } else null
+    if (scoped != null) for (state in activeStates) {
         val spec = state.spec
         val attribute = spec.attributeName ?: continue
         if (spec.valueTrack?.needsContext != true &&
@@ -1400,11 +1494,12 @@ internal fun evaluateSmilAnimations(
         when (spec.tag) {
             "animateMotion" -> {
                 evaluateAnimateMotion(state, shapeResolver)?.let { motionMat ->
-                    val existing = motionOverrides[spec.target]
+                    val motions = motionOverrides ?: HashMap<SvgNode, Matrix>().also { motionOverrides = it }
+                    val existing = motions[spec.target]
                     if (existing != null && spec.additiveSum) {
                         existing.preConcat(motionMat)
                     } else {
-                        motionOverrides[spec.target] = motionMat
+                        motions[spec.target] = motionMat
                     }
                 }
             }
@@ -1419,22 +1514,23 @@ internal fun evaluateSmilAnimations(
                 } else {
                     val implicitBy = spec.implicitBy
                     evaluateAnimateTransformMatrix(state)?.let { mat ->
-                        val existing = transformOverrides[spec.target]
+                        val transforms = transformOverrides ?: HashMap<SvgNode, Matrix>().also { transformOverrides = it }
+                        val existing = transforms[spec.target]
                         if (existing != null && (spec.additiveSum || implicitBy)) {
                             existing.preConcat(mat)
-                        } else if (!spec.additiveSum && !implicitBy) {
-                            // additive="replace" on <animateTransform> replaces the host's base XML & CSS `transform`!
-                            nodes.getOrPut(spec.target, ::SmilNodeSample).record("transform", "none", SmilAttributeType.Css)
-                            transformOverrides[spec.target] = mat
                         } else {
-                            transformOverrides[spec.target] = mat
+                            if (!spec.additiveSum && !implicitBy) {
+                                // Replace the host's base XML & CSS transform as well.
+                                nodes.getOrPut(spec.target, ::SmilNodeSample).record("transform", "none", SmilAttributeType.Css)
+                            }
+                            transforms[spec.target] = mat
                         }
                     }
                 }
             }
             "set", "animate", "animateColor" -> {
                 val attr = spec.attributeName ?: continue
-                scoped[spec.target]?.get(attr)?.add(state)
+                scoped?.get(spec.target)?.get(attr)?.add(state)
                 val track = spec.valueTrack
                 val style = if (track != null && (track.needsStyle(baseStyles) || animatedInterpolation && track.hasColors)) {
                     resolveStyle(spec.target, withAnimations = false)
@@ -1444,7 +1540,7 @@ internal fun evaluateSmilAnimations(
         }
     }
 
-    for ((target, properties) in scoped) {
+    if (scoped != null) for ((target, properties) in scoped) {
         val source = nodes.getValue(target)
         source.pacedCoordinates = plan.pacedCoordinates[target]
         source.scoped = { style, coordinates, property ->
@@ -1462,7 +1558,7 @@ internal fun evaluateSmilAnimations(
             result
         }
     }
-    return SmilEvaluatedSample(nodes, transformOverrides, motionOverrides)
+    return SmilEvaluatedSample(nodes, transformOverrides.orEmpty(), motionOverrides.orEmpty())
 }
 
 private val nonCssOnlyXmlSvgAttributes = setOf(
@@ -1484,6 +1580,8 @@ private fun isCssAnimatableProperty(attr: String): Boolean {
     return lower !in nonCssOnlyXmlSvgAttributes && lower != "transform"
 }
 
+private val smilImportant = Regex("![\\s]*important\\s*$", RegexOption.IGNORE_CASE)
+
 private fun extractInlineStyleProperty(inlineStyle: String?, property: String): String? {
     if (inlineStyle.isNullOrBlank()) return null
     val cursor = CssCursor(inlineStyle)
@@ -1494,7 +1592,7 @@ private fun extractInlineStyleProperty(inlineStyle: String?, property: String): 
         val rawVal = cursor.until(";").trim()
         cursor.take()
         if (prop.equals(property, ignoreCase = true)) {
-            val cleaned = rawVal.replace(Regex("![\\s]*important\\s*$", RegexOption.IGNORE_CASE), "").trim()
+            val cleaned = rawVal.replace(smilImportant, "").trim()
             if (cleaned.isNotEmpty()) found = cleaned
         }
     }
@@ -1591,7 +1689,36 @@ internal sealed interface TypedAnimValue {
         fun linear() = RgbaColor(svgSrgbToLinearChannel(r), svgSrgbToLinearChannel(g), svgSrgbToLinearChannel(b), a)
         fun srgb() = RgbaColor(svgLinearToSrgbChannel(r), svgLinearToSrgbChannel(g), svgLinearToSrgbChannel(b), a)
     }
-    class SvgPathCommands(val commands: List<PathCmd>) : TypedAnimValue
+    // Keyframes own the normalized command structure. Every interpolated or
+    // additive result needs just one packed parameter array, including arc flags.
+    class SvgPathCommands(
+        val structure: List<PathCmd>, private val count: Int, private val packed: DoubleArray? = null,
+    ) : TypedAnimValue {
+        fun zero() = SvgPathCommands(structure, count, DoubleArray(count))
+
+        inline fun combine(other: SvgPathCommands, operation: (Double, Double) -> Double): SvgPathCommands {
+            val result = DoubleArray(count)
+            var offset = 0
+            for (i in structure.indices) {
+                val left = structure[i].args
+                val right = other.structure[i].args
+                for (j in left.indices) {
+                    result[offset] = operation(packed?.get(offset) ?: left[j], other.packed?.get(offset) ?: right[j])
+                    offset++
+                }
+            }
+            return SvgPathCommands(structure, count, result)
+        }
+
+        inline fun forEachCommand(visit: (PathCmd, DoubleArray, Int) -> Unit) {
+            var offset = 0
+            for (i in structure.indices) {
+                val command = structure[i]
+                visit(command, packed ?: command.args, offset)
+                if (packed != null) offset += command.args.size
+            }
+        }
+    }
     class DiscreteString(val text: String, val contextualColor: Boolean = false) : TypedAnimValue
 }
 
@@ -1604,7 +1731,66 @@ internal class PathCmd(val verb: Char, val args: DoubleArray) {
 internal fun compatiblePathCommands(a: List<PathCmd>, b: List<PathCmd>): Boolean =
     a.size == b.size && a.indices.all { a[it].verb == b[it].verb }
 
-private val numberUnitRegex = Regex("^([+-]?(?:\\d+\\.?\\d*|\\.\\d+)(?:[eE][+-]?\\d+)?)([a-zA-Z%]*)$")
+// A path can omit separators (e.g. 5-3 or .3.4); a length may instead end in 'em'.
+// Only consume an exponent when it has digits. Short decimal significands and their
+// divisors fit exactly in Double, so scanning them once needs no token strings.
+private class SmilNumberReader(private val data: String) {
+    var pos = 0
+
+    fun unit(): String? {
+        if (pos == data.length) return ""
+        for (i in pos until data.length) {
+            val c = data[i]
+            if (c != '%' && c !in 'a'..'z' && c !in 'A'..'Z') return null
+        }
+        return data.substring(pos).lowercase()
+    }
+
+    fun number(): Double {
+        val len = data.length
+        if (pos >= len) return Double.NaN
+        val start = pos
+        val negative = data[pos] == '-'
+        if (negative || data[pos] == '+') pos++
+        val integer = pos
+        var value = 0.0
+        while (pos < len && data[pos] in '0'..'9') {
+            value = value * 10 + (data[pos++] - '0')
+        }
+        var digits = pos - integer
+        var divisor = 1.0
+        if (pos < len && data[pos] == '.') {
+            val fraction = ++pos
+            while (pos < len && data[pos] in '0'..'9') {
+                value = value * 10 + (data[pos++] - '0')
+                divisor *= 10
+            }
+            digits += pos - fraction
+        }
+        if (digits == 0) return Double.NaN
+        if (pos < len && (data[pos] == 'e' || data[pos] == 'E')) {
+            val exponent = pos++
+            if (pos < len && (data[pos] == '+' || data[pos] == '-')) pos++
+            val expDigits = pos
+            while (pos < len && data[pos] in '0'..'9') pos++
+            if (pos != expDigits) return parseFastDouble(data, start, pos)
+            pos = exponent
+        }
+        if (digits > 15) return parseFastDouble(data, start, pos)
+        if (divisor != 1.0) value /= divisor
+        return if (negative) -value else value
+    }
+}
+
+// Use the same platform conversion as before for exceptional tokens and long decimals.
+private fun smilNumber(text: String, start: Int = 0, end: Int = text.length): Double? {
+    if (end - start <= 15) {
+        val n = parseFastDouble(text, start, end)
+        if (!n.isNaN()) return n
+    }
+    return text.substring(start, end).toDoubleOrNull()
+}
+
 private val numberListSeparator = Regex("[\\s,]+")
 private val smilColorAttributes = setOf(
     "fill", "stroke", "color", "stop-color", "flood-color", "lighting-color", "solid-color", "viewport-fill", "background-color",
@@ -1630,8 +1816,9 @@ private fun parseTypedAnimValue(raw: String, attr: String): TypedAnimValue {
     }
     val trimmed = raw.trim()
     if (attr == "d") {
-        val path = parseNormalizedSvgPathCommands(trimmed)
-        return if (path != null) TypedAnimValue.SvgPathCommands(path) else TypedAnimValue.DiscreteString(trimmed)
+        val commands = ArrayList<PathCmd>()
+        val count = readNormalizedPath(trimmed, commands) ?: return TypedAnimValue.DiscreteString(trimmed)
+        return TypedAnimValue.SvgPathCommands(commands, count)
     }
     if (attr in smilColorAttributes || trimmed.startsWith('#') || trimmed.startsWith("rgb", true) || trimmed.startsWith("hsl", true)) {
         // currentColor and system colors must not capture the first renderer's theme or color.
@@ -1641,15 +1828,14 @@ private fun parseTypedAnimValue(raw: String, attr: String): TypedAnimValue {
         }
         return if (color != null) colorValue(color) else TypedAnimValue.DiscreteString(trimmed)
     }
-    numberUnitRegex.matchEntire(trimmed)?.let { match ->
-        val num = match.groupValues[1].toDoubleOrNull()
-        if (num != null && num.isFinite()) {
-            val unit = match.groupValues[2].lowercase()
-            if (unit == "%" && attr in smilFractionAttributes) return TypedAnimValue.NumWithUnit(num / 100.0, "", false)
-            val length = (attr in smilHorizontalLengths || attr in smilVerticalLengths || attr in smilOtherLengths) &&
-                resolveLength(1f, unit, 1f, 16f, geometryValidationViewport) != null
-            return TypedAnimValue.NumWithUnit(num, unit, length)
-        }
+    val reader = SmilNumberReader(trimmed)
+    val num = reader.number()
+    val unit = if (num.isFinite()) reader.unit() else null
+    if (unit != null) {
+        if (unit == "%" && attr in smilFractionAttributes) return TypedAnimValue.NumWithUnit(num / 100.0, "", false)
+        val length = (attr in smilHorizontalLengths || attr in smilVerticalLengths || attr in smilOtherLengths) &&
+            resolveLength(1f, unit, 1f, 16f, geometryValidationViewport) != null
+        return TypedAnimValue.NumWithUnit(num, unit, length)
     }
     if (attr in smilListAttributes) {
         parseDoubleList(trimmed)?.let { return TypedAnimValue.NumList(it, commaSeparated = false) }
@@ -1657,11 +1843,37 @@ private fun parseTypedAnimValue(raw: String, attr: String): TypedAnimValue {
     return TypedAnimValue.DiscreteString(trimmed)
 }
 
-private fun parseDoubleList(raw: String): DoubleArray? {
-    val tokens = raw.trim { it == ',' || it.isWhitespace() }.split(numberListSeparator, limit = 2049)
-    if (tokens.size > 2048) return null
-    val numbers = DoubleArray(tokens.size)
-    for (i in tokens.indices) numbers[i] = tokens[i].toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null
+private fun parseDoubleList(raw: String, spline: Boolean = false): DoubleArray? {
+    fun separator(c: Char) = c == ',' || c == ' ' || c in '\t'..'\r'
+    var count = 0
+    var inNumber = false
+    for (c in raw) {
+        // Keep the platform's whitespace semantics for non-ASCII input, including
+        // the different edge trimming on keySplines.
+        if (c.code > 127) {
+            val tokens = if (spline) raw.trim().split(numberListSeparator).filter(String::isNotEmpty)
+                else raw.trim { it == ',' || it.isWhitespace() }.split(numberListSeparator, limit = 2049)
+            if (tokens.size > 2048) return null
+            val numbers = DoubleArray(tokens.size)
+            for (i in tokens.indices) numbers[i] = tokens[i].toDoubleOrNull()?.takeIf(Double::isFinite) ?: return null
+            return numbers
+        }
+        if (separator(c)) {
+            inNumber = false
+        } else if (!inNumber) {
+            if (++count > 2048) return null
+            inNumber = true
+        }
+    }
+    if (count == 0) return null
+    val numbers = DoubleArray(count)
+    var pos = 0
+    for (i in numbers.indices) {
+        while (separator(raw[pos])) pos++
+        val start = pos
+        while (pos < raw.length && !separator(raw[pos])) pos++
+        numbers[i] = smilNumber(raw, start, pos)?.takeIf(Double::isFinite) ?: return null
+    }
     return numbers
 }
 
@@ -1689,7 +1901,7 @@ private fun canInterpolate(a: TypedAnimValue, b: TypedAnimValue): Boolean = when
     a is TypedAnimValue.NumList && b is TypedAnimValue.NumList -> a.numbers.size == b.numbers.size
     a is TypedAnimValue.RgbaColor && b is TypedAnimValue.RgbaColor -> true
     a is TypedAnimValue.SvgPathCommands && b is TypedAnimValue.SvgPathCommands ->
-        compatiblePathCommands(a.commands, b.commands)
+        a.structure === b.structure || compatiblePathCommands(a.structure, b.structure)
     else -> false
 }
 
@@ -1745,8 +1957,6 @@ private fun combineQuantities(
 }
 
 private fun lerpTypedValue(a: TypedAnimValue, b: TypedAnimValue, t: Double): TypedAnimValue {
-    if (t <= 0.0) return a
-    if (t >= 1.0) return b
     return when (a) {
         is TypedAnimValue.Quantity -> combineQuantities(a, b as TypedAnimValue.Quantity, 1.0 - t, t)
         is TypedAnimValue.NumList -> {
@@ -1763,15 +1973,7 @@ private fun lerpTypedValue(a: TypedAnimValue, b: TypedAnimValue, t: Double): Typ
                 a = a.a + (b.a - a.a) * t,
             )
         }
-        is TypedAnimValue.SvgPathCommands -> {
-            b as TypedAnimValue.SvgPathCommands
-            val cmds = List(a.commands.size) { idx ->
-                val ca = a.commands[idx]
-                val cb = b.commands[idx]
-                PathCmd(ca.verb, DoubleArray(ca.args.size) { j -> ca.args[j] + (cb.args[j] - ca.args[j]) * t })
-            }
-            TypedAnimValue.SvgPathCommands(cmds)
-        }
+        is TypedAnimValue.SvgPathCommands -> a.combine(b as TypedAnimValue.SvgPathCommands) { x, y -> x + (y - x) * t }
         is TypedAnimValue.DiscreteString -> if (t < 1.0) a else b
     }
 }
@@ -1790,28 +1992,22 @@ private fun addTypedValue(base: TypedAnimValue, delta: TypedAnimValue, scale: Do
             a = (base.a + delta.a * scale).coerceIn(0.0, 1.0),
         )
     }
-    base is TypedAnimValue.SvgPathCommands && delta is TypedAnimValue.SvgPathCommands && canInterpolate(base, delta) -> {
-        val cmds = List(base.commands.size) { idx ->
-            val ca = base.commands[idx]
-            val cb = delta.commands[idx]
-            PathCmd(ca.verb, DoubleArray(ca.args.size) { j -> ca.args[j] + cb.args[j] * scale })
-        }
-        TypedAnimValue.SvgPathCommands(cmds)
-    }
+    base is TypedAnimValue.SvgPathCommands && delta is TypedAnimValue.SvgPathCommands && canInterpolate(base, delta) ->
+        base.combine(delta) { x, y -> x + y * scale }
     else -> null
 }
 
 private fun formatTypedAnimValue(v: TypedAnimValue): String = when (v) {
-    is TypedAnimValue.NumWithUnit -> "${formatSmilFloat(v.value)}${v.unit}"
+    is TypedAnimValue.NumWithUnit -> if (v.unit.isEmpty()) formatSmilFloat(v.value) else "${formatSmilFloat(v.value)}${v.unit}"
     is TypedAnimValue.MixedLength -> v.terms.entries.joinToString(" + ", "calc(", ")") { (unit, value) -> "${formatSmilFloat(value)}$unit" }
     is TypedAnimValue.NumList -> {
         if (v.commaSeparated && v.numbers.size % 2 == 0) {
             buildString {
                 for (i in v.numbers.indices step 2) {
                     if (i > 0) append(' ')
-                    append(formatSmilFloat(v.numbers[i]))
+                    appendSmilFloat(this, v.numbers[i])
                     append(',')
-                    append(formatSmilFloat(v.numbers[i + 1]))
+                    appendSmilFloat(this, v.numbers[i + 1])
                 }
             }
         } else {
@@ -1825,21 +2021,30 @@ private fun formatTypedAnimValue(v: TypedAnimValue): String = when (v) {
         val a = v.a.coerceIn(0.0, 1.0)
         if (a >= 0.999) "rgb($r, $g, $b)" else "rgba($r, $g, $b, ${formatSmilFloat(a)})"
     }
-    is TypedAnimValue.SvgPathCommands -> buildString {
-        for ((idx, cmd) in v.commands.withIndex()) {
-            if (idx > 0) append(' ')
+    is TypedAnimValue.SvgPathCommands -> buildString(v.structure.size * 8) {
+        v.forEachCommand { cmd, args, offset ->
+            if (length != 0) append(' ')
             append(cmd.verb)
             for (j in cmd.args.indices) {
                 append(' ')
-                if (cmd.isArcFlag(j)) {
-                    append(if (cmd.args[j] != 0.0) '1' else '0')
-                } else {
-                    append(formatSmilFloat(cmd.args[j]))
-                }
+                val value = args[offset + j]
+                if (cmd.isArcFlag(j)) append(if (value != 0.0) '1' else '0') else appendSmilFloat(this, value)
             }
         }
     }
     is TypedAnimValue.DiscreteString -> v.text
+}
+
+private fun appendSmilFloat(out: StringBuilder, value: Double) {
+    val whole = value.toInt()
+    if (whole.toDouble() == value) {
+        out.append(whole)
+    } else {
+        // Match the geometry backend exactly. A small nonzero coordinate must
+        // survive a cascade or instance that consumes the serialized path.
+        val coordinate = value.toFloat()
+        if (coordinate.isFinite()) out.append(coordinate) else out.append('0')
+    }
 }
 
 private fun formatSmilFloat(value: Double): String {
@@ -1851,18 +2056,29 @@ private fun formatSmilFloat(value: Double): String {
 }
 
 private fun expandedValueWork(value: TypedAnimValue): Int = when (value) {
-    is TypedAnimValue.SvgPathCommands -> (value.commands.size + 3) / 4
+    is TypedAnimValue.SvgPathCommands -> (value.structure.size + 3) / 4
     is TypedAnimValue.NumList -> (value.numbers.size + 15) / 16
     else -> 0
 }
 
 /** The base is shared by all tracks on a target, not copied once per `to` animation. */
 private class SmilValueCompiler {
-    private val bases = HashMap<SvgNode, MutableMap<String, SmilSampledValue>>()
+    private var bases: MutableMap<SvgNode, MutableMap<String, SmilSampledValue>>? = null
+    private var paths: Array<SmilSampledValue?>? = null
     private var remaining = SVG_MAX_WORK * 4
 
     fun parse(text: String, attr: String): TypedAnimValue {
-        val value = parseTypedAnimValue(text, attr)
+        // Path keyframes often recur, including across tracks. Reuse only immutable
+        // command data, and account for each occurrence as if parsed independently.
+        val value = if (attr == "d") {
+            // One probe per occurrence, even when many different path strings hash to the same slot.
+            val cache = paths ?: arrayOfNulls<SmilSampledValue>(128).also { paths = it }
+            val hash = text.hashCode()
+            val slot = (hash xor (hash ushr 16)) and cache.lastIndex
+            cache[slot]?.takeIf { it.text == text }?.typed ?: parseTypedAnimValue(text, attr).also {
+                if (it is TypedAnimValue.SvgPathCommands) cache[slot] = SmilSampledValue(text, it)
+            }
+        } else parseTypedAnimValue(text, attr)
         // Bound expansion of compact command streams and long lists across the whole plan,
         // in addition to the per-value limits in the parsers and the per-frame work budget.
         remaining -= expandedValueWork(value)
@@ -1885,13 +2101,14 @@ private class SmilValueCompiler {
             else -> SmilValueKind.FromBy
         }
         val source = if (values != null) {
-            values.map { parse(it, attr) }
+            List(values.size) { parse(values[it], attr) }
         } else {
             val last = parse(to ?: requireNotNull(by), attr)
             if (from == null) listOf(last) else listOf(parse(from, attr), last)
         }
         val base = if (additive || kind == SmilValueKind.By || kind == SmilValueKind.To) {
-            bases.getOrPut(target, ::HashMap).getOrPut(attribute) {
+            val cache = bases ?: HashMap<SvgNode, MutableMap<String, SmilSampledValue>>().also { bases = it }
+            cache.getOrPut(target, ::HashMap).getOrPut(attribute) {
                 val text = target[attribute] ?: extractInlineStyleProperty(target["style"], attribute)
                     ?: defaultSmilBaseAttributeValue(target, attribute)
                 SmilSampledValue(text, parse(text, attr))
@@ -1905,7 +2122,13 @@ private class SmilValueCompiler {
  * geometry may escape this frame (or evade its work budget on a cache hit). */
 private class SmilFrameValues(private val chargeWork: (Int) -> Unit) {
     private var parsed: MutableMap<String, MutableMap<String, TypedAnimValue>>? = null
+    private var firstFormatted: TypedAnimValue? = null
+    private var firstText = ""
     private var formatted: MutableMap<TypedAnimValue, String>? = null
+    private var lastFrom: TypedAnimValue? = null
+    private var lastTo: TypedAnimValue? = null
+    private var lastProgress = 0.0
+    private var lastInterpolation: TypedAnimValue? = null
 
     fun chargeText(text: String?) {
         if (text != null && text.length >= 128) chargeWork(text.length / 128)
@@ -1925,10 +2148,30 @@ private class SmilFrameValues(private val chargeWork: (Int) -> Unit) {
         if (work != 0) chargeWork(work)
     }
 
+    // Scoped replays and shared keyframes can use the same interpolation. Cache
+    // only this step, never a target's additive base, accumulation or cascade.
+    fun interpolate(a: TypedAnimValue, b: TypedAnimValue, t: Double): TypedAnimValue {
+        if (t <= 0.0) return a
+        if (t >= 1.0) return b
+        if (a !is TypedAnimValue.SvgPathCommands && a !is TypedAnimValue.NumList) return lerpTypedValue(a, b, t)
+        chargeExpansion(a)
+        if (lastFrom === a && lastTo === b && lastProgress == t) return requireNotNull(lastInterpolation)
+        lastFrom = a
+        lastTo = b
+        lastProgress = t
+        return lerpTypedValue(a, b, t).also { lastInterpolation = it }
+    }
+
     fun format(value: TypedAnimValue): String {
         if (value is TypedAnimValue.DiscreteString) chargeText(value.text)
         if (value !is TypedAnimValue.SvgPathCommands && value !is TypedAnimValue.NumList) return formatTypedAnimValue(value)
         chargeExpansion(value)
+        if (value === firstFormatted) return firstText
+        if (firstFormatted == null) {
+            firstFormatted = value
+            firstText = formatTypedAnimValue(value)
+            return firstText
+        }
         val cache = formatted ?: HashMap<TypedAnimValue, String>().also { formatted = it }
         return cache.getOrPut(value) { formatTypedAnimValue(value) }
     }
@@ -1951,8 +2194,22 @@ internal class SmilValueTrack(
     val base: SmilSampledValue?,
     private val mode: SmilCalcMode,
 ) {
-    val contextual = source.any(::isContextualColor)
-    val hasColors = contextual || source.any { it is TypedAnimValue.RgbaColor }
+    val contextual: Boolean
+    val hasColors: Boolean
+    init {
+        var hasContextual = false
+        var hasRgba = false
+        for (i in source.indices) {
+            val value = source[i]
+            if (isContextualColor(value)) {
+                hasContextual = true
+                break
+            }
+            if (value is TypedAnimValue.RgbaColor) hasRgba = true
+        }
+        contextual = hasContextual
+        hasColors = hasContextual || hasRgba
+    }
     val mixedPacing = mode == SmilCalcMode.Paced && source.size > 2 && hasMixedLengths()
     val needsContext = base != null || hasColors || mixedPacing
     // Contextual expressions are parsed again against each instance's currentColor.
@@ -1966,11 +2223,11 @@ internal class SmilValueTrack(
     }
 
     fun needsStyle(styles: () -> SvgStyles): Boolean = base != null || mixedPacing || contextual ||
-        hasColors && (styles().hasColorInterpolationDeclarations || styles().hasCssAnimations)
+        hasColors && styles().let { it.hasColorInterpolationDeclarations || it.hasCssAnimations }
 
     private val fixed = !contextual && (kind != SmilValueKind.To || !isContextualColor(base?.typed))
     private val compiled = if (fixed) prepare(source, base?.typed) else null
-    private val linearCompiled by lazy {
+    private val linearCompiled = if (!fixed || !hasColors) null else lazy {
         val from = if (kind == SmilValueKind.To) base?.typed?.let { resolveColor(it, Color.BLACK, false, true) } else null
         prepare(source.map { resolveColor(it, Color.BLACK, false, true) }, from)
     }
@@ -1987,7 +2244,7 @@ internal class SmilValueTrack(
 
     fun frames(underlying: TypedAnimValue?, currentColor: Int, darkMode: Boolean, linear: Boolean): SmilValueFrames? {
         if (fixed && (kind != SmilValueKind.To || underlying === base?.typed)) {
-            return if (linear) linearCompiled else compiled
+            return if (linear) linearCompiled?.value else compiled
         }
         val values = if (contextual || linear) source.map { resolveColor(it, currentColor, darkMode, linear) } else source
         val from = if (kind == SmilValueKind.To && underlying != null) resolveColor(underlying, currentColor, darkMode, linear) else null
@@ -2090,8 +2347,7 @@ private fun evaluateValueAnimation(
     )
     val a = keyframes[prog.segIndex]
     var sampled = if (compiled.mode == SmilCalcMode.Discrete) a else {
-        if (prog.localT > 0.0 && prog.localT < 1.0) frame.chargeExpansion(a)
-        lerpTypedValue(a, keyframes[prog.segIndex + 1], prog.localT)
+        frame.interpolate(a, keyframes[prog.segIndex + 1], prog.localT)
     }
 
     // SMIL 3.0 §12.6.2: `to` uses the current sandwich result and ignores additive and accumulate.
@@ -2112,7 +2368,7 @@ private fun evaluateValueAnimation(
 private fun zeroForTypedValue(v: TypedAnimValue): TypedAnimValue? = when (v) {
     is TypedAnimValue.NumWithUnit -> TypedAnimValue.NumWithUnit(0.0, v.unit, v.isLength)
     is TypedAnimValue.NumList -> TypedAnimValue.NumList(DoubleArray(v.numbers.size), v.commaSeparated)
-    is TypedAnimValue.SvgPathCommands -> TypedAnimValue.SvgPathCommands(v.commands.map { PathCmd(it.verb, DoubleArray(it.args.size)) })
+    is TypedAnimValue.SvgPathCommands -> v.zero()
     is TypedAnimValue.RgbaColor -> TypedAnimValue.RgbaColor(0.0, 0.0, 0.0, 0.0)
     else -> null
 }
@@ -2133,68 +2389,41 @@ private inline fun computePacedFractions(count: Int, segmentDist: (Int) -> Doubl
 
 // --- Normalized SVG Path Command Parser for SMIL & CSS `d` morphing (SVG 2 §9.3.9) ---
 
-internal fun parseNormalizedSvgPathCommands(data: String): List<PathCmd>? {
-    val len = data.length
-    var pos = 0
+private val closePathCommand = PathCmd('Z', DoubleArray(0))
 
-    fun isWs(c: Char): Boolean = c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\u000c'
+internal fun parseNormalizedSvgPathCommands(data: String): List<PathCmd>? {
+    val commands = ArrayList<PathCmd>()
+    readNormalizedPath(data, commands) ?: return null
+    return commands
+}
+
+// Tally parameters while decoding so a sampled path can allocate its exact
+// result buffer without traversing the keyframes a second time.
+private fun readNormalizedPath(data: String, result: ArrayList<PathCmd>): Int? {
+    val len = data.length
+    val reader = SmilNumberReader(data)
+
     fun skipWs() {
-        while (pos < len && isWs(data[pos])) pos++
+        while (reader.pos < len) {
+            when (data[reader.pos]) {
+                ' ', '\t', '\r', '\n', '\u000c' -> reader.pos++
+                else -> return
+            }
+        }
     }
     fun skipCommaWs() {
         skipWs()
-        if (pos < len && data[pos] == ',') {
-            pos++
+        if (reader.pos < len && data[reader.pos] == ',') {
+            reader.pos++
             skipWs()
         }
     }
-    fun nextNum(allowLeadingComma: Boolean = true): Double? {
-        if (allowLeadingComma) skipCommaWs() else skipWs()
-        if (pos >= len) return null
-        val start = pos
-        if (data[pos] == '+' || data[pos] == '-') pos++
-        val digitsStart = pos
-        while (pos < len && data[pos] in '0'..'9') pos++
-        val hadIntDigits = pos > digitsStart
-        var hadFracDigits = false
-        if (pos < len && data[pos] == '.') {
-            pos++
-            val fracStart = pos
-            while (pos < len && data[pos] in '0'..'9') pos++
-            hadFracDigits = pos > fracStart
-        }
-        if (!hadIntDigits && !hadFracDigits) {
-            pos = start
-            return null
-        }
-        if (pos < len && (data[pos] == 'e' || data[pos] == 'E')) {
-            val expMark = pos
-            pos++
-            if (pos < len && (data[pos] == '+' || data[pos] == '-')) pos++
-            val expDigitsStart = pos
-            while (pos < len && data[pos] in '0'..'9') pos++
-            if (pos == expDigitsStart) pos = expMark
-        }
-        return parseFastDouble(data, start, pos).takeIf(Double::isFinite)
-    }
-    // SVG 2 §9.3.9: arc large-arc-flag and sweep-flag are single '0' or '1' bits and may be
-    // concatenated without separators (e.g. `A 10 10 0 0120 0`).
-    fun nextFlag(): Double? {
-        skipCommaWs()
-        if (pos >= len) return null
-        return when (data[pos]) {
-            '0' -> { pos++; 0.0 }
-            '1' -> { pos++; 1.0 }
-            else -> null
-        }
-    }
-
     skipWs()
-    if (pos >= len) return null
-    val firstChar = data[pos]
+    if (reader.pos >= len) return null
+    val firstChar = data[reader.pos]
     if (firstChar != 'M' && firstChar != 'm') return null
 
-    val result = ArrayList<PathCmd>()
+    var count = 0
     var cmd = ' '
     var curX = 0.0
     var curY = 0.0
@@ -2203,21 +2432,16 @@ internal fun parseNormalizedSvgPathCommands(data: String): List<PathCmd>? {
 
     while (true) {
         skipWs()
-        if (pos >= len) break
-        val ch = data[pos]
-        val isCommandLetter = ch in "MmLlHhVvCcSsQqTtAaZz"
-        val isExplicitCommand = if (isCommandLetter) {
+        if (reader.pos >= len) break
+        val ch = data[reader.pos]
+        val isExplicitCommand = ch in 'A'..'Z' || ch in 'a'..'z'
+        if (isExplicitCommand) {
             cmd = ch
-            pos++
-            true
-        } else if (cmd == ' ' || ch.isLetter()) {
-            return null
-        } else {
-            false
+            reader.pos++
         }
         if (result.size == 4096) return null
-        val relative = cmd.isLowerCase()
-        val verb = cmd.uppercaseChar()
+        val relative = cmd in 'a'..'z'
+        val verb = if (relative) cmd - ('a' - 'A') else cmd
         val arity = when (verb) {
             'Z' -> 0
             'H', 'V' -> 1
@@ -2227,11 +2451,23 @@ internal fun parseNormalizedSvgPathCommands(data: String): List<PathCmd>? {
             'A' -> 7
             else -> return null
         }
-        val command = PathCmd(verb, DoubleArray(arity))
+        val command = if (arity == 0) closePathCommand else PathCmd(verb, DoubleArray(arity))
         val args = command.args
         for (i in args.indices) {
-            args[i] = if (command.isArcFlag(i)) nextFlag() ?: return null
-            else nextNum(i != 0 || !isExplicitCommand) ?: return null
+            if (i != 0 || !isExplicitCommand) skipCommaWs() else skipWs()
+            // Arc flags are single bits and may touch each other or the next coordinate.
+            args[i] = if (command.isArcFlag(i)) {
+                if (reader.pos >= len) return null
+                when (data[reader.pos++]) {
+                    '0' -> 0.0
+                    '1' -> 1.0
+                    else -> return null
+                }
+            } else {
+                val number = reader.number()
+                if (!number.isFinite()) return null
+                number
+            }
         }
         // Convert relative coordinates to absolute, without expanding H/V/S/T.
         // Reflect smooth controls only after interpolation, at geometry replay.
@@ -2266,9 +2502,10 @@ internal fun parseNormalizedSvgPathCommands(data: String): List<PathCmd>? {
                 }
             }
         }
+        count += arity
         result.add(command)
     }
-    return result.takeIf { it.isNotEmpty() }
+    return count
 }
 
 // --- <animateTransform> Interpolation ---

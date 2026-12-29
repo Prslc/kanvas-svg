@@ -45,6 +45,101 @@ class SvgSmilKeyframesTest {
     }
 
     @Test
+    fun smallMorphDoesNotReplaceAnImportantPathThatRoundsToTheSameIntegers() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="12" height="20">
+                <g transform="scale(10000000 1)" fill="red">
+                    <path style="d: path('M 0 0 H 0 V 10 H 0 Z') !important">
+                        <animate attributeName="d" values="M0 0H4e-7V10H0Z;M0 0H8e-7V10H0Z" dur="1s"/>
+                    </path>
+                    <path transform="translate(0 10)">
+                        <animate attributeName="d" values="M0 0H4e-7V10H0Z;M0 0H8e-7V10H0Z" dur="1s"/>
+                    </path>
+                </g>
+            </svg>
+        """.trimIndent()))
+        val pixels = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 500L })).bitmap.toPixelMap()
+        // The ordinary morph is six pixels wide. The !important path has zero width.
+        assertEquals(Color.Transparent, pixels[3, 5])
+        assertEquals(Color.Red, pixels[3, 15])
+        assertEquals(Color.Transparent, pixels[9, 15])
+    }
+
+    @Test
+    fun sharedMorphUsesEachInstancesWindingRuleAndKeepsXmlBelowInlineStyle() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="72" height="16">
+                <defs>
+                    <path id="ring">
+                        <animate attributeName="d" dur="1s"
+                            values="M0 0H16V16H0ZM4 4H12V12H4Z;M8 0H24V16H8ZM12 4H20V12H12Z"/>
+                    </path>
+                </defs>
+                <use href="#ring" fill-rule="evenodd" fill="red"/>
+                <use href="#ring" x="24" fill-rule="nonzero" fill="blue"/>
+                <path style="d: path('M60 0H70V16H60Z')" fill="lime">
+                    <animate attributeName="d" attributeType="XML" values="M48 0H56V16H48Z;M50 0H58V16H50Z" dur="1s"/>
+                </path>
+            </svg>
+        """.trimIndent()))
+        val pixels = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 500L })).bitmap.toPixelMap()
+        assertEquals(Color.Red, pixels[6, 8])
+        assertEquals(Color.Transparent, pixels[12, 8])
+        assertEquals(Color.Blue, pixels[36, 8])
+        assertEquals(Color.Transparent, pixels[53, 8])
+        assertEquals(Color.Green, pixels[65, 8])
+    }
+
+    @Test
+    fun longExponentsAreNotTruncatedBeforeSubtractingFractionDigits() = svgRasterTest {
+        val large = "0." + "0".repeat(1000) + "1e10000"
+        val small = "0." + "0".repeat(10000) + "8e10000"
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="16" height="8">
+                <rect width="8" height="8" fill="red">
+                    <animate attributeName="opacity" from="1" to="$large" dur="1s"/>
+                </rect>
+                <rect x="8" width="8" height="8" fill="blue">
+                    <animate attributeName="opacity" from="0" to="$small" dur="1s"/>
+                </rect>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        val pixels = doc.renderResult(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 250L }).getOrThrow().bitmap.toPixelMap()
+        assertEquals(Color.Red, pixels[4, 4])
+        assertEquals(Color(0x330000ff), pixels[12, 4]) // 25% of 0.8
+    }
+
+    @Test
+    fun distinctPathKeyframesSurviveCacheReplacementAndBackwardSeeks() = svgRasterTest {
+        val values = (0 until 200).joinToString(";") { "M$it 0h4v4h-4z" }
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="204" height="4">
+                <path id="box"><animate attributeName="d" values="$values" dur="2s" calcMode="discrete"/></path>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        for (i in 199 downTo 0) {
+            val options = SvgRenderOptions { sampleTimeMillis = i * 10L + 5L }
+            assertEquals(SvgRect(i.toFloat(), 0f, 4f, 4f), doc.measureElementBounds("box", options))
+        }
+    }
+
+    @Test
+    fun compactMorphKeepsAdjacentDecimalsAndExponentsAcrossSeeks() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="32" height="10">
+                <path id="box">
+                    <animate attributeName="d" dur="2s" fill="freeze"
+                        values="M.5.5 8.5.5v8h-8z; M2.05e1.5 28.5.5v8h-8z; M.5.5 8.5.5v8h-8z; "/>
+                </path>
+            </svg>
+        """.trimIndent()))
+        fun bounds(time: Long) = doc.measureElementBounds("box", SvgRenderOptions { sampleTimeMillis = time })
+        assertEquals(SvgRect(10.5f, 0.5f, 8f, 8f), bounds(500L))
+        assertEquals(SvgRect(0.5f, 0.5f, 8f, 8f), bounds(2000L))
+        assertEquals(SvgRect(20.5f, 0.5f, 8f, 8f), bounds(1000L))
+    }
+
+    @Test
     fun pathShorthandIsDiscreteAgainstLonghandInSmilAndCss() = svgRasterTest {
         val shapes = listOf(
             "M0 0H10V10H0Z" to "M40 0L50 0V10H40Z",
@@ -350,6 +445,22 @@ class SvgSmilKeyframesTest {
         controller.seekTo(0L)
         controller.seekTo(1000L)
         assertEquals(Color.Red, frame()[54, 6])
+    }
+
+    @Test
+    fun restartChangesSandwichPriorityEvenWhenSeekingBackwards() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="90" height="10">
+                <rect id="r" width="5" height="10">
+                    <animate attributeName="x" begin="0s;1.5s" from="0" to="40" dur="2s"/>
+                    <animate attributeName="x" begin="1s" from="60" to="80" dur="2s"/>
+                </rect>
+            </svg>
+        """.trimIndent()))
+        fun bounds(time: Long) = doc.measureElementBounds("r", SvgRenderOptions { sampleTimeMillis = time })
+        assertEquals(SvgRect(10f, 0f, 5f, 10f), bounds(2000L))
+        assertEquals(SvgRect(62.5f, 0f, 5f, 10f), bounds(1250L))
+        assertEquals(SvgRect(0f, 0f, 5f, 10f), bounds(1500L))
     }
 
     @Test

@@ -90,7 +90,9 @@ internal fun parseFastDouble(source: String, start: Int, end: Int): Double {
             val c = source[i]
             if (c in '0'..'9') {
                 hasExpDigit = true
-                if (expVal < 1000) expVal = expVal * 10 + (c.code - '0'.code)
+                // A long fractional part can cancel an equally large exponent. Never drop its trailing digits.
+                if (expVal >= 1000) return source.substring(start, end).toDoubleOrNull() ?: Double.NaN
+                expVal = expVal * 10 + (c.code - '0'.code)
                 i++
             } else break
         }

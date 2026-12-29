@@ -10,7 +10,8 @@ import kotlin.math.ulp
 internal fun svgSnapInteger(value: Double): Double {
     if (!value.isFinite()) return value
     val nearest = round(value)
-    return if (nearest != 0.0 && abs(value - nearest) <= 4.0 * value.ulp) nearest else value
+    if (nearest == value || nearest == 0.0) return value
+    return if (abs(value - nearest) <= 4.0 * value.ulp) nearest else value
 }
 
 /** First clock sample outside a finite half-open active interval. */

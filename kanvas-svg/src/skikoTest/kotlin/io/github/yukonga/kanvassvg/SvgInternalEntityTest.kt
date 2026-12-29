@@ -138,6 +138,21 @@ class SvgInternalEntityTest {
     }
 
     @Test
+    fun emptyElementsKeepTheFirstIdAndDoNotConsumeFollowingText() {
+        val xml = """
+            <svg xmlns="http://www.w3.org/2000/svg">
+                <g id="outer">A<path id="empty"/><text xml:id="label">B<tspan id="span"/>C</text>D</g>
+                <text id="empty">later</text>
+            </svg>
+        """.trimIndent().encodeToByteArray()
+        val doc = parseSvg(xml, SvgInput.Default)
+        assertEquals("", doc.textById("empty"))
+        assertEquals("", doc.textById("span"))
+        assertEquals("BC", doc.textById("label"))
+        assertEquals("ABCD", doc.textById("outer"))
+    }
+
+    @Test
     fun indexesOnlyExplicitQualifiedForeignIds() {
         val source = """
             <!DOCTYPE svg [<!ATTLIST p:label p:key ID #REQUIRED>]>

@@ -69,6 +69,8 @@ internal class SvgNode(
     val isXhtml: Boolean = false,
     val namespace: String = if (isXhtml) XHTML_NAMESPACE else "",
     val originalAttributes: List<SvgXmlAttribute>? = null,
+    val hasConditions: Boolean = "requiredExtensions" in attributes || "requiredFeatures" in attributes ||
+        "requiredFormats" in attributes || "requiredFonts" in attributes || "systemLanguage" in attributes,
 ) {
     // Lazily cached immutable parsed declarations for this node's static attributes / inline style.
     @Volatile
@@ -80,6 +82,7 @@ internal class SvgNode(
     operator fun get(name: String): String? = attributes[name]
 
     fun passesRenderingConditions(resources: SvgFontResources? = null, documentHasFont: ((String) -> Boolean)? = null): Boolean {
+        if (!hasConditions) return true
         this["requiredExtensions"]?.let { extensions ->
             if (extensions.split(conditionalSeparator).any { it != XHTML_NAMESPACE }) return false
         }
@@ -206,10 +209,11 @@ internal class SvgDocument(
     private val textIds: Map<String, TextSpan> = emptyMap(),
     val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
     val input: SvgInput = SvgInput.Default,
+    animations: List<SmilSource>,
 ) {
     internal val nodeIndex: SvgNodeIndex by lazy { buildSvgNodeIndex(root, detachedSubtrees) }
     // Complete bounded compilation inside the parser's result boundary, before metrics or controllers can read it.
-    val smilPlan = compileSmilDocumentPlan(this, input)
+    val smilPlan = compileSmilDocumentPlan(this, animations)
     val animationTargets: Set<SvgNode> by lazy { smilPlan.specs.mapTo(HashSet()) { it.target } }
     internal val staticPathCache = SvgStaticPathCache()
     private val compiledStyleSheets = AtomicReference<List<Pair<SvgStyleSheetCacheKey, SvgCompiledStyleSheet>>>(emptyList())
@@ -347,10 +351,12 @@ private fun parseSvg(
     val allowed = if (readme) readmeElements else defaultElements
     val ids = LinkedHashMap<String, SvgNode>()
     val references = ArrayList<Triple<SvgNode, String, String>>()
+    var animations: ArrayList<SmilSource>? = null
     var count = 0
     val textIds = if (readme) null else HashMap<String, SvgDocument.TextSpan>()
     var referenceText: StringBuilder? = null
     var activeTextSpans = 0
+    val emptyText = SvgDocument.TextSpan(0)
 
     fun svgNamespace(): Boolean = parser.namespace.isEmpty() || parser.namespace == SVG_NAMESPACE
 
@@ -458,19 +464,29 @@ private fun parseSvg(
         return unknownNode
     }
 
-    fun element(inTextSubtree: Boolean = false, parentBase: SvgXmlBase? = null, xhtml: Boolean = false): SvgNode {
-        if (++count > maxElements || parser.depth > maxDepth || parser.attributeCount > 64) {
+    fun element(
+        inTextSubtree: Boolean = false, parentBase: SvgXmlBase? = null, xhtml: Boolean = false,
+        parent: SvgNode? = null, collectAnimations: Boolean = true,
+    ): SvgNode {
+        val attributeCount = parser.attributeCount
+        if (++count > maxElements || parser.depth > maxDepth || attributeCount > 64) {
             throw SvgLimitException(SvgFailureReason.ComplexityLimitExceeded, "SVG element count, depth, or attribute count exceeds limits")
         }
         val name = parser.name
-        require(xhtml || name in allowed && svgNamespace())
+        val elementNamespace = parser.namespace
+        require(xhtml || name in allowed && (elementNamespace.isEmpty() || elementNamespace == SVG_NAMESPACE))
         val foreignContent = xhtml || name == "foreignObject"
-        val attributes = LinkedHashMap<String, String>(parser.attributeCount)
-        val refs = ArrayList<Pair<String, String>>()
+        val attributes = LinkedHashMap<String, String>(attributeCount + (attributeCount + 2) / 3)
+        var hasConditions = false
+        var refs: ArrayList<Pair<String, String>>? = null
+        fun reference(property: String, id: String) {
+            (refs ?: ArrayList<Pair<String, String>>().also { refs = it }).add(property to id)
+        }
         var readmeHref: String? = null
         var svgId: String? = null
+        var xmlId: String? = null
         var preserveOriginalAttributes = false
-        for (index in 0 until parser.attributeCount) {
+        for (index in 0 until attributeCount) {
             val attr = parser.attributeName(index)
             val namespace = parser.attributeNamespace(index)
             val rawValue = parser.attributeValue(index)
@@ -510,42 +526,60 @@ private fun parseSvg(
                         require(key in readmePaint)
                         val paint = requireNotNull(localPaint.matchEntire(value))
                         require(paint.groups[4] == null || key == "fill" || key == "stroke")
-                        refs.add(key to paint.localPaintId())
+                        reference(key, paint.localPaintId())
                     }
                 }
             }
             attributes[key] = value
-            if (key == "id" && !xhtml) svgId = value
+            when (key) {
+                "id" -> if (!xhtml) svgId = value
+                "xml:id" -> xmlId = value
+                "requiredExtensions", "requiredFeatures", "requiredFormats", "requiredFonts", "systemLanguage" -> hasConditions = true
+            }
         }
         if (readme && name in smilAnimationElements) {
             validateReadmeSmilElement(name, attributes) { refAttr, refId ->
-                if (refAttr != "href") refs.add(refAttr to refId)
+                if (refAttr != "href") reference(refAttr, refId)
             }
         }
-        readmeHref?.let { refs.add("href" to it) }
-        val children = ArrayList<SvgNode>()
+        readmeHref?.let { reference("href", it) }
         val xmlBase = if (readme) null else attributes["xml:base"]?.takeIf(String::isNotEmpty)
             ?.let { SvgXmlBase(it, parentBase) } ?: parentBase
         // Selectors use expanded XML names and original values, before SVG aliases and trimming.
-        val originalAttributes = if (preserveOriginalAttributes) List(parser.attributeCount) { index ->
+        val originalAttributes = if (preserveOriginalAttributes) List(attributeCount) { index ->
             SvgXmlAttribute(parser.attributeName(index), parser.attributeNamespace(index), parser.attributeValue(index))
         } else null
+        val elementId = svgId ?: xmlId
+        val textId = elementId ?: if (!readme && declaredIdAttributes.isNotEmpty()) xmlTextId() else null
+        var token = parser.next()
+        val children = if (token == SvgXmlToken.End) null else ArrayList<SvgNode>()
         val node = SvgNode(
-            name, attributes, children, inTextSubtree = inTextSubtree, xmlBase = xmlBase, isXhtml = xhtml,
-            namespace = parser.namespace, originalAttributes = originalAttributes,
+            name, attributes, children.orEmpty(), inTextSubtree = inTextSubtree, xmlBase = xmlBase, isXhtml = xhtml,
+            namespace = elementNamespace, originalAttributes = originalAttributes, hasConditions = hasConditions,
         )
         // Match SVG fragment lookup in document order, even when an export repeats an ID.
-        val elementId = attributes["id"] ?: attributes["xml:id"]
         if (!xhtml && elementId != null && elementId !in ids) ids[elementId] = node
-        val textSpan = if (readme) null else beginTextSpan(svgId ?: attributes["xml:id"] ?: xmlTextId())
-        val text = StringBuilder()
+        // Collect in tree order, stopping at animation elements. Resolve href only after
+        // the entire ID table is known; detached subtrees are not timing roots.
+        val animation = collectAnimations && !xhtml && name in smilActiveAnimationElements
+        if (animation && parent != null) {
+            (animations ?: ArrayList<SmilSource>().also { animations = it }).add(SmilSource(node, parent))
+        }
+        if (children == null) {
+            if (textIds != null && !textId.isNullOrEmpty() && textId !in textIds) textIds[textId] = emptyText
+            refs?.forEach { (attribute, id) -> references.add(Triple(node, attribute, id)) }
+            return node
+        }
+        val textSpan = beginTextSpan(textId)
+        var text: StringBuilder? = null
         fun flushText() {
-            if (text.isEmpty()) return
-            children.add(SvgNode("#text", emptyMap(), emptyList(), text.toString()))
-            text.clear()
+            val pending = text ?: return
+            if (pending.isEmpty()) return
+            children.add(SvgNode("#text", emptyMap(), emptyList(), pending.toString()))
+            pending.clear()
         }
         while (true) {
-            when (parser.next()) {
+            when (token) {
                 SvgXmlToken.Start -> {
                     val styleLink = !readme && parser.namespace == XHTML_NAMESPACE && parser.name == "link"
                     val childIsXhtml = styleLink || foreignContent && parser.namespace == XHTML_NAMESPACE
@@ -558,7 +592,7 @@ private fun parseSvg(
                     val childInText = !foreignContent && (inTextSubtree || name == "text" || name == "textArea")
                     if (readme || supported) {
                         flushText()
-                        children.add(element(childInText, xmlBase, childIsXhtml))
+                        children.add(element(childInText, xmlBase, childIsXhtml, node, collectAnimations && !animation))
                     } else {
                         val indexUnknownSvg = !readme && !foreignContent && svgNamespace() && parser.name !in inertUnknownSvgElements
                         val _ = skipElement(childInText, xmlBase, enclosingNode = node, allowKnownSvgDescendants = indexUnknownSvg)
@@ -569,21 +603,23 @@ private fun parseSvg(
                     val content = requireNotNull(parser.text)
                     appendReferenceText(content)
                     if (foreignContent || name in textContainers) {
-                        require(text.length + content.length <= 65_536)
-                        text.append(content)
+                        val pending = text ?: StringBuilder().also { text = it }
+                        require(pending.length + content.length <= 65_536)
+                        pending.append(content)
                     }
                 }
                 SvgXmlToken.Doctype, SvgXmlToken.Done -> throw IllegalArgumentException("Invalid SVG XML")
                 SvgXmlToken.Instruction -> require(!readme)
                 SvgXmlToken.Other -> Unit
             }
+            token = parser.next()
         }
         endTextSpan(textSpan)
         flushText()
-        for ((attribute, id) in refs) references.add(Triple(node, attribute, id))
+        refs?.forEach { (attribute, id) -> references.add(Triple(node, attribute, id)) }
         return node
     }
-    parseKnownElement = { inText, base -> element(inText, base) }
+    parseKnownElement = { inText, base -> element(inText, base, collectAnimations = false) }
 
     var root: SvgNode? = null
     var styleSheetLinks: MutableList<SvgStyleSheetLink>? = null
@@ -614,6 +650,7 @@ private fun parseSvg(
         textIds.orEmpty(),
         detachedSubtrees.orEmpty(),
         input,
+        animations.orEmpty(),
     ).also {
         if (readme) validateReadmeReferences(it, references)
     }

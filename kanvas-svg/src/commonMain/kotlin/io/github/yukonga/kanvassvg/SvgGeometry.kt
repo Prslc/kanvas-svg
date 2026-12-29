@@ -54,7 +54,7 @@ internal fun svgShape(
     pathCache: SvgStaticPathCache? = null,
     smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty,
 ): SvgGeometry? {
-    fun stroke(closedShape: Boolean = false, smooth: Boolean = false, checkCaps: Boolean = false): SvgStrokePath? {
+    fun stroke(closedShape: Boolean = false, smooth: Boolean = false): SvgStrokePath? {
         if (value("stroke") == "none") return null
         val join = value("stroke-linejoin")
         val cap = value("stroke-linecap")
@@ -63,7 +63,7 @@ internal fun svgShape(
         if (cap != "round" && cap != "square") return null
         val dashed = value("stroke-dasharray")?.let { !it.equals("none", ignoreCase = true) } == true
         if (closedShape && !dashed) return null
-        return SvgStrokePath(customJoin = false, checkCaps = checkCaps && !dashed)
+        return SvgStrokePath(customJoin = false)
     }
     if (node.name == "path" || node.name == "polygon" || node.name == "polyline") {
         val attribute = if (node.name == "path") "d" else "points"
@@ -76,9 +76,8 @@ internal fun svgShape(
         val dashed = if (needsCapCheck) value("stroke-dasharray")?.let { !it.equals("none", ignoreCase = true) } == true else false
         val checkCapsOnly = !customJoin && needsCapCheck && !dashed
         // Never retain a frame's interpolated path or a caller's transient CSS override in the parsed document.
-        val canUseCache = pathCache != null && !includeMarkers && fillType != null && data == node[attribute] &&
-            (!hasStroke || (!customJoin && (!needsCapCheck || checkCapsOnly)))
-        if (canUseCache) {
+        val readOnly = pathCache != null && !includeMarkers && fillType != null
+        if (readOnly && data == node[attribute] && (!hasStroke || (!customJoin && (!needsCapCheck || checkCapsOnly)))) {
             val kind: Byte = when (node.name) {
                 "path" -> 0
                 "polygon" -> 1
@@ -111,14 +110,22 @@ internal fun svgShape(
                 parsePoints(data, node.name == "polygon", includeMarkers = false, stroke = SvgStrokePath(customJoin = false))
             }
         }
-        val details = stroke(checkCaps = true)
+        // The cascade may replace the SMIL result, including inside a <use>.
+        // Share only the sampled local path for read-only consumers using its
+        // winding rule. Clips, references, markers and stroke details stay private.
+        val sample = smilSample.sampleFor(node)
+        val typed = sample?.attributes?.get(attribute)?.takeIf { it.text == data }?.typed
+        val owner = if (readOnly && !customJoin && !needsCapCheck &&
+            (typed is TypedAnimValue.SvgPathCommands || typed is TypedAnimValue.NumList)
+        ) sample else null
+        owner?.cachedShape?.let { if (it.path.fillType == fillType) return it }
+        val details = if (customJoin || needsCapCheck) SvgStrokePath(customJoin, checkCaps = checkCapsOnly) else null
         fun parse(strokeDetails: SvgStrokePath?): SvgGeometry {
             if (node.name == "path") {
-                val commands = smilSample.pathCommands(node, data)
-                if (commands != null) return replayPath(commands, includeMarkers, strokeDetails)
+                if (typed is TypedAnimValue.SvgPathCommands) return replayPath(typed, includeMarkers, strokeDetails)
                 return parsePath(data, includeMarkers, strokeDetails).finish()
             }
-            val points = smilSample.pointCoordinates(node, data)
+            val points = (typed as? TypedAnimValue.NumList)?.numbers
                 ?: return parsePoints(data, node.name == "polygon", includeMarkers, strokeDetails)
             val builder = SvgPathBuilder(includeMarkers, strokeDetails)
             builder.moveTo(points[0].toFloat(), points[1].toFloat())
@@ -130,6 +137,10 @@ internal fun svgShape(
         // Ordinary round and square caps stay on the native path. Retain segment data only
         // if a collapsed subpath actually needs to be painted alongside other subpaths.
         val geometry = parse(details)
+        if (owner != null) {
+            geometry.path.fillType = requireNotNull(fillType)
+            owner.cachedShape = geometry
+        }
         return if (details != null && details.requiresReplay) parse(SvgStrokePath(customJoin = false)) else geometry
     }
 
@@ -482,35 +493,36 @@ private fun parsePointsBuilder(value: String, closed: Boolean, includeMarkers: B
 }
 
 // Normalized SMIL commands still go through the ordinary path builder for tangents, markers and caps.
-private fun replayPath(commands: List<PathCmd>, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgGeometry {
+private fun replayPath(commands: TypedAnimValue.SvgPathCommands, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgGeometry {
     val builder = SvgPathBuilder(includeMarkers, stroke)
     var previous = ' '
     var controlX = 0f
     var controlY = 0f
-    for (command in commands) {
-        val v = command.args
+    commands.forEachCommand { command, v, start ->
+        val end = start + command.args.size
         when (command.verb) {
-            'M' -> builder.moveTo(v[0].toFloat(), v[1].toFloat())
-            'L' -> builder.lineTo(v[0].toFloat(), v[1].toFloat())
-            'H' -> builder.lineTo(v[0].toFloat(), builder.curY)
-            'V' -> builder.lineTo(builder.curX, v[0].toFloat())
+            'M' -> builder.moveTo(v[start].toFloat(), v[start + 1].toFloat())
+            'L' -> builder.lineTo(v[start].toFloat(), v[start + 1].toFloat())
+            'H' -> builder.lineTo(v[start].toFloat(), builder.curY)
+            'V' -> builder.lineTo(builder.curX, v[start].toFloat())
             'Q', 'T' -> {
                 val smooth = command.verb == 'T'
                 val reflect = previous == 'Q' || previous == 'T'
-                controlX = if (smooth) reflectedControl(builder.curX, controlX, reflect) else v[0].toFloat()
-                controlY = if (smooth) reflectedControl(builder.curY, controlY, reflect) else v[1].toFloat()
-                builder.quadTo(controlX, controlY, v[v.size - 2].toFloat(), v.last().toFloat())
+                controlX = if (smooth) reflectedControl(builder.curX, controlX, reflect) else v[start].toFloat()
+                controlY = if (smooth) reflectedControl(builder.curY, controlY, reflect) else v[start + 1].toFloat()
+                builder.quadTo(controlX, controlY, v[end - 2].toFloat(), v[end - 1].toFloat())
             }
             'C', 'S' -> {
                 val smooth = command.verb == 'S'
                 val reflect = previous == 'C' || previous == 'S'
-                val x1 = if (smooth) reflectedControl(builder.curX, controlX, reflect) else v[0].toFloat()
-                val y1 = if (smooth) reflectedControl(builder.curY, controlY, reflect) else v[1].toFloat()
-                controlX = v[v.size - 4].toFloat()
-                controlY = v[v.size - 3].toFloat()
-                builder.cubicTo(x1, y1, controlX, controlY, v[v.size - 2].toFloat(), v.last().toFloat())
+                val x1 = if (smooth) reflectedControl(builder.curX, controlX, reflect) else v[start].toFloat()
+                val y1 = if (smooth) reflectedControl(builder.curY, controlY, reflect) else v[start + 1].toFloat()
+                controlX = v[end - 4].toFloat()
+                controlY = v[end - 3].toFloat()
+                builder.cubicTo(x1, y1, controlX, controlY, v[end - 2].toFloat(), v[end - 1].toFloat())
             }
-            'A' -> builder.arcTo(v[0].toFloat(), v[1].toFloat(), v[2].toFloat(), v[3] != 0.0, v[4] != 0.0, v[5].toFloat(), v[6].toFloat())
+            'A' -> builder.arcTo(v[start].toFloat(), v[start + 1].toFloat(), v[start + 2].toFloat(),
+                v[start + 3] != 0.0, v[start + 4] != 0.0, v[start + 5].toFloat(), v[start + 6].toFloat())
             'Z' -> builder.close()
         }
         previous = command.verb
