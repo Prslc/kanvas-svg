@@ -211,12 +211,11 @@ internal actual class Canvas internal constructor(
         }
     }
 
-    actual fun drawLuminanceMask(mask: Bitmap, opacity: Float) {
+    actual fun drawLuminanceMask(mask: Bitmap) {
         Image.makeFromBitmap(mask.freeze()).use { image ->
             SkPaint().use { paint ->
                 // Skia's luma filter dots premultiplied RGB, so coverage already includes mask alpha.
                 paint.colorFilter = ColorFilter.luma
-                paint.setAlphaf(opacity)
                 paint.blendMode = SkBlendMode.DST_IN
                 native.drawImage(image, 0f, 0f, paint)
             }

@@ -33,8 +33,8 @@ class SvgLuminanceMaskTest {
     fun transparentLayersPreserveFractionalLuminanceUntilDestinationIn() = svgRasterTest {
         val doc = parseSvgDocumentResult("""
             <svg xmlns="http://www.w3.org/2000/svg" width="40" height="8">
-                <mask id="light" opacity=".75">
-                    <rect width="40" height="8" fill="#782d69" fill-opacity=".333333"/>
+                <mask id="light" opacity="0">
+                    <rect width="40" height="8" fill="#0f3663" fill-opacity=".333333"/>
                 </mask>
                 <rect width="40" height="8" fill="lime"/>
                 <g fill="blue" fill-opacity=".9">
@@ -47,7 +47,7 @@ class SvgLuminanceMaskTest {
             </svg>
         """.trimIndent()).getOrThrow()
         val pixels = doc.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.toPixelMap()
-        // Coverage 16.31925/255 scales the destination's premultiplied channels as well as alpha.
+        // The mask's own opacity does not apply. Its child's coverage is 16.3192/255.
         for (x in listOf(4, 12, 20)) assertEquals(0xff00f00f.toInt(), pixels[x, 4].toArgb(), "x=$x")
         assertEquals(0xff00ff00.toInt(), pixels[28, 4].toArgb())
         assertEquals(0xff0df805.toInt(), pixels[36, 4].toArgb())
@@ -111,7 +111,7 @@ class SvgLuminanceMaskTest {
         // Both colors have byte-exact premultiplied channels at their respective opacities.
         val document = assertNotNull(parseSvgDocument("""
             <svg width="16" height="130">
-              <mask id="light" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="130" opacity=".75">
+              <mask id="light" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="130">
                 <rect width="16" height="64" fill="#339966" fill-opacity=".666667"/>
                 <rect y="64" width="16" height="65" fill="#cc3366" fill-opacity=".333333"/>
               </mask>
@@ -121,10 +121,10 @@ class SvgLuminanceMaskTest {
         """.trimIndent()))
         val pixels = assertNotNull(document.render(SvgRenderOptions { maxRasterScale = 1f })).bitmap.toPixelMap()
         for (row in intArrayOf(0, 63, 64, 127, 128, 129)) {
-            // .75 × (2/3 × 127.63, 1/3 × 87.21), rounded to the nearest alpha byte.
+            // Luminance of the premultiplied channels: 85.0884 and 29.07.
             val expected = when {
-                row < 64 -> 0x400000ff
-                row < 129 -> 0x160000ff
+                row < 64 -> 0x550000ff
+                row < 129 -> 0x1d0000ff
                 else -> 0
             }
             assertEquals(expected, pixels[4, row].toArgb(), "single layer at y=$row")

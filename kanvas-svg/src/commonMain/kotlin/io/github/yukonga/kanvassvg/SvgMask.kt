@@ -47,14 +47,17 @@ internal expect fun compositeMasks(target: Bitmap, layers: List<SvgMaskRaster>)
 // linearRGB instead requires converting the straight channels before multiplying by alpha.
 private fun premul(channel: Int, alpha: Int): Int = (channel * alpha + 127) / 255
 
-internal fun maskCoverage(color: Int, luminance: Boolean, linear: Boolean): Float {
+private val linearChannels by lazy { DoubleArray(256, ::srgbToLinear) }
+
+private fun maskCoverage(color: Int, luminance: Boolean, linear: Boolean): Float {
     val alpha = Color.alpha(color)
     if (!luminance || alpha == 0) return alpha / 255f
     val red = Color.red(color)
     val green = Color.green(color)
     val blue = Color.blue(color)
     if (linear) {
-        val light = MASK_RED * srgbToLinear(red) + MASK_GREEN * srgbToLinear(green) + MASK_BLUE * srgbToLinear(blue)
+        val channels = linearChannels
+        val light = MASK_RED * channels[red] + MASK_GREEN * channels[green] + MASK_BLUE * channels[blue]
         return (light * alpha / 255).toFloat()
     }
     return (MASK_RED.toFloat() * premul(red, alpha) + MASK_GREEN.toFloat() * premul(green, alpha) +
@@ -62,23 +65,16 @@ internal fun maskCoverage(color: Int, luminance: Boolean, linear: Boolean): Floa
 }
 
 // For sRGB already composited over opaque black, RGB includes the mask's alpha exactly once.
-internal fun maskLuminanceMatrix(opacity: Float): FloatArray = floatArrayOf(
+internal fun maskLuminanceMatrix(): FloatArray = floatArrayOf(
     0f, 0f, 0f, 0f, 0f,
     0f, 0f, 0f, 0f, 0f,
     0f, 0f, 0f, 0f, 0f,
-    MASK_RED.toFloat() * opacity, MASK_GREEN.toFloat() * opacity, MASK_BLUE.toFloat() * opacity, 0f, 0f,
+    MASK_RED.toFloat(), MASK_GREEN.toFloat(), MASK_BLUE.toFloat(), 0f, 0f,
 )
-
-internal fun compositeMask(operation: String, source: Float, destination: Float): Float = when (operation) {
-    "subtract" -> source * (1f - destination)
-    "intersect" -> source * destination
-    "exclude" -> source * (1f - destination) + destination * (1f - source)
-    else -> source + destination * (1f - source)
-}
 
 // DST_IN affects every premultiplied component. Round only after multiplying by the
 // final coverage, then return straight ARGB for Bitmap.setPixels.
-internal fun maskedPixel(color: Int, coverage: Float): Int {
+private fun maskedPixel(color: Int, coverage: Float): Int {
     if (coverage >= 1f) return color
     val alpha = Color.alpha(color)
     val result = (alpha * coverage).roundToInt()

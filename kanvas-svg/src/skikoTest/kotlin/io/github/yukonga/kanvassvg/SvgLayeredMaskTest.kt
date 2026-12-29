@@ -34,6 +34,47 @@ class SvgLayeredMaskTest {
     }
 
     @Test
+    fun onlyASpecifiedMaskRegionClipsThePaintedStroke() = svgRasterTest {
+        val pixels = render("""
+            <mask id="open"><rect width="24" height="12" fill="white"/></mask>
+            <mask id="partial" x="-10%"><rect width="24" height="12" fill="white"/></mask>
+            <g stroke="blue" stroke-width="6" fill="none">
+                <rect x="5" y="4" width="4" height="4" mask="url(#open), none"/>
+                <rect x="15" y="4" width="4" height="4" mask="url(#partial)"/>
+            </g>
+        """)
+        // CSS Masking §9.1: the second clip is [14.6, 19.4], not the full stroke [12, 22].
+        assertEquals(Color.Blue, pixels[3, 6])
+        assertEquals(Color.Blue, pixels[10, 6])
+        assertEquals(Color.Transparent, pixels[13, 6])
+        assertEquals(Color.Blue, pixels[16, 6])
+        assertEquals(Color.Transparent, pixels[20, 6])
+    }
+
+    @Test
+    fun maskDefinitionIgnoresGroupEffectsButItsChildrenDoNot() = svgRasterTest {
+        val pixels = render("""
+            <mask id="group" mask-type="alpha" style="display:none;opacity:0;filter:opacity(0)">
+                <g opacity=".4"><rect width="24" height="12"/><rect width="24" height="12"/></g>
+            </mask>
+            <rect width="12" height="12" fill="blue" mask="url(#group)"/>
+            <rect x="12" width="12" height="12" fill="blue" mask="url(#group), none"/>
+        """)
+        assertEquals(0x660000ff, pixels[6, 6].toArgb())
+        assertEquals(0x660000ff, pixels[18, 6].toArgb())
+    }
+
+    @Test
+    fun alphaOnlyStackDoesNotRoundAfterEachSourceOver() = svgRasterTest {
+        val layers = List(8) { "url(#faint)" }.joinToString(",")
+        val pixels = render("""
+            <mask id="faint" mask-type="alpha"><rect width="24" height="12" fill-opacity=".015686275"/></mask>
+            <rect width="24" height="12" fill="blue" mask-image="$layers"/>
+        """)
+        // 255 × (1 − (1 − 4/255)^8) = 30.297..., not 32.
+        assertEquals(0x1e0000ff, pixels[12, 6].toArgb())
+    }
+    @Test
     fun shorterListsRepeatAndInvalidReferencesContributeTransparentLayers() = svgRasterTest {
         val pixels = render("""
             $windows

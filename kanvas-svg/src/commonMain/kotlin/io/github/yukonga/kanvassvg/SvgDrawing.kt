@@ -607,11 +607,14 @@ private val svgDocumentMimeTypes = setOf(SVG_MIME_TYPE)
 private const val SVG_MAX_RESOURCE_LOADS = 256
 private const val SVG_MAX_ICC_PROFILES = 64
 private const val SVG_MAX_INTERMEDIATE_LAYERS = 32L
+private const val MAX_MASK_SHADER_INPUTS = 8
 private const val MAX_PATTERN_TILE_CACHE = 64
 
 private class SvgBudget(rasterSide: Int, maxBytes: Int) {
     var remaining = SVG_MAX_WORK
     var effectDepth = 0
+    // Shared by nested effects and embedded SVGs. This only limits simultaneous retention.
+    var availableMaskBatchPixels = MAX_FILTER_PIXELS
     var remainingPixels = rasterSide.toLong().let { side ->
         if (side <= 0L) 0L
         else if (side > Long.MAX_VALUE / side / SVG_MAX_INTERMEDIATE_LAYERS) Long.MAX_VALUE
@@ -1579,11 +1582,9 @@ private class SvgRenderer(
                 val linear = style.isLinearColorInterpolation &&
                     (node.name == "image" || grouped || hasEffects || clipGeometry is SvgClip.Coverage)
                 if (drawing.target != null && (linear || trackColorLayers && (grouped || clipGeometry is SvgClip.Coverage))) {
-                    val region = when {
-                        filter != null -> filter.last().region
-                        mask != null -> mask.region
-                        else -> localBounds(node, style, drawing.viewport, shape, text, elementViewport, painted = true)
-                    }
+                    val region = filter?.last()?.region ?: mask?.region ?: localBounds(
+                        node, style, drawing.viewport, shape, text, elementViewport, painted = true, includeEffects = false,
+                    )
                     drawTrackedLayer(drawing, alpha, blend, region, linear = linear) { target ->
                         fun content() {
                             if (hasEffects && bounds != null) drawEffects(target, style, bounds, mask, filter) {
@@ -2107,7 +2108,7 @@ private class SvgRenderer(
                     if (mask?.any { it.clip == "no-clip" } == true) return null
                     resolveMask(mask.orEmpty(), maskBorder, style, bounds, viewport, null) {
                         localBounds(node, style, viewport, shape, text, viewportOverride, strokeBox = true) ?: bounds
-                    }?.let { return it.region }
+                    }?.region?.let { return it }
                 }
             }
         }
@@ -3046,8 +3047,8 @@ private class SvgRenderer(
     ) {
         require(++budget.effectDepth <= 8) { "SVG effect nesting exceeds limits" }
         try {
-            var region = filter?.first()?.region
-                ?: mask?.region ?: return
+            var region = filter?.first()?.region ?: mask?.region
+                ?: paintedBounds?.invoke() ?: RectF(drawing.canvas.clipBounds)
             if (region.isEmpty) return
             // A native saveLayer has no readable backdrop for linear-light descendants.
             if (mask == null && drawing.background == null && !trackColorLayers &&
@@ -3470,7 +3471,8 @@ private class SvgRenderer(
         )
     }
 
-    private class Mask(val layers: List<MaskSource>, val border: BorderMask?, val region: RectF)
+    // A null region imposes no additional limit on the painted bounds; an empty one hides them.
+    private class Mask(val layers: List<MaskSource>, val border: BorderMask?, val region: RectF?)
 
     private class BorderMask(
         val image: EmbeddedImage?, val gradient: MaskGradient?, val size: SvgViewport,
@@ -3478,14 +3480,14 @@ private class SvgRenderer(
     )
 
     private class MaskSource(
-        val layer: SvgMaskLayer, val node: SvgNode?, val href: String?, val origin: RectF, val clip: RectF,
+        val layer: SvgMaskLayer, val node: SvgNode?, val href: String?, val origin: RectF, val clip: RectF?,
     )
 
     private fun resolveMask(
         layers: List<SvgMaskLayer>, border: SvgMaskBorder?, style: SvgStyle, bounds: RectF, viewport: SvgViewport, canvas: Canvas?,
         strokeBounds: () -> RectF,
     ): Mask? {
-        val region = RectF()
+        var region: RectF? = RectF()
         val stroke by lazy(strokeBounds)
         fun box(name: String): RectF = when (name) {
             "view-box" -> RectF(viewport.left, viewport.top, viewport.left + viewport.width, viewport.top + viewport.height)
@@ -3500,19 +3502,27 @@ private class SvgRenderer(
             val node = if (reference) paintServer(layer.image, style, "mask-image")?.takeIf { it.name == "mask" } else null
             // SVG mask elements define their own region and content coordinates, independent of CSS image layout.
             val source = when {
-                node != null && effectApplies(node, bounds, "maskUnits", "maskContentUnits") ->
-                    MaskSource(layer, node, null, bounds, effectRegion(node, bounds, viewport, "maskUnits"))
+                node != null && effectApplies(node, bounds, "maskUnits", "maskContentUnits") -> {
+                    // CSS Masking §9.1: only a specified region establishes a clip. The
+                    // -10% / 120% defaults fill in missing attributes of a partial region.
+                    val clip = if (nodeAttr(node, "x") == null && nodeAttr(node, "y") == null &&
+                        nodeAttr(node, "width") == null && nodeAttr(node, "height") == null
+                    ) null else effectRegion(node, bounds, viewport, "maskUnits")
+                    MaskSource(layer, node, null, bounds, clip)
+                }
                 node != null && layers.size == 1 -> return@mapNotNull null
                 reference || layer.image.equals("none", true) -> MaskSource(layer, null, null, bounds, noBounds)
                 else -> MaskSource(layer, null, href, box(layer.origin), box(layer.clip))
             }
-            if (!source.clip.isEmpty) region.union(source.clip)
+            if (source.clip == null) region = null
+            else if (!source.clip.isEmpty) region?.union(source.clip)
             source
         }
         val borderMask = border?.let { resolveMaskBorder(it, style, stroke, viewport) }
         if (borderMask != null) {
-            if (sources.isEmpty()) region.set(borderMask.area.left, borderMask.area.top, borderMask.area.right, borderMask.area.bottom)
-            else if (!region.intersect(borderMask.area)) region.setEmpty()
+            val current = region
+            if (current == null || sources.isEmpty()) region = RectF(borderMask.area)
+            else if (!current.intersect(borderMask.area)) current.setEmpty()
         }
         return if (sources.isEmpty() && borderMask == null) null else Mask(sources, borderMask, region)
     }
@@ -3532,78 +3542,78 @@ private class SvgRenderer(
     }
 
     private fun applyMask(bitmap: Bitmap, toDevice: Matrix, mask: Mask, bounds: RectF, viewport: SvgViewport, style: SvgStyle) {
-        // The first listed image is the source over all lower layers. The bottom operator is ignored.
+        val layers = mask.layers
         val width = bitmap.width
         val height = bitmap.height
-        val lower = if (mask.layers.size > 1) {
-            chargePixels(width, height)
-            val area = width.toLong() * height
-            require(area in 0..Int.MAX_VALUE) { "SVG mask exceeds size limits" }
-            FloatArray(area.toInt())
-        } else null
-        var strip: IntArray? = null
-        val stripHeight = minOf(64, height)
-        for (index in mask.layers.indices.reversed()) {
-            val source = mask.layers[index]
-            val layer = source.layer
-            val maskBitmap = allocate(width, height)
+        if (layers.size == 1) {
+            val source = layers.first()
+            val raster = SvgMaskRaster(allocate(width, height), source.layer.mode, source.layer.composite)
             try {
-                val canvas = Canvas(maskBitmap)
-                canvas.concat(toDevice)
-                val node = source.node
-                var luminance = layer.mode == "luminance"
-                var linearMask = false
-                var alpha = 1f
-                if (!source.clip.isEmpty) {
-                    canvas.clipRect(source.clip)
-                    if (node == null) {
-                        drawMaskImage(source, canvas, viewport, style)
-                    } else visit(node, active, Unit) {
-                        val objectUnits = nodeAttr(node, "maskContentUnits") == "objectBoundingBox"
-                        if (objectUnits) canvas.concat(boundsMatrix(bounds))
-                        val definition = definition(node)
-                        if (layer.mode == "match-source") luminance = definition["mask-type"] != "alpha"
-                        linearMask = definition["color-interpolation"].equals("linearRGB", ignoreCase = true)
-                        alpha = opacity(definition["opacity"])
-                        drawChildren(node, definition, SvgDrawing(canvas,
-                            if (objectUnits) viewport.userCoordinates(1f, 1f) else viewport, target = maskBitmap))
-                    }
-                }
-                if (lower == null && luminance && !linearMask) {
-                    Canvas(bitmap).drawLuminanceMask(maskBitmap, alpha)
-                    continue
-                }
-                if (lower == null && !luminance && alpha == 1f) {
-                    Canvas(bitmap).drawBitmap(maskBitmap, 0f, 0f, intersectPaint)
-                    continue
-                }
-                // CSS Masking §7.10: composite all layers before multiplying the destination.
-                // A single linearRGB or translucent alpha mask needs just one strip of coverage.
-                val pixels = strip ?: IntArray(width * stripHeight).also { strip = it }
-                val coverage = lower ?: FloatArray(pixels.size)
-                var y = 0
-                while (y < height) {
-                    val rows = minOf(stripHeight, height - y)
-                    maskBitmap.getPixels(pixels, 0, width, 0, y, width, rows)
-                    val count = width * rows
-                    val base = if (lower == null) 0 else y * width
-                    for (i in 0 until count) {
-                        val value = maskCoverage(pixels[i], luminance, linearMask) * alpha
-                        coverage[base + i] = if (index == mask.layers.lastIndex) value
-                            else compositeMask(layer.composite, value, coverage[base + i])
-                    }
-                    if (index == 0) {
-                        bitmap.getPixels(pixels, 0, width, 0, y, width, rows)
-                        for (i in 0 until count) pixels[i] = maskedPixel(pixels[i], coverage[base + i])
-                        bitmap.setPixels(pixels, 0, width, 0, y, width, rows)
-                    }
-                    y += rows
+                drawMaskLayer(raster, source, toDevice, bounds, viewport, style)
+                when {
+                    !raster.luminance -> Canvas(bitmap).drawBitmap(raster.bitmap, 0f, 0f, intersectPaint)
+                    raster.linear -> SvgMaskPixels(width, height, streaming = false).composite(bitmap, listOf(raster))
+                    else -> Canvas(bitmap).drawLuminanceMask(raster.bitmap)
                 }
             } finally {
-                maskBitmap.recycle()
+                raster.bitmap.recycle()
+            }
+        } else if (layers.isNotEmpty()) {
+            // Charge the same intermediate plane regardless of backend or batching.
+            chargePixels(width, height)
+            val area = width.toLong() * height
+            require(area <= Int.MAX_VALUE) { "SVG mask exceeds size limits" }
+            // Streaming holds a bitmap and a full float plane. Bound the extra retained
+            // pixels beyond those two surfaces as well as the depth of the shader tree.
+            val extraPixels = area * (layers.size - 2)
+            val stream = layers.size > MAX_MASK_SHADER_INPUTS || extraPixels > budget.availableMaskBatchPixels
+            val buffer = if (stream) SvgMaskPixels(width, height, streaming = true) else null
+            val batch = ArrayList<SvgMaskRaster>(if (stream) 1 else layers.size)
+            if (!stream) budget.availableMaskBatchPixels -= extraPixels
+            try {
+                for (index in layers.indices.reversed()) {
+                    val source = layers[index]
+                    val raster = SvgMaskRaster(allocate(width, height), source.layer.mode, source.layer.composite)
+                    batch.add(raster)
+                    drawMaskLayer(raster, source, toDevice, bounds, viewport, style)
+                    if (buffer != null) {
+                        buffer.composite(bitmap, batch, first = index == layers.lastIndex, last = index == 0)
+                        batch.clear()
+                        raster.bitmap.recycle()
+                    }
+                }
+                if (!stream) compositeMasks(bitmap, batch)
+            } finally {
+                if (!stream) budget.availableMaskBatchPixels += extraPixels
+                for (layer in batch) layer.bitmap.recycle()
             }
         }
         mask.border?.let { applyMaskBorder(bitmap, toDevice, it, viewport, style) }
+    }
+
+    private fun drawMaskLayer(
+        raster: SvgMaskRaster, source: MaskSource, toDevice: Matrix, bounds: RectF, viewport: SvgViewport, style: SvgStyle,
+    ) {
+        if (source.clip?.isEmpty == true) return
+        val canvas = Canvas(raster.bitmap)
+        canvas.concat(toDevice)
+        if (source.clip != null) canvas.clipRect(source.clip)
+        val node = source.node
+        if (node == null) {
+            drawMaskImage(source, canvas, viewport, style)
+            return
+        }
+        visit(node, active, Unit) {
+            val objectUnits = nodeAttr(node, "maskContentUnits") == "objectBoundingBox"
+            if (objectUnits) canvas.concat(boundsMatrix(bounds))
+            val definition = definition(node)
+            if (source.layer.mode == "match-source") raster.luminance = definition["mask-type"] != "alpha"
+            raster.linear = raster.luminance && definition["color-interpolation"].equals("linearRGB", ignoreCase = true)
+            // CSS Masking §9.1: opacity, filter and display do not apply to the mask
+            // element itself. Its children still paint with their own computed styles.
+            drawChildren(node, definition, SvgDrawing(canvas,
+                if (objectUnits) viewport.userCoordinates(1f, 1f) else viewport, target = raster.bitmap))
+        }
     }
 
     private fun applyMaskBorder(bitmap: Bitmap, matrix: Matrix, border: BorderMask, viewport: SvgViewport, style: SvgStyle) {
@@ -3640,7 +3650,7 @@ private class SvgRenderer(
                 }
             }
             val target = Canvas(bitmap)
-            if (border.mode == "luminance") target.drawLuminanceMask(mask, 1f)
+            if (border.mode == "luminance") target.drawLuminanceMask(mask)
             else target.drawBitmap(mask, 0f, 0f, intersectPaint)
         } finally {
             mask.recycle()
@@ -3652,7 +3662,7 @@ private class SvgRenderer(
         val origin = style.referenceOrigin("mask-image")
         val image = if (href != null) loadImage(href, origin?.document, origin?.xmlBase, origin?.stylesheetUri) ?: return else null
         val gradient = if (image == null) maskGradient(source.layer.image) ?: return else null
-        drawImageTiles(image, gradient, source.origin, source.clip, source.layer.position, source.layer.size,
+        drawImageTiles(image, gradient, source.origin, requireNotNull(source.clip), source.layer.position, source.layer.size,
             source.layer.repeat, canvas, viewport, style)
     }
 

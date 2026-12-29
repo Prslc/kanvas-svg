@@ -53,8 +53,8 @@ internal expect class Canvas {
     fun drawRect(left: Float, top: Float, right: Float, bottom: Float, paint: Paint)
     fun drawBitmap(bitmap: Bitmap, x: Float, y: Float, paint: Paint)
     fun drawMutableBitmap(bitmap: Bitmap, paint: Paint)
-    /** Consumes a completed sRGB mask, intersecting the destination at (0, 0) with alpha × luminance × opacity. */
-    fun drawLuminanceMask(mask: Bitmap, opacity: Float)
+    /** Consumes a completed sRGB mask, intersecting the destination at (0, 0) with alpha × luminance. */
+    fun drawLuminanceMask(mask: Bitmap)
     fun drawBitmap(bitmap: Bitmap, source: Rect?, destination: RectF, paint: Paint)
 }
 

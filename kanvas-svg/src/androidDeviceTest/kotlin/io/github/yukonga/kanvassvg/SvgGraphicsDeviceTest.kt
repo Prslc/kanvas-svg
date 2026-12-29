@@ -77,7 +77,7 @@ class SvgGraphicsDeviceTest {
     fun translucentLuminanceMultipliesMaskAndDestinationAlphaAcrossStrips() {
         val document = checkNotNull(parseSvgDocument("""
             <svg width="16" height="130">
-              <mask id="light" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="130" opacity=".75">
+              <mask id="light" maskUnits="userSpaceOnUse" x="0" y="0" width="16" height="130">
                 <rect width="16" height="64" fill="#339966" fill-opacity=".666667"/>
                 <rect y="64" width="16" height="65" fill="#cc3366" fill-opacity=".333333"/>
               </mask>
@@ -90,14 +90,14 @@ class SvgGraphicsDeviceTest {
         val bitmap = document.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.asAndroidBitmap()
         try {
             for (row in intArrayOf(0, 63, 64, 127, 128, 129)) {
-                // .75 × dot(premultiplied RGB, luminance weights) gives 64, 22 and 0.
+                // Luminance of the premultiplied channels: 85.0884 and 29.07.
                 val alpha = when {
-                    row < 64 -> 64
-                    row < 129 -> 22
+                    row < 64 -> 85
+                    row < 129 -> 29
                     else -> 0
                 }
                 assertEquals("opaque destination at y=$row", if (alpha == 0) 0 else Color.argb(alpha, 0, 0, 255), bitmap.getPixel(4, row))
-                assertEquals("translucent destination at y=$row", alpha / 2, Color.alpha(bitmap.getPixel(12, row)))
+                assertEquals("translucent destination at y=$row", (alpha + 1) / 2, Color.alpha(bitmap.getPixel(12, row)))
             }
         } finally {
             bitmap.recycle()
@@ -108,8 +108,8 @@ class SvgGraphicsDeviceTest {
     fun clippedLuminancePreservesFractionalCoverageUntilDestinationIn() {
         val document = checkNotNull(parseSvgDocument("""
             <svg width="16" height="32">
-              <mask id="light" maskUnits="userSpaceOnUse" x="4" y="0" width="8" height="32" opacity=".75">
-                <rect width="16" height="32" fill="#782d69" fill-opacity=".333333"/>
+              <mask id="light" maskUnits="userSpaceOnUse" x="4" y="0" width="8" height="32" opacity="0">
+                <rect width="16" height="32" fill="#0f3663" fill-opacity=".333333"/>
               </mask>
               <rect width="16" height="32" fill="lime"/>
               <g fill="blue" fill-opacity=".9">
@@ -122,7 +122,7 @@ class SvgGraphicsDeviceTest {
         """.trimIndent()))
         val bitmap = document.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.asAndroidBitmap()
         try {
-            // Premultiplied RGB = (40, 15, 35). Coverage is 16.31925/255, not 16/255:
+            // Premultiplied RGB = (5, 18, 33). Coverage is 16.3192/255, not 16/255:
             // multiplying by the blue layer's alpha before rounding gives 15 rather than 14.
             for (y in intArrayOf(4, 12, 20)) {
                 assertEquals(Color.rgb(0, 240, 15), bitmap.getPixel(8, y))

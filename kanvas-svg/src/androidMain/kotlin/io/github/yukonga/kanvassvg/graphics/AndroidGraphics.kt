@@ -34,6 +34,8 @@ import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
+private val luminanceFilter = ColorMatrixColorFilter(maskLuminanceMatrix())
+
 internal actual class Bitmap(internal val native: AndroidBitmap) {
     actual val width: Int get() = native.width
     actual val height: Int get() = native.height
@@ -231,7 +233,7 @@ internal actual class Canvas private constructor(
 
     actual fun drawMutableBitmap(bitmap: Bitmap, paint: Paint) = drawBitmap(bitmap, 0f, 0f, paint)
 
-    actual fun drawLuminanceMask(mask: Bitmap, opacity: Float) {
+    actual fun drawLuminanceMask(mask: Bitmap) {
         // ColorMatrixColorFilter reads straight RGB. Drawing black behind the completed mask
         // changes (a·RGB, a) to (a·RGB, 1) without changing any premultiplied channel bytes.
         // Use a fresh canvas so this covers even the transparent area outside the mask clip.
@@ -239,7 +241,7 @@ internal actual class Canvas private constructor(
         mask.native.setHasAlpha(false)
         val paint = AndroidPaint(0).apply {
             isFilterBitmap = false
-            colorFilter = ColorMatrixColorFilter(maskLuminanceMatrix(opacity))
+            colorFilter = luminanceFilter
             blendMode = AndroidBlendMode.DST_IN
         }
         native.drawBitmap(mask.native, 0f, 0f, paint)
