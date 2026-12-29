@@ -17,16 +17,19 @@ import android.graphics.PathEffect as AndroidPathEffect
 import android.graphics.RadialGradient as AndroidRadialGradient
 import android.graphics.Rect as AndroidRect
 import android.graphics.RectF as AndroidRectF
+import android.graphics.Region
 import android.graphics.Shader as AndroidShader
 import android.os.Build
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.nativeCanvas
+import io.github.yukonga.kanvassvg.maskLuminance
 import kotlin.math.PI
 import kotlin.math.atan2
 import kotlin.math.ceil
 import kotlin.math.floor
+import kotlin.math.hypot
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -60,6 +63,10 @@ internal actual class Bitmap(internal val native: AndroidBitmap) {
     }
 }
 
+// Hardware recording exposes only the current canvas transform, not eventual parent-node transforms.
+@Suppress("DEPRECATION")
+internal actual fun ComposeCanvas.svgDeviceMatrix(): Matrix = Matrix().also { nativeCanvas.getMatrix(it.native) }
+
 internal actual class Canvas private constructor(
     internal val native: AndroidCanvas,
     private val ownsCanvas: Boolean,
@@ -90,7 +97,9 @@ internal actual class Canvas private constructor(
 
     actual val width: Int get() = canvasWidth
     actual val height: Int get() = canvasHeight
-    actual val isHardwareAccelerated: Boolean get() = native.isHardwareAccelerated
+    internal val isHardwareAccelerated: Boolean get() = native.isHardwareAccelerated
+    actual val supportsDirectFilters: Boolean get() = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isHardwareAccelerated
+    actual val supportsDisplayLists: Boolean get() = isHardwareAccelerated
     actual val saveCount: Int get() = native.saveCount
     actual val clipBounds: Rect get() = native.clipBounds.let { Rect(it.left, it.top, it.right, it.bottom) }
 
@@ -221,6 +230,28 @@ internal actual class Canvas private constructor(
 
     actual fun drawMutableBitmap(bitmap: Bitmap, paint: Paint) = drawBitmap(bitmap, 0f, 0f, paint)
 
+    actual fun drawLuminanceMask(mask: Bitmap, opacity: Float) {
+        val paint = AndroidPaint(0).apply { blendMode = AndroidBlendMode.DST_IN }
+        // The layer is bitmap-backed, even when the SVG is drawn onto a hardware canvas.
+        // ColorMatrixColorFilter operates on straight RGB and would discard the original alpha.
+        val width = mask.width
+        val height = mask.height
+        val rows = minOf(64, height)
+        val pixels = IntArray(width * rows)
+        var y = 0
+        while (y < height) {
+            val count = minOf(rows, height - y)
+            mask.getPixels(pixels, 0, width, 0, y, width, count)
+            for (index in 0 until width * count) {
+                val color = pixels[index]
+                pixels[index] = (Color.alpha(color) * maskLuminance(color, false) * opacity).roundToInt() shl 24
+            }
+            mask.setPixels(pixels, 0, width, 0, y, width, count)
+            y += count
+        }
+        native.drawBitmap(mask.native, 0f, 0f, paint)
+    }
+
     actual fun drawBitmap(bitmap: Bitmap, x: Float, y: Float, paint: Paint) =
         native.drawBitmap(bitmap.native, x, y, paint.native)
 
@@ -313,6 +344,17 @@ internal actual class Paint private constructor(internal val native: AndroidPain
     }
 }
 
+private class PathHitScratch {
+    val bounds = AndroidRectF()
+    val axes = FloatArray(4)
+    val matrix = AndroidMatrix()
+    val shifted = AndroidPath()
+    val clip = Region(-1, -1, 1, 1)
+    val region = Region()
+}
+
+private val pathHitScratch = ThreadLocal.withInitial(::PathHitScratch)
+
 internal actual class Path(internal val native: AndroidPath) {
     actual constructor() : this(AndroidPath())
 
@@ -336,8 +378,21 @@ internal actual class Path(internal val native: AndroidPath) {
     actual fun arcTo(left: Float, top: Float, right: Float, bottom: Float, start: Float, sweep: Float, forceMoveTo: Boolean) =
         native.arcTo(left, top, right, bottom, start, sweep, forceMoveTo)
 
-    actual fun addRect(left: Float, top: Float, right: Float, bottom: Float, direction: Direction) =
-        native.addRect(left, top, right, bottom, AndroidPath.Direction.CW)
+    actual fun addRect(left: Float, top: Float, right: Float, bottom: Float, direction: Direction) {
+        // Older BaseCanvas implementations draw simple addRect paths as integer Regions *before*
+        // the canvas transform. A unit-box pattern can lose an entire stripe to this truncation.
+        if (left == left.toInt().toFloat() && top == top.toInt().toFloat() &&
+            right == right.toInt().toFloat() && bottom == bottom.toInt().toFloat()
+        ) {
+            native.addRect(left, top, right, bottom, AndroidPath.Direction.CW)
+        } else {
+            native.moveTo(left, top)
+            native.lineTo(right, top)
+            native.lineTo(right, bottom)
+            native.lineTo(left, bottom)
+            native.close()
+        }
+    }
 
     actual fun addOval(left: Float, top: Float, right: Float, bottom: Float, direction: Direction) =
         native.addOval(left, top, right, bottom, AndroidPath.Direction.CW)
@@ -347,7 +402,9 @@ internal actual class Path(internal val native: AndroidPath) {
     actual fun reset() = native.reset()
 
     @Suppress("DEPRECATION") // This overload is available on all supported releases.
-    actual fun computeBounds(bounds: RectF, exact: Boolean) = native.computeBounds(bounds.native, exact)
+    actual fun computeBounds(bounds: RectF, exact: Boolean) {
+        if (exact) native.tightBounds(bounds.native) else native.computeBounds(bounds.native, false)
+    }
     actual fun measuredLength(): Double {
         val measure = android.graphics.PathMeasure(native, false)
         var length = 0.0
@@ -416,24 +473,30 @@ internal actual class Path(internal val native: AndroidPath) {
         return PathSample(lastPos[0], lastPos[1], angle)
     }
 
-    actual fun contains(x: Float, y: Float): Boolean {
+    actual fun contains(x: Float, y: Float, toLayout: Matrix?): Boolean {
         if (!x.isFinite() || !y.isFinite()) return false
-        val bounds = AndroidRectF()
+        val scratch = checkNotNull(pathHitScratch.get())
+        val bounds = scratch.bounds
         @Suppress("DEPRECATION")
         native.computeBounds(bounds, true)
         if (bounds.isEmpty || x < bounds.left || x > bounds.right || y < bounds.top || y > bounds.bottom) return false
-        // Translate the query point to the origin before scaling by 16x so sub-pixel precision is preserved
-        // at arbitrary coordinate magnitudes without Int overflow in Region.
-        val scale = 16f
-        val matrix = AndroidMatrix().apply {
-            setTranslate(-x, -y)
-            postScale(scale, scale)
+        if (native.isRect(bounds)) return x >= bounds.left && x <= bounds.right && y >= bounds.top && y <= bounds.bottom
+
+        // Keep Region's symmetric samples within 1/2048 layout units along each transformed
+        // axis. Center in local coordinates first to avoid losing precision to the translation.
+        scratch.matrix.setTranslate(-x, -y)
+        if (toLayout == null || toLayout.native.isIdentity) {
+            scratch.matrix.postScale(1024f, 1024f)
+        } else {
+            val axes = scratch.axes
+            axes[0] = 1f; axes[1] = 0f; axes[2] = 0f; axes[3] = 1f
+            toLayout.mapVectors(axes)
+            scratch.matrix.postScale(1024f * hypot(axes[0], axes[1]), 1024f * hypot(axes[2], axes[3]))
         }
-        val shifted = AndroidPath(native).apply { transform(matrix) }
-        val clip = android.graphics.Region(-1, -1, 2, 2)
-        val region = android.graphics.Region()
-        if (!region.setPath(shifted, clip)) return false
-        return region.contains(0, 0)
+        native.transform(scratch.matrix, scratch.shifted)
+        val hit = scratch.region.setPath(scratch.shifted, scratch.clip)
+        scratch.shifted.reset()
+        return hit
     }
 
     @Suppress("DEPRECATION")
@@ -447,7 +510,7 @@ internal actual class Path(internal val native: AndroidPath) {
     actual fun computeStrokeBounds(paint: Paint, bounds: RectF) {
         val outline = AndroidPath()
         paint.native.getFillPath(native, outline)
-        outline.computeBounds(bounds.native, true)
+        outline.tightBounds(bounds.native)
     }
 
     actual fun transform(matrix: Matrix) = native.transform(matrix.native)
@@ -524,7 +587,8 @@ internal actual class RectF(internal val native: AndroidRectF) {
 
 internal actual class Shader(
     internal val native: AndroidShader?,
-    private val rasterize: ((AndroidMatrix, AndroidRect, AndroidMatrix?) -> AndroidShader)? = null,
+    internal val gradient: ConicalGradient? = null,
+    private val opacity: ConicalGradient? = null,
 ) {
     private var localMatrix: Matrix? = null
 
@@ -540,16 +604,8 @@ internal actual class Shader(
         else localMatrix = matrix?.takeUnless { it.native.isIdentity }?.let(::Matrix)
     }
 
-    internal fun resolve(canvasToDevice: AndroidMatrix, region: AndroidRect, inherited: AndroidMatrix? = null): AndroidShader {
-        native?.let { return it }
-        val local = localMatrix?.native
-        val transform = when {
-            inherited == null -> local
-            local == null -> inherited
-            else -> AndroidMatrix().apply { setConcat(inherited, local) }
-        }
-        return requireNotNull(rasterize)(canvasToDevice, region, transform)
-    }
+    internal fun resolve(canvasToDevice: AndroidMatrix, region: AndroidRect): AndroidShader =
+        checkNotNull(gradient).rasterize(canvasToDevice, region, localMatrix?.native, opacity)
 
     actual enum class TileMode { CLAMP, REPEAT, MIRROR }
 }
@@ -593,12 +649,10 @@ internal actual fun ComposeShader(destination: Shader, source: Shader, mode: Ble
     if (destination.native != null && source.native != null) {
         return Shader(AndroidComposeShader(destination.native, source.native, nativeMode))
     }
-    // Both layers describe the same gradient geometry and use the same backend.
-    check(destination.native == null && source.native == null)
-    return Shader(null) { canvasToDevice, region, transform ->
-        AndroidComposeShader(destination.resolve(canvasToDevice, region, transform),
-            source.resolve(canvasToDevice, region, transform), nativeMode)
-    }
+    // The only software pair is gradientShader's opaque ink and independent opacity ramp.
+    // They share geometry and a local matrix, but linearRGB may give them different stop lists.
+    check(mode == BlendMode.DST_IN)
+    return Shader(null, checkNotNull(destination.gradient), checkNotNull(source.gradient))
 }
 
 internal actual fun DashPathEffect(intervals: FloatArray, phase: Float): PathEffect =
@@ -625,7 +679,7 @@ internal actual fun RadialGradient(
         return withTangentOutside(cone, startX, startY, endX, endY, endRadius, tangentOutside)
     }
     val gradient = ConicalGradient(startX, startY, startRadius, endX, endY, endRadius, colors, positions, tileMode, tangentOutside)
-    return Shader(null, gradient::rasterize)
+    return Shader(null, gradient)
 }
 
 @TargetApi(Build.VERSION_CODES.S)
@@ -639,7 +693,7 @@ private object RadialGradientApi31 {
     )
 }
 
-private class ConicalGradient(
+internal class ConicalGradient(
     private val startX: Float, private val startY: Float, startRadius: Float,
     endX: Float, endY: Float, endRadius: Float,
     private val colors: IntArray, positions: FloatArray?, private val tileMode: Shader.TileMode,
@@ -652,11 +706,11 @@ private class ConicalGradient(
     private val concentric = dx == 0.0 && dy == 0.0
     private val quadratic = dx * dx + dy * dy - dr * dr
     private val rootSign = if ((quadratic < 0) == (dr < 0)) 1.0 else -1.0
-    private val stops = FloatArray(colors.size) { index ->
-        positions?.get(index)?.coerceIn(0f, 1f) ?: index.toFloat() / colors.lastIndex
-    }
+    private val stops = positions ?: FloatArray(colors.size) { it.toFloat() / colors.lastIndex }
 
-    fun rasterize(canvasToDevice: AndroidMatrix, region: AndroidRect, transform: AndroidMatrix?): AndroidShader {
+    fun rasterize(
+        canvasToDevice: AndroidMatrix, region: AndroidRect, transform: AndroidMatrix?, opacity: ConicalGradient?,
+    ): AndroidShader {
         val deviceToCanvas = AndroidMatrix()
         if (!canvasToDevice.invert(deviceToCanvas)) return solid(AndroidColor.TRANSPARENT)
         val deviceToGradient = if (transform == null) deviceToCanvas else {
@@ -669,38 +723,56 @@ private class ConicalGradient(
         val width = region.width()
         val height = region.height()
         val bitmap = AndroidBitmap.createBitmap(width, height, AndroidBitmap.Config.ARGB_8888)
-        val points = FloatArray(width * 2)
-        val scanline = IntArray(width)
-        for (y in 0 until height) {
-            val deviceY = region.top + y + 0.5f
-            for (x in 0 until width) {
-                points[x * 2] = region.left + x + 0.5f
-                points[x * 2 + 1] = deviceY
+        val m = FloatArray(9).also(deviceToGradient::getValues)
+        val affine = deviceToGradient.isAffine
+        val left = region.left + 0.5
+        val stepX = m[0].toDouble()
+        val stepY = m[3].toDouble()
+        val stripHeight = (16_384 / width).coerceIn(1, height)
+        val pixels = IntArray(width * stripHeight)
+        var top = 0
+        while (top < height) {
+            val rows = minOf(stripHeight, height - top)
+            var index = 0
+            for (row in 0 until rows) {
+                val y = region.top + top + row + 0.5
+                val x0 = left * stepX + y * m[1] + m[2]
+                val y0 = left * stepY + y * m[4] + m[5]
+                if (affine) {
+                    val px = x0 - startX
+                    val py = y0 - startY
+                    for (x in 0 until width) pixels[index++] = sample(px + x * stepX, py + x * stepY, opacity)
+                } else {
+                    val w0 = left * m[6] + y * m[7] + m[8]
+                    for (x in 0 until width) {
+                        val w = w0 + x * m[6].toDouble()
+                        pixels[index++] = sample((x0 + x * stepX) / w - startX, (y0 + x * stepY) / w - startY, opacity)
+                    }
+                }
             }
-            deviceToGradient.mapPoints(points)
-            for (x in 0 until width) scanline[x] = sample(points[x * 2] - startX, points[x * 2 + 1] - startY)
-            bitmap.setPixels(scanline, 0, width, 0, y, width, 1)
+            bitmap.setPixels(pixels, 0, width, 0, top, width, rows)
+            top += rows
         }
         deviceToCanvas.preTranslate(region.left.toFloat(), region.top.toFloat())
         val clamp = AndroidShader.TileMode.CLAMP
         return AndroidBitmapShader(bitmap, clamp, clamp).apply { setLocalMatrix(deviceToCanvas) }
     }
 
-    private fun sample(x: Float, y: Float): Int {
-        val px = x.toDouble()
-        val py = y.toDouble()
+    private fun sample(px: Double, py: Double, opacity: ConicalGradient?): Int {
         val distanceSquared = px * px + py * py
         val t = if (concentric) (sqrt(distanceSquared) - radius) / dr else {
             // Solve |point - (start + t * deltaCenter)|² = (startRadius + t * deltaRadius)².
             val projection = px * dx + py * dy + radius * dr
             val constant = distanceSquared - radius * radius
             if (quadratic == 0.0) constant / (2 * projection) else {
-                val signedRoot = rootSign * sqrt(projection * projection - quadratic * constant)
+                val discriminant = projection * projection - quadratic * constant
+                if (discriminant < 0.0) return outside(opacity)
+                val signedRoot = rootSign * sqrt(discriminant)
                 if (projection * rootSign < 0) constant / (projection - signedRoot)
                 else (projection + signedRoot) / quadratic
             }
         }
-        if (!t.isFinite() || !concentric && radius + dr * t < 0.0) return tangentOutside
+        if (!t.isFinite() || !concentric && radius + dr * t < 0.0) return outside(opacity)
         val position = when (tileMode) {
             Shader.TileMode.CLAMP -> t
             Shader.TileMode.REPEAT -> t - floor(t)
@@ -709,10 +781,14 @@ private class ConicalGradient(
                 if (cycle > 1.0) 2 - cycle else cycle
             }
         }
-        return colorAt(position)
+        val ink = colorAt(position, alphaOnly = false)
+        return if (opacity == null) ink else (ink and 0xffffff) or (opacity.colorAt(position, alphaOnly = true) and Color.BLACK)
     }
 
-    private fun colorAt(position: Double): Int {
+    private fun outside(opacity: ConicalGradient?): Int = if (opacity == null) tangentOutside else
+        (tangentOutside and 0xffffff) or (opacity.tangentOutside and Color.BLACK)
+
+    private fun colorAt(position: Double, alphaOnly: Boolean): Int {
         if (position < stops.first()) return colors.first()
         if (position >= stops.last()) return colors.last()
         var first = 0
@@ -724,8 +800,10 @@ private class ConicalGradient(
         val weight = (position - stops[first]) / (stops[after] - stops[first])
         val start = colors[first]
         val end = colors[after]
+        val alpha = interpolate(start ushr 24, end ushr 24, weight)
+        if (alphaOnly) return alpha shl 24
         return AndroidColor.argb(
-            interpolate(start ushr 24, end ushr 24, weight),
+            alpha,
             interpolate(AndroidColor.red(start), AndroidColor.red(end), weight),
             interpolate(AndroidColor.green(start), AndroidColor.green(end), weight),
             interpolate(AndroidColor.blue(start), AndroidColor.blue(end), weight),

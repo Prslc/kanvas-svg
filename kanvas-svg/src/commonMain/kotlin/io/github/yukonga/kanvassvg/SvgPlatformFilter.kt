@@ -9,11 +9,9 @@ import io.github.yukonga.kanvassvg.graphics.Rect
 import io.github.yukonga.kanvassvg.graphics.RectF
 import kotlin.math.PI
 import kotlin.math.abs
-import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.max
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -26,14 +24,14 @@ internal const val PLATFORM_LIGHT_POINT = 1
 internal const val PLATFORM_LIGHT_SPOT = 2
 
 internal const val PLATFORM_CONVOLVE_MAX_ORDER = 5
-internal const val PLATFORM_TRANSFER_LUT_SIZE = 512
+internal const val PLATFORM_TRANSFER_LUT_SIZE = 256
 
 internal enum class PlatformFilterEdgeMode { NONE, DUPLICATE, WRAP }
 
-internal sealed interface PlatformTransferFunc {
-    class Linear(val slope: Float, val intercept: Float) : PlatformTransferFunc
-    class Gamma(val amplitude: Float, val exponent: Float, val offset: Float) : PlatformTransferFunc
-    class Table(val values: FloatArray, val discrete: Boolean) : PlatformTransferFunc
+internal fun isAxisAlignedPositiveScale(matrix: Matrix, values: FloatArray = FloatArray(9)): Boolean {
+    matrix.getValues(values)
+    return values[0] > 0f && values[4] > 0f && values[1] == 0f && values[3] == 0f &&
+        values[6] == 0f && values[7] == 0f && values[8] == 1f
 }
 
 internal sealed interface PlatformFilterOp {
@@ -41,9 +39,10 @@ internal sealed interface PlatformFilterOp {
 
     class Flood(
         override val region: Rect,
-        val colorArgb: Int,
-        val srgb: Boolean,
-    ) : PlatformFilterOp
+        val color: SvgFlood,
+    ) : PlatformFilterOp {
+        val colorArgb: Int get() = color.argb
+    }
 
     class Offset(
         val input: Int,
@@ -82,16 +81,16 @@ internal sealed interface PlatformFilterOp {
     class ComponentTransfer(
         val input: Int,
         override val region: Rect,
-        val red: ByteArray?,
-        val green: ByteArray?,
-        val blue: ByteArray?,
-        val alpha: ByteArray?,
-        val redFunc: PlatformTransferFunc?,
-        val greenFunc: PlatformTransferFunc?,
-        val blueFunc: PlatformTransferFunc?,
-        val alphaFunc: PlatformTransferFunc?,
+        val redFunc: SvgTransferFunc?,
+        val greenFunc: SvgTransferFunc?,
+        val blueFunc: SvgTransferFunc?,
+        val alphaFunc: SvgTransferFunc?,
         val srgb: Boolean,
-    ) : PlatformFilterOp
+    ) : PlatformFilterOp {
+        val isIdentity: Boolean get() = redFunc == null && greenFunc == null && blueFunc == null && alphaFunc == null
+        val hasDiscrete: Boolean get() = redFunc is DiscreteTransfer || greenFunc is DiscreteTransfer ||
+            blueFunc is DiscreteTransfer || alphaFunc is DiscreteTransfer
+    }
 
     class Blend(
         val first: Int,
@@ -153,6 +152,7 @@ internal sealed interface PlatformFilterOp {
         val xChannel: Int,
         val yChannel: Int,
         val srgb: Boolean,
+        val flood: Flood?,
     ) : PlatformFilterOp
 
     class ConvolveMatrix(
@@ -211,10 +211,29 @@ internal sealed interface PlatformFilterOp {
 internal class PlatformSvgFilterGraph(
     val width: Int,
     val height: Int,
+    val sourceRegion: Rect,
     val ops: List<PlatformFilterOp>,
     val outputIndex: Int,
     val estimatedWork: Long,
-)
+) {
+    // Filter Effects 1 §9.4: even full-surface intermediate results must be clipped before
+    // a later primitive can sample beyond their edges (e.g. two opposite offsets).
+    val needsIntermediateCrop = ops.any { op ->
+        when (op) {
+            is PlatformFilterOp.Offset -> op.input >= 0 && (op.dx != 0f || op.dy != 0f)
+            is PlatformFilterOp.GaussianBlur -> op.input >= 0 && (op.sigmaX > 0f || op.sigmaY > 0f)
+            is PlatformFilterOp.DropShadow -> op.input >= 0 && (op.dx != 0f || op.dy != 0f || op.sigmaX > 0f || op.sigmaY > 0f)
+            is PlatformFilterOp.Morphology -> op.input >= 0 && (op.radiusX > 0 || op.radiusY > 0)
+            is PlatformFilterOp.DisplacementMap -> op.input >= 0 && (op.scaleX != 0f || op.scaleY != 0f)
+            is PlatformFilterOp.ConvolveMatrix -> op.input >= 0
+            is PlatformFilterOp.Lighting -> op.input >= 0
+            is PlatformFilterOp.Tile -> op.input >= 0
+            is PlatformFilterOp.Flood, is PlatformFilterOp.Turbulence, is PlatformFilterOp.ColorMatrix,
+            is PlatformFilterOp.ComponentTransfer, is PlatformFilterOp.Blend, is PlatformFilterOp.Composite,
+            is PlatformFilterOp.Merge -> false
+        }
+    }
+}
 
 internal fun cssFilterMatrix20(function: CssFilter.Adjustment): FloatArray {
     val d = cssAdjustmentMatrixDouble(function)
@@ -222,46 +241,28 @@ internal fun cssFilterMatrix20(function: CssFilter.Adjustment): FloatArray {
 }
 
 /**
- * Evaluates a [PlatformTransferFunc] at `c` in `[0, 1]` and packs a 512×4 opaque ARGB LUT bitmap
- * (rows 0..3 = R, G, B, A; 16-bit quantized value in `(R=hi, G=lo)`, `A=255`).
+ * Evaluate §9.7 at each straight 8-bit source code, not between pre-clamped samples.
+ * Each row stores 16-bit output (R=hi, G=lo). Alpha never goes through the color transfer curve.
  */
-internal fun buildComponentTransferLutPixels(
-    red: PlatformTransferFunc?,
-    green: PlatformTransferFunc?,
-    blue: PlatformTransferFunc?,
-    alpha: PlatformTransferFunc?,
-): IntArray {
+internal fun buildComponentTransferLutPixels(op: PlatformFilterOp.ComponentTransfer): IntArray {
     val size = PLATFORM_TRANSFER_LUT_SIZE
     val pixels = IntArray(size * 4)
-    val funcs = arrayOf(red, green, blue, alpha)
-    for (ch in 0 until 4) {
-        val fn = funcs[ch]
-        val row = ch * size
+    fun row(channel: Int, fn: SvgTransferFunc?) {
+        val linear = !op.srgb && channel != 3 && fn != null
         for (i in 0 until size) {
-            val c = i.toDouble() / (size - 1)
-            val v = evaluateTransferFunc(fn, c).coerceIn(0.0, 1.0)
-            val q = (v * 65535.0).roundToInt()
-            pixels[row + i] = 0xff000000.toInt() or ((q ushr 8) shl 16) or ((q and 0xff) shl 8)
+            val code = i.toDouble() / (size - 1)
+            val input = if (linear) svgSrgbToLinearChannel(code) else code
+            val output = (fn?.invoke(input) ?: input).coerceIn(0.0, 1.0)
+            val encoded = if (linear) svgLinearToSrgbChannel(output) else output
+            val q = (encoded * 65535.0).roundToInt()
+            pixels[channel * size + i] = 0xff000000.toInt() or ((q ushr 8) shl 16) or ((q and 0xff) shl 8)
         }
     }
+    row(0, op.redFunc)
+    row(1, op.greenFunc)
+    row(2, op.blueFunc)
+    row(3, op.alphaFunc)
     return pixels
-}
-
-private fun evaluateTransferFunc(func: PlatformTransferFunc?, c: Double): Double = when (func) {
-    null -> c
-    is PlatformTransferFunc.Linear -> func.slope.toDouble() * c + func.intercept.toDouble()
-    is PlatformTransferFunc.Gamma -> if (func.amplitude == 0f) func.offset.toDouble()
-    else func.amplitude.toDouble() * c.pow(func.exponent.toDouble()) + func.offset.toDouble()
-    is PlatformTransferFunc.Table -> {
-        val values = func.values
-        if (func.discrete) {
-            values[(c * values.size).toInt().coerceAtMost(values.lastIndex)].toDouble()
-        } else {
-            val pos = c * values.lastIndex
-            val idx = pos.toInt().coerceAtMost(values.lastIndex - 1)
-            values[idx] + (values[idx + 1].toDouble() - values[idx]) * (pos - idx)
-        }
-    }
 }
 
 internal fun compilePlatformSvgFilter(
@@ -278,6 +279,8 @@ internal fun compilePlatformSvgFilter(
     surfaceScaleY: Double = unitY,
     zScale: Double = 1.0,
     viewport: SvgViewport? = null,
+    sampleClip: Rect? = null,
+    filterBounds: RectF? = null,
     styleOf: (SvgNode) -> SvgStyle,
     colorFor: (SvgStyle, String) -> Int?,
 ): PlatformSvgFilterGraph? {
@@ -288,10 +291,12 @@ internal fun compilePlatformSvgFilter(
         return null
     }
 
-    val surfaceRect = Rect(0, 0, surfaceWidth, surfaceHeight)
+    val surface = FilterRect(0, 0, surfaceWidth, surfaceHeight).clippedSurface(sampleClip, filterBounds)
+    if (surface.isEmpty) return null
+    val surfaceRect = sampleClip ?: surface.samples()
     val ops = ArrayList<PlatformFilterOp>()
     val names = HashMap<String, Int>()
-    val opRegions = ArrayList<Rect>()
+    val opRegions = ArrayList<FilterRect>()
     var estimatedWork = surfaceArea
 
     fun resolveInput(raw: String?, implicit: Int): Int? = when (val name = raw?.trim()) {
@@ -302,32 +307,16 @@ internal fun compilePlatformSvgFilter(
         else -> names[name] ?: implicit
     }
 
-    fun inputRegion(ref: Int): Rect = if (ref < 0) surfaceRect else opRegions[ref]
+    fun inputRegion(ref: Int): FilterRect = if (ref < 0) surface else opRegions[ref]
+    fun inputSamples(ref: Int): Rect = if (ref < 0) surfaceRect else ops[ref].region
 
-    fun unionRect(a: Rect, b: Rect): Rect = when {
-        a.right <= a.left || a.bottom <= a.top -> b
-        b.right <= b.left || b.bottom <= b.top -> a
-        else -> Rect(minOf(a.left, b.left), minOf(a.top, b.top), maxOf(a.right, b.right), maxOf(a.bottom, b.bottom))
-    }
+    fun inputUnion(first: Int, second: Int): FilterRect =
+        if (first < 0 || second < 0) surface else opRegions[first].union(opRegions[second])
 
-    fun primitiveRegion(node: SvgNode, base: Rect, style: SvgStyle): Rect {
-        val x = node["x"]
-        val y = node["y"]
-        val width = node["width"]
-        val height = node["height"]
-        if (x == null && y == null && width == null && height == null) return base
-        val fontSize = svgLength(style["font-size"], 16f, 16f)
-        val left = if (x == null) base.left.toDouble() else originX + svgLength(x, relativeWidth, fontSize = fontSize, viewport = viewport) * unitX
-        val top = if (y == null) base.top.toDouble() else originY + svgLength(y, relativeHeight, fontSize = fontSize, viewport = viewport) * unitY
-        val w = if (width == null) (base.right - base.left).toDouble() else svgLength(width, relativeWidth, fontSize = fontSize, viewport = viewport) * unitX
-        val h = if (height == null) (base.bottom - base.top).toDouble() else svgLength(height, relativeHeight, fontSize = fontSize, viewport = viewport) * unitY
-        if (w <= 0.0 || h <= 0.0) return Rect(0, 0, 0, 0)
-        return Rect(
-            floor(left).toInt().coerceIn(0, surfaceWidth),
-            floor(top).toInt().coerceIn(0, surfaceHeight),
-            ceil(left + w).toInt().coerceIn(0, surfaceWidth),
-            ceil(top + h).toInt().coerceIn(0, surfaceHeight),
-        )
+    fun primitiveRegion(node: SvgNode, base: FilterRect, style: SvgStyle): Rect {
+        val region = surface.primitiveRegion(node, base, style, originX, originY, unitX, unitY, relativeWidth, relativeHeight, viewport)
+        opRegions.add(region)
+        return if (region === surface) surfaceRect else region.samples()
     }
 
     var implicitInput = PLATFORM_FILTER_SOURCE_GRAPHIC
@@ -339,14 +328,8 @@ internal fun compilePlatformSvgFilter(
 
         val op: PlatformFilterOp = when (node.name) {
             "feFlood" -> {
-                val region = primitiveRegion(node, surfaceRect, style)
-                val color = colorFor(style, "flood-color") ?: Color.BLACK
-                val alpha = svgOpacityValue(style["flood-opacity"])
-                val argb = Color.argb(
-                    (Color.alpha(color) * alpha).roundToInt().coerceIn(0, 255),
-                    Color.red(color), Color.green(color), Color.blue(color),
-                )
-                PlatformFilterOp.Flood(region, argb, srgb)
+                val region = primitiveRegion(node, surface, style)
+                PlatformFilterOp.Flood(region, svgFlood(style, colorFor))
             }
             "feOffset" -> {
                 val input = resolveInput(node["in"], implicitInput) ?: return null
@@ -373,7 +356,7 @@ internal fun compilePlatformSvgFilter(
                 }
                 // Filter Effects 1 extends edgeMode="duplicate" from the input subregion, whereas
                 // Skia/Android CLAMP tile modes clamp to the output crop rect.
-                if (edge == PlatformFilterEdgeMode.DUPLICATE && inRegion != region) return null
+                if (edge == PlatformFilterEdgeMode.DUPLICATE && inputSamples(input) != region) return null
                 estimatedWork += surfaceArea * 4L
                 PlatformFilterOp.GaussianBlur(input, region, sx, sy, edge, srgb)
             }
@@ -389,12 +372,7 @@ internal fun compilePlatformSvgFilter(
                 if (!dx.isFinite() || !dy.isFinite() || !sx.isFinite() || !sy.isFinite() ||
                     sx > MAX_PLATFORM_BLUR_SIGMA || sy > MAX_PLATFORM_BLUR_SIGMA
                 ) return null
-                val color = colorFor(style, "flood-color") ?: Color.BLACK
-                val alpha = svgOpacityValue(style["flood-opacity"])
-                val argb = Color.argb(
-                    (Color.alpha(color) * alpha).roundToInt().coerceIn(0, 255),
-                    Color.red(color), Color.green(color), Color.blue(color),
-                )
+                val argb = svgFlood(style, colorFor).argb
                 estimatedWork += surfaceArea * 5L
                 PlatformFilterOp.DropShadow(input, region, dx, dy, sx, sy, argb, srgb)
             }
@@ -421,30 +399,31 @@ internal fun compilePlatformSvgFilter(
             "feComponentTransfer" -> {
                 val input = resolveInput(node["in"], implicitInput) ?: return null
                 val region = primitiveRegion(node, inputRegion(input), style)
-                val red = try { svgTransferTable(node, "feFuncR") } catch (_: IllegalArgumentException) { return null }
-                val green = try { svgTransferTable(node, "feFuncG") } catch (_: IllegalArgumentException) { return null }
-                val blue = try { svgTransferTable(node, "feFuncB") } catch (_: IllegalArgumentException) { return null }
-                val alpha = try { svgTransferTable(node, "feFuncA") } catch (_: IllegalArgumentException) { return null }
-                val redFunc = try { svgTransferFuncSpec(node, "feFuncR") } catch (_: IllegalArgumentException) { return null }
-                val greenFunc = try { svgTransferFuncSpec(node, "feFuncG") } catch (_: IllegalArgumentException) { return null }
-                val blueFunc = try { svgTransferFuncSpec(node, "feFuncB") } catch (_: IllegalArgumentException) { return null }
-                val alphaFunc = try { svgTransferFuncSpec(node, "feFuncA") } catch (_: IllegalArgumentException) { return null }
-                PlatformFilterOp.ComponentTransfer(
-                    input, region, red, green, blue, alpha,
-                    redFunc, greenFunc, blueFunc, alphaFunc, srgb,
-                )
+                val transfer = try {
+                    PlatformFilterOp.ComponentTransfer(
+                        input, region,
+                        svgTransferFunction(node, "feFuncR"), svgTransferFunction(node, "feFuncG"),
+                        svgTransferFunction(node, "feFuncB"), svgTransferFunction(node, "feFuncA"), srgb,
+                    )
+                } catch (_: IllegalArgumentException) {
+                    return null
+                }
+                // A previous primitive can produce any fractional value. Rounding it to a source
+                // code can cross a discrete step or a steep continuous segment.
+                if (input >= 0 && !transfer.isIdentity) return null
+                transfer
             }
             "feBlend" -> {
                 val first = resolveInput(node["in"], implicitInput) ?: return null
                 val second = resolveInput(node["in2"], implicitInput) ?: return null
-                val region = primitiveRegion(node, unionRect(inputRegion(first), inputRegion(second)), style)
+                val region = primitiveRegion(node, inputUnion(first, second), style)
                 val mode = svgFilterBlendMode(node["mode"] ?: "normal") ?: return null
                 PlatformFilterOp.Blend(first, second, region, mode, srgb)
             }
             "feComposite" -> {
                 val first = resolveInput(node["in"], implicitInput) ?: return null
                 val second = resolveInput(node["in2"], implicitInput) ?: return null
-                val region = primitiveRegion(node, unionRect(inputRegion(first), inputRegion(second)), style)
+                val region = primitiveRegion(node, inputUnion(first, second), style)
                 val opName = node["operator"] ?: "over"
                 if (opName !in setOf("over", "in", "out", "atop", "xor", "lighter", "arithmetic")) return null
                 val k1 = try { svgFilterNumber(node, "k1").toFloat() } catch (_: IllegalArgumentException) { return null }
@@ -459,8 +438,9 @@ internal fun compilePlatformSvgFilter(
                 val inputs = IntArray(layers.size) { index ->
                     resolveInput(layers[index]["in"], implicitInput) ?: return null
                 }
-                var base = Rect(0, 0, 0, 0)
-                for (input in inputs) base = unionRect(base, inputRegion(input))
+                val base = if (inputs.any { it < 0 }) surface else inputs.fold(FilterRect.EMPTY) { union, input ->
+                    union.union(opRegions[input])
+                }
                 val region = primitiveRegion(node, base, style)
                 estimatedWork += surfaceArea * layers.size.toLong()
                 PlatformFilterOp.Merge(inputs, region, srgb)
@@ -469,20 +449,24 @@ internal fun compilePlatformSvgFilter(
                 val input = resolveInput(node["in"], implicitInput) ?: return null
                 val region = primitiveRegion(node, inputRegion(input), style)
                 val (rx, ry) = try { svgFilterPair(node, "radius", 0.0) } catch (_: IllegalArgumentException) { return null }
-                if (rx < 0.0 || ry < 0.0) return null
-                val dilate = when (node["operator"]) {
-                    null, "erode" -> false
-                    "dilate" -> true
-                    else -> return null
+                if (rx <= 0.0 || ry <= 0.0) {
+                    // An identity primitive still has a result name and an output clip.
+                    PlatformFilterOp.Offset(input, region, 0f, 0f)
+                } else {
+                    val dilate = when (node["operator"]) {
+                        null, "erode" -> false
+                        "dilate" -> true
+                        else -> return null
+                    }
+                    val px = floor(rx * unitX).toInt().coerceAtMost(surfaceWidth)
+                    val py = floor(ry * unitY).toInt().coerceAtMost(surfaceHeight)
+                    if (px > MAX_PLATFORM_BLUR_SIGMA.toInt() || py > MAX_PLATFORM_BLUR_SIGMA.toInt()) return null
+                    estimatedWork += surfaceArea * 4L
+                    PlatformFilterOp.Morphology(input, region, px, py, dilate, srgb)
                 }
-                val px = floor(rx * unitX).toInt().coerceAtMost(surfaceWidth)
-                val py = floor(ry * unitY).toInt().coerceAtMost(surfaceHeight)
-                if (px > MAX_PLATFORM_BLUR_SIGMA.toInt() || py > MAX_PLATFORM_BLUR_SIGMA.toInt()) return null
-                estimatedWork += surfaceArea * 4L
-                PlatformFilterOp.Morphology(input, region, px, py, dilate, srgb)
             }
             "feTurbulence" -> {
-                val region = primitiveRegion(node, surfaceRect, style)
+                val region = primitiveRegion(node, surface, style)
                 val (freqX, freqY) = try { svgFilterPair(node, "baseFrequency", 0.0) } catch (_: IllegalArgumentException) { return null }
                 if (freqX < 0.0 || freqY < 0.0) return null
                 val octaveNum = try { svgFilterNumber(node, "numOctaves", 1.0) } catch (_: IllegalArgumentException) { return null }
@@ -498,7 +482,7 @@ internal fun compilePlatformSvgFilter(
                         val c = if (srgb) 128 else (svgLinearToSrgbChannel(0.5) * 255.0).roundToInt()
                         Color.argb(128, c, c, c)
                     } else 0
-                    PlatformFilterOp.Flood(region, solidArgb, srgb = true)
+                    PlatformFilterOp.Flood(region, SvgFlood(solidArgb, 1.0))
                 } else {
                     val stitch = when (node["stitchTiles"]) {
                         "stitch" -> true
@@ -541,7 +525,7 @@ internal fun compilePlatformSvgFilter(
             "feDisplacementMap" -> {
                 val input = resolveInput(node["in"], implicitInput) ?: return null
                 val map = resolveInput(node["in2"], implicitInput) ?: return null
-                val region = primitiveRegion(node, unionRect(inputRegion(input), inputRegion(map)), style)
+                val region = primitiveRegion(node, inputUnion(input, map), style)
                 val scale = try { svgFilterNumber(node, "scale") } catch (_: IllegalArgumentException) { return null }
                 val xChannel = svgDisplacementChannel(node["xChannelSelector"]) ?: return null
                 val yChannel = svgDisplacementChannel(node["yChannelSelector"]) ?: return null
@@ -549,12 +533,12 @@ internal fun compilePlatformSvgFilter(
                 val sy = (scale * unitY).toFloat()
                 if (!sx.isFinite() || !sy.isFinite()) return null
                 estimatedWork += surfaceArea * 4L
-                PlatformFilterOp.DisplacementMap(input, map, region, sx, sy, xChannel, yChannel, srgb)
+                val flood = ops.getOrNull(map) as? PlatformFilterOp.Flood
+                PlatformFilterOp.DisplacementMap(input, map, region, sx, sy, xChannel, yChannel, srgb, flood)
             }
             "feConvolveMatrix" -> {
                 val input = resolveInput(node["in"], implicitInput) ?: return null
-                val inBounds = inputRegion(input)
-                val region = primitiveRegion(node, inBounds, style)
+                val region = primitiveRegion(node, inputRegion(input), style)
                 val (ox, oy) = try { svgFilterPair(node, "order", 3.0) } catch (_: IllegalArgumentException) { return null }
                 val orderX = ox.toInt()
                 val orderY = oy.toInt()
@@ -594,7 +578,7 @@ internal fun compilePlatformSvgFilter(
                 PlatformFilterOp.ConvolveMatrix(
                     input = input,
                     region = region,
-                    inputBounds = inBounds,
+                    inputBounds = inputSamples(input),
                     orderX = orderX,
                     orderY = orderY,
                     weights = weights,
@@ -610,8 +594,7 @@ internal fun compilePlatformSvgFilter(
             }
             "feDiffuseLighting", "feSpecularLighting" -> {
                 val input = resolveInput(node["in"], implicitInput) ?: return null
-                val inBounds = inputRegion(input)
-                val region = primitiveRegion(node, inBounds, style)
+                val region = primitiveRegion(node, inputRegion(input), style)
                 val light = node.children.firstOrNull {
                     it.name == "feDistantLight" || it.name == "fePointLight" || it.name == "feSpotLight"
                 } ?: return null
@@ -689,7 +672,7 @@ internal fun compilePlatformSvgFilter(
                 PlatformFilterOp.Lighting(
                     input = input,
                     region = region,
-                    inputBounds = inBounds,
+                    inputBounds = inputSamples(input),
                     specular = specular,
                     lightType = lightType,
                     intensity = intensity.toFloat(),
@@ -716,10 +699,12 @@ internal fun compilePlatformSvgFilter(
                 )
             }
             "feTile" -> {
+                // The runtime shader only represents integer subregions. Fractional or clipped
+                // periods, including those inherited through another result, need the CPU grid.
                 val input = resolveInput(node["in"], implicitInput) ?: return null
-                val tileRect = inputRegion(input)
-                if (tileRect.right <= tileRect.left || tileRect.bottom <= tileRect.top) return null
-                val region = primitiveRegion(node, surfaceRect, style)
+                if (inputRegion(input).declared != null) return null
+                val tileRect = inputSamples(input)
+                val region = primitiveRegion(node, surface, style)
                 PlatformFilterOp.Tile(input, tileRect, region)
             }
             // Fall back to CPU reference for feImage (arbitrary external bitmap or SVG fragment reference).
@@ -729,25 +714,13 @@ internal fun compilePlatformSvgFilter(
         if (op.region.right <= op.region.left || op.region.bottom <= op.region.top) return null
         val index = ops.size
         ops.add(op)
-        opRegions.add(op.region)
         implicitInput = index
         node["result"]?.trim()?.takeIf(String::isNotEmpty)?.let { names[it] = index }
         estimatedWork += surfaceArea
     }
 
     if (ops.isEmpty()) return null
-    return PlatformSvgFilterGraph(surfaceWidth, surfaceHeight, ops, ops.lastIndex, estimatedWork)
-}
-
-private fun svgOpacityValue(value: String?): Float =
-    value?.trim()?.toFloatOrNull()?.takeIf(Float::isFinite)?.coerceIn(0f, 1f) ?: 1f
-
-private fun svgDisplacementChannel(value: String?): Int? = when (value) {
-    "R" -> 0
-    "G" -> 1
-    "B" -> 2
-    null, "A" -> 3
-    else -> null
+    return PlatformSvgFilterGraph(surfaceWidth, surfaceHeight, surfaceRect, ops, ops.lastIndex, estimatedWork)
 }
 
 private fun svgFilterBlendMode(mode: String): BlendMode? = when (mode) {

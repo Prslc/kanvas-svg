@@ -51,7 +51,7 @@ internal actual fun recordSvgDisplayList(
     var picture: Picture? = null
     return try {
         val skCanvas = recorder.beginRecording(SkRect.makeWH(recordWidth, recordHeight))
-        val canvas = Canvas(skCanvas, intW, intH, ownsIdentityBase = true)
+        val canvas = Canvas(skCanvas, intW, intH, Canvas.Target.Recording)
         draw(canvas)
         picture = recorder.finishRecordingAsPicture()
         SvgDisplayList(picture, recordWidth, recordHeight)

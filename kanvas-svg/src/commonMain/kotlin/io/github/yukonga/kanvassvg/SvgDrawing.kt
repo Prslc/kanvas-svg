@@ -20,6 +20,7 @@ import kotlin.math.ceil
 import kotlin.math.floor
 import kotlin.math.hypot
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 internal class SvgDocumentMetrics(
     val intrinsicWidth: Float,
@@ -689,13 +690,13 @@ private class SvgRenderer(
     private val aaPaintPool = ArrayList<Paint>(2)
     private val crispPaintPool = ArrayList<Paint>(1)
 
-    private inline fun withScratchPaint(antiAlias: Boolean, block: (Paint) -> Unit) {
+    private inline fun <T> withScratchPaint(antiAlias: Boolean, block: (Paint) -> T): T {
         val pool = if (antiAlias) aaPaintPool else crispPaintPool
         val paint = if (pool.isNotEmpty()) pool.removeAt(pool.lastIndex) else Paint(
             if (antiAlias) Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG else Paint.FILTER_BITMAP_FLAG,
         )
         try {
-            block(paint)
+            return block(paint)
         } finally {
             paint.shader = null
             paint.pathEffect = null
@@ -2642,7 +2643,10 @@ private class SvgRenderer(
             var region = filter?.first()?.region
                 ?: mask?.region ?: return
             if (region.isEmpty) return
-            if (mask == null && drawing.background == null && filter?.singleOrNull()?.node?.isIdentityGaussianFilter() == true) {
+            // A native saveLayer has no readable backdrop for linear-light descendants.
+            if (mask == null && drawing.background == null && !trackColorLayers &&
+                filter?.singleOrNull()?.node?.isIdentityGaussianFilter() == true
+            ) {
                 val canvas = drawing.canvas
                 canvas.saved {
                     canvas.clipRect(region)
@@ -2665,8 +2669,8 @@ private class SvgRenderer(
                     }
                 }
             }
-            if (drawing.canvas.isHardwareAccelerated && !softwareFiltering && mask == null &&
-                drawing.background == null && filter?.size == 1
+            if (drawing.canvas.supportsDirectFilters && !softwareFiltering && mask == null &&
+                drawing.background == null && filter?.size == 1 && filter[0].node?.get("filterRes") == null
             ) {
                 val stage = filter[0]
                 val reference = stage.node
@@ -2694,8 +2698,20 @@ private class SvgRenderer(
                     val primitiveX = if (objectUnits) bounds.width() else 1f
                     val primitiveY = if (objectUnits) bounds.height() else 1f
                     val primitiveZ = if (objectUnits) hypot(bounds.width(), bounds.height()) * 0.70710677f else 1f
-                    val deviceW = ceil(region.width() * scaleX).toInt()
-                    val deviceH = ceil(region.height() * scaleY).toInt()
+                    // Filter Effects §9.4: include every device pixel intersecting the filter
+                    // region. The buffer origin and the primitive coordinates must move together.
+                    val values = FloatArray(9)
+                    val aligned = isAxisAlignedPositiveScale(matrix, values)
+                    val mapped = if (aligned) RectF(region).also(matrix::mapRect) else null
+                    val left = mapped?.let { floor(it.left) } ?: 0f
+                    val top = mapped?.let { floor(it.top) } ?: 0f
+                    val deviceW = if (mapped == null) ceil(region.width() * scaleX).toInt() else (ceil(mapped.right) - left).toInt()
+                    val deviceH = if (mapped == null) ceil(region.height() * scaleY).toInt() else (ceil(mapped.bottom) - top).toInt()
+                    val originX = (if (objectUnits) bounds.left else 0f) * scaleX +
+                        (if (aligned) values[2] - left else -region.left * scaleX)
+                    val originY = (if (objectUnits) bounds.top else 0f) * scaleY +
+                        (if (aligned) values[5] - top else -region.top * scaleY)
+                    mapped?.offset(-left, -top)
                     val compiled = if (scaleX.isFinite() && scaleY.isFinite() && scaleX > 0f && scaleY > 0f &&
                         deviceW > 0 && deviceH > 0
                     ) {
@@ -2705,8 +2721,8 @@ private class SvgRenderer(
                             surfaceHeight = deviceH,
                             unitX = (scaleX * primitiveX).toDouble(),
                             unitY = (scaleY * primitiveY).toDouble(),
-                            originX = (((if (objectUnits) bounds.left else 0f) - region.left) * scaleX).toDouble(),
-                            originY = (((if (objectUnits) bounds.top else 0f) - region.top) * scaleY).toDouble(),
+                            originX = originX.toDouble(),
+                            originY = originY.toDouble(),
                             relativeWidth = if (objectUnits) 1f else drawing.viewport.width,
                             relativeHeight = if (objectUnits) 1f else drawing.viewport.height,
                             surfaceScaleX = scaleX.toDouble(),
@@ -2715,6 +2731,8 @@ private class SvgRenderer(
                             viewport = drawing.viewport,
                             styleOf = ::definition,
                             colorFor = ::styleColor,
+                            sampleClip = mapped?.sampleClip(deviceW, deviceH),
+                            filterBounds = mapped,
                         )
                     } else null
                     compiled != null && tryDrawWithPlatformSvgFilter(
@@ -2746,6 +2764,7 @@ private class SvgRenderer(
             } else {
                 filterSurface(drawing.canvas, region, filter?.first()?.node) ?: return
             }
+            if (filter != null) region = source.region
             var result = source.bitmap
             try {
                 source.canvas.getMatrix(sourceMatrix)
@@ -2768,7 +2787,7 @@ private class SvgRenderer(
                         if (result !== source.bitmap) result.recycle()
                         source.bitmap.recycle()
                         source = next
-                        region = stage.region
+                        region = next.region
                         result = next.bitmap
                     }
                     val reference = stage.node
@@ -2815,22 +2834,24 @@ private class SvgRenderer(
                         },
                         paintFor = { stroke ->
                             val property = if (stroke) "stroke" else "fill"
-                            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
-                            if (configurePaint(paint, style[property], style, "$property-opacity", { bounds }, drawing, 1f)) {
+                            withScratchPaint(antiAlias = true) { paint ->
+                                if (!configurePaint(paint, style[property], style, "$property-opacity", { bounds }, drawing, 1f)) {
+                                    return@withScratchPaint null
+                                }
                                 val input = surface(region, source.bitmap.width, source.bitmap.height)
                                 try {
-                                    val path = Path().apply {
-                                        addRect(region.left, region.top, region.right, region.bottom, Path.Direction.CW)
-                                    }
-                                    input.canvas.drawPath(path, paint)
+                                    paint.style = Paint.Style.FILL
+                                    input.canvas.drawRect(region.left, region.top, region.right, region.bottom, paint)
                                     input.bitmap
                                 } catch (failure: Throwable) {
                                     input.bitmap.recycle()
                                     throw failure
                                 }
-                            } else null
+                            }
                         },
                         softwareFiltering = softwareFiltering,
+                        sampleClip = source.sampleClip,
+                        filterBounds = source.filterBounds,
                     )
                 }
                 if (mask != null) {
@@ -2907,7 +2928,8 @@ private class SvgRenderer(
 
     private fun filterSurface(canvas: Canvas, region: RectF, node: SvgNode?): Surface? {
         if (region.isEmpty) return null
-        val value = node?.get("filterRes") ?: return surface(canvas, region)
+        if (node == null) return surface(canvas, region)
+        val value = node["filterRes"] ?: return filterGrid(canvas, region)
         val resolution = try {
             svgNumbers(value)
         } catch (_: IllegalArgumentException) {
@@ -2918,7 +2940,54 @@ private class SvgRenderer(
         val height = resolution.getOrElse(1) { resolution[0] }.toInt()
         if (width == 0 || height == 0) return null
         val scale = minOf(1.0, rasterSide.toDouble() / maxOf(width, height))
-        return surface(region, (width * scale).roundToInt().coerceAtLeast(1), (height * scale).roundToInt().coerceAtLeast(1))
+        return boundedFilterSurface(region, (width * scale).roundToInt().coerceAtLeast(1), (height * scale).roundToInt().coerceAtLeast(1))
+    }
+
+    private fun boundedFilterSurface(region: RectF, width: Int, height: Int): Surface {
+        val area = width.toLong() * height
+        if (area <= MAX_FILTER_PIXELS) return surface(region, width, height)
+        val scale = sqrt(MAX_FILTER_PIXELS.toDouble() / area)
+        val w = (width * scale).toInt().coerceIn(1, MAX_FILTER_PIXELS.toInt())
+        val h = (height * scale).toInt().coerceIn(1, (MAX_FILTER_PIXELS / w).toInt())
+        return surface(region, w, h)
+    }
+
+    // Filter Effects §9.4: an offscreen may have a fractional filter origin. Allocate its
+    // complete pixel envelope, but apply the hard clip to sample centers at every stage.
+    private fun filterGrid(canvas: Canvas, region: RectF): Surface {
+        val matrix = Matrix().also(canvas::getMatrix)
+        fun fitRegion(): Surface {
+            val (width, height) = surfaceSize(canvas, region)
+            return boundedFilterSurface(region, width, height)
+        }
+        if (!isAxisAlignedPositiveScale(matrix)) return fitRegion()
+        val mapped = RectF(region).also(matrix::mapRect)
+        val left = floor(mapped.left)
+        val top = floor(mapped.top)
+        val right = ceil(mapped.right)
+        val bottom = ceil(mapped.bottom)
+        val width = (right - left).toInt()
+        val height = (bottom - top).toInt()
+        if (width !in 1..rasterSide || height !in 1..rasterSide || width.toLong() * height > MAX_FILTER_PIXELS) return fitRegion()
+        if (left == mapped.left && top == mapped.top && right == mapped.right && bottom == mapped.bottom) {
+            return surface(region, width, height)
+        }
+        val inverse = Matrix()
+        if (!matrix.invert(inverse)) return fitRegion()
+        val grid = RectF(left, top, right, bottom).also(inverse::mapRect)
+        if (grid.isEmpty) return fitRegion()
+        mapped.offset(-left, -top)
+        return surface(grid, width, height, mapped)
+    }
+
+    // The allocated pixel envelope is not the convolution domain or the tile period.
+    private fun RectF.sampleClip(width: Int, height: Int): Rect? {
+        val x0 = ceil(left - .5f).toInt()
+        val y0 = ceil(top - .5f).toInt()
+        val x1 = ceil(right - .5f).toInt()
+        val y1 = ceil(bottom - .5f).toInt()
+        if (x0 == 0 && y0 == 0 && x1 == width && y1 == height) return null
+        return Rect(x0, y0, x1, y1)
     }
 
     private class FilterStage(
@@ -3094,6 +3163,10 @@ private class SvgRenderer(
                             if (objectUnits) viewport.userCoordinates(1f, 1f) else viewport, target = maskBitmap))
                     }
                 }
+                if (lower == null && luminance && !linearMask) {
+                    Canvas(bitmap).drawLuminanceMask(maskBitmap, alpha)
+                    continue
+                }
                 if (lower != null || luminance || alpha < 1f) {
                     val pixels = strip ?: IntArray(width * stripHeight).also { strip = it }
                     var y = 0
@@ -3134,7 +3207,11 @@ private class SvgRenderer(
                 val source = patch.source
                 if (source == null) {
                     val clip = patch.clip
-                    canvas.drawRect(clip.left, clip.top, clip.right, clip.bottom, Paint().apply { color = Color.rgb(255, 255, 255) })
+                    withScratchPaint(antiAlias = false) { paint ->
+                        paint.style = Paint.Style.FILL
+                        paint.color = Color.rgb(255, 255, 255)
+                        canvas.drawRect(clip.left, clip.top, clip.right, clip.bottom, paint)
+                    }
                     continue
                 }
                 val tile = patch.tile ?: continue
@@ -3152,26 +3229,9 @@ private class SvgRenderer(
                     }
                 }
             }
-            if (border.mode == "luminance") {
-                val width = mask.width
-                val height = mask.height
-                val stripHeight = minOf(64, height)
-                val strip = IntArray(width * stripHeight)
-                var y = 0
-                while (y < height) {
-                    val rows = minOf(stripHeight, height - y)
-                    mask.getPixels(strip, 0, width, 0, y, width, rows)
-                    val count = width * rows
-                    for (i in 0 until count) {
-                        val color = strip[i]
-                        val light = maskLuminance(color, linear = false)
-                        strip[i] = (Color.alpha(color) * light).roundToInt() shl 24
-                    }
-                    mask.setPixels(strip, 0, width, 0, y, width, rows)
-                    y += rows
-                }
-            }
-            Canvas(bitmap).drawBitmap(mask, 0f, 0f, intersectPaint)
+            val target = Canvas(bitmap)
+            if (border.mode == "luminance") target.drawLuminanceMask(mask, 1f)
+            else target.drawBitmap(mask, 0f, 0f, intersectPaint)
         } finally {
             mask.recycle()
         }
@@ -3224,7 +3284,12 @@ private class SvgRenderer(
                 preScale(period.width() / cell.bitmap.width, period.height() / cell.bitmap.height)
             })
             val path = Path().apply { addRect(clip.left, clip.top, clip.right, clip.bottom, Path.Direction.CW) }
-            canvas.drawPath(path, Paint(Paint.FILTER_BITMAP_FLAG).apply { this.shader = shader })
+            withScratchPaint(antiAlias = false) { paint ->
+                paint.style = Paint.Style.FILL
+                paint.alpha = 255
+                paint.shader = shader
+                canvas.drawPath(path, paint)
+            }
         } finally {
             cell.bitmap.recycle()
         }
@@ -3625,7 +3690,10 @@ private class SvgRenderer(
     private fun y(node: SvgNode, style: SvgStyle, key: String, viewport: SvgViewport, default: Float = 0f): Float =
         svgLength(style[key] ?: nodeAttr(node, key), viewport.height, default, fontSize(style), viewport)
 
-    private class Surface(val bitmap: Bitmap, val canvas: Canvas, val scaleX: Float, val scaleY: Float)
+    private class Surface(
+        val bitmap: Bitmap, val canvas: Canvas, val scaleX: Float, val scaleY: Float,
+        val region: RectF, val sampleClip: Rect?, val filterBounds: RectF?,
+    )
 
     private data class PatternTileKey(
         val node: SvgNode,
@@ -3659,14 +3727,16 @@ private class SvgRenderer(
         return width to height
     }
 
-    private fun surface(region: RectF, width: Int, height: Int): Surface {
+    private fun surface(region: RectF, width: Int, height: Int, filterBounds: RectF? = null): Surface {
+        val sampleClip = filterBounds?.sampleClip(width, height)
         val bitmap = allocate(width, height)
         val scaleX = width / region.width()
         val scaleY = height / region.height()
         val canvas = Canvas(bitmap)
+        if (sampleClip != null) canvas.clipRect(sampleClip)
         canvas.scale(scaleX, scaleY)
         canvas.translate(-region.left, -region.top)
-        return Surface(bitmap, canvas, scaleX, scaleY)
+        return Surface(bitmap, canvas, scaleX, scaleY, region, sampleClip, filterBounds)
     }
 
     private fun allocate(width: Int, height: Int): Bitmap {
@@ -3858,7 +3928,7 @@ private fun withAlpha(color: Int, alpha: Float): Int = (color and 0x00ffffff) or
 
 private fun fillType(value: String?): Path.FillType = if (value == "evenodd") Path.FillType.EVEN_ODD else Path.FillType.WINDING
 
-private fun maskLuminance(color: Int, linear: Boolean): Float = if (linear) {
+internal fun maskLuminance(color: Int, linear: Boolean): Float = if (linear) {
     (0.2126 * srgbToLinear(Color.red(color)) +
         0.7152 * srgbToLinear(Color.green(color)) +
         0.0722 * srgbToLinear(Color.blue(color))).toFloat()

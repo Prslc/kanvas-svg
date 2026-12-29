@@ -50,8 +50,10 @@ private val linearArithmeticEffect: RuntimeEffect? by lazy { compileSksl(SvgFilt
 private val linearCompositeEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.LINEAR_COMPOSITE) }
 private val linearDropShadowEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.LINEAR_DROP_SHADOW) }
 private val componentTransferLutEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.COMPONENT_TRANSFER_LUT) }
+private val morphologyEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.MORPHOLOGY_1D) }
 private val turbulenceEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.TURBULENCE) }
 private val displacementMapEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.DISPLACEMENT_MAP) }
+private val displacementFloodEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.DISPLACEMENT_FLOOD) }
 private val convolveMatrixEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.CONVOLVE_MATRIX) }
 private val lightingEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.LIGHTING) }
 private val tileEffect: RuntimeEffect? by lazy { compileSksl(SvgFilterShaders.TILE) }
@@ -71,6 +73,7 @@ internal fun verifyAllSkslShadersCompile(): List<String> {
         "COMPONENT_TRANSFER_LUT" to SvgFilterShaders.COMPONENT_TRANSFER_LUT,
         "TURBULENCE" to SvgFilterShaders.TURBULENCE,
         "DISPLACEMENT_MAP" to SvgFilterShaders.DISPLACEMENT_MAP,
+        "DISPLACEMENT_FLOOD" to SvgFilterShaders.DISPLACEMENT_FLOOD,
         "CONVOLVE_MATRIX" to SvgFilterShaders.CONVOLVE_MATRIX,
         "LIGHTING" to SvgFilterShaders.LIGHTING,
         "TILE" to SvgFilterShaders.TILE,
@@ -133,7 +136,7 @@ internal actual fun tryDrawWithPlatformCssFilter(
     budget: SvgFilterBudget,
     drawSource: (Canvas, Matrix?) -> Unit,
 ): Boolean {
-    if (!canvas.isHardwareAccelerated || functions.isEmpty()) return false
+    if (!canvas.supportsDirectFilters || functions.isEmpty()) return false
     val matrix = Matrix().also(canvas::getMatrix)
     val axes = floatArrayOf(1f, 0f, 0f, 1f)
     matrix.mapVectors(axes)
@@ -155,7 +158,7 @@ internal actual fun tryDrawWithPlatformCssFilter(
     if (area > MAX_FILTER_PIXELS) return false
     val owned = ArrayList<Managed>()
     return try {
-        // SkCanvas saveLayer evaluates ImageFilter parameters in local user space on the GPU.
+        // SkCanvas saveLayer evaluates ImageFilter parameters in local user space.
         val filter = buildCssImageFilter(functions, 1f, 1f, crop = null, owned) ?: return false
         budget.charge(area * functions.size.toLong())
         drawOnSkiaLayer(canvas, region, filter, alpha, blend, drawSource)
@@ -176,23 +179,36 @@ internal actual fun tryDrawWithPlatformSvgFilter(
     budget: SvgFilterBudget,
     drawSource: (Canvas, Matrix?) -> Unit,
 ): Boolean {
-    if (!canvas.isHardwareAccelerated || scaleX <= 0f || scaleY <= 0f) return false
-    // Direct GPU saveLayer applies filters in user space without cropping subregions to device-origin rects.
+    // A direct saveLayer uses local coordinates and clips only the final result. Resolve
+    // intermediate device-space clips in the offscreen Skia graph instead.
+    if (!canvas.supportsDirectFilters || scaleX <= 0f || scaleY <= 0f || graph.needsIntermediateCrop) return false
     val fullSurface = Rect(0, 0, graph.width, graph.height)
     if (graph.ops.any { it.region != fullSurface }) return false
+    var originX = region.left
+    var originY = region.top
+    val matrix = Matrix().also(canvas::getMatrix)
+    if (isAxisAlignedPositiveScale(matrix)) {
+        val bounds = RectF(region).apply(matrix::mapRect)
+        val left = floor(bounds.left)
+        val top = floor(bounds.top)
+        if (ceil(bounds.right) - left != graph.width.toFloat() || ceil(bounds.bottom) - top != graph.height.toFloat()) return false
+        // Shader coordinates are local; the graph's first pixel starts at the device grid edge.
+        originX += (left - bounds.left) / scaleX
+        originY += (top - bounds.top) / scaleY
+    }
     val owned = ArrayList<Managed>()
     return try {
         val filter = buildSvgImageFilter(
             graph = graph,
             owned = owned,
             useCropRects = false,
-            coordOffsetX = region.left,
-            coordOffsetY = region.top,
+            coordOffsetX = originX,
+            coordOffsetY = originY,
             coordScaleX = scaleX,
             coordScaleY = scaleY,
         ) ?: return false
         budget.charge(graph.estimatedWork)
-        drawOnSkiaLayer(canvas, region, filter, alpha, blend, drawSource)
+        drawOnSkiaLayer(canvas, region, filter, alpha, blend, drawSource, clipSource = true)
         platformSvgFilterExecutions++
         true
     } finally {
@@ -207,17 +223,20 @@ private fun drawOnSkiaLayer(
     alpha: Float,
     blend: BlendMode?,
     drawSource: (Canvas, Matrix?) -> Unit,
+    clipSource: Boolean = false,
 ) {
     val clipSave = canvas.save()
     try {
-        // Strictly enforce the declared filter region clip (saveLayer bounds alone are advisory in Skia).
-        canvas.clipRect(region)
+        // SVG requires a hard clip on both sides of the filter. A saveLayer bound alone is advisory.
+        if (clipSource) canvas.clipRect(region.left, region.top, region.right, region.bottom) else canvas.clipRect(region)
         SkPaint().use { paint ->
             paint.alpha = (alpha * 255f).roundToInt().coerceIn(0, 255)
             paint.blendMode = blend?.skiaBlendMode() ?: SkBlendMode.SRC_OVER
             paint.imageFilter = filter
             val layerSave = canvas.native.saveLayer(region.native, paint)
             try {
+                // The filter can expand the layer's input bounds beyond the output clip.
+                if (clipSource) canvas.clipRect(region.left, region.top, region.right, region.bottom)
                 drawSource(canvas, null)
             } finally {
                 canvas.native.restoreToCount(layerSave)
@@ -295,6 +314,13 @@ private fun buildCssImageFilter(
     return current
 }
 
+private fun transferTable(func: SvgTransferFunc?): ByteArray? {
+    if (func == null) return null
+    return ByteArray(256) { index ->
+        (func(index / 255.0).coerceIn(0.0, 1.0) * 255.0).roundToInt().toByte()
+    }
+}
+
 private fun buildSvgImageFilter(
     graph: PlatformSvgFilterGraph,
     owned: MutableList<Managed>,
@@ -307,22 +333,28 @@ private fun buildSvgImageFilter(
     val invScaleX = 1f / coordScaleX
     val invScaleY = 1f / coordScaleY
     val fullSurface = Rect(0, 0, graph.width, graph.height)
+    fun cropFor(rect: Rect): IRect? = if (!useCropRects) null else IRect.makeLTRB(rect.left, rect.top, rect.right, rect.bottom)
+
+    // A fractional filter region can leave a row or column of padding in the physical bitmap.
+    // Crop SourceGraphic before a spatial primitive can sample that padding into the image.
+    val source = if (graph.sourceRegion == fullSurface) null else {
+        if (!useCropRects) return null
+        ImageFilter.makeOffset(0f, 0f, null, cropFor(graph.sourceRegion)).also(owned::add)
+    }
     var sourceAlphaFilter: ImageFilter? = null
     val results = arrayOfNulls<ImageFilter>(graph.ops.size)
 
     fun inputFilter(ref: Int): ImageFilter? = when (ref) {
-        PLATFORM_FILTER_SOURCE_GRAPHIC -> null
+        PLATFORM_FILTER_SOURCE_GRAPHIC -> source
         PLATFORM_FILTER_SOURCE_ALPHA -> sourceAlphaFilter ?: run {
             val cf = ColorFilter.makeMatrix(sourceAlphaColorMatrix).also(owned::add)
-            ImageFilter.makeColorFilter(cf, null, null).also(owned::add).also { sourceAlphaFilter = it }
+            ImageFilter.makeColorFilter(cf, source, null).also(owned::add).also { sourceAlphaFilter = it }
         }
         else -> results[ref]
     }
 
-    fun cropFor(rect: Rect): IRect? = if (!useCropRects) null else IRect.makeLTRB(rect.left, rect.top, rect.right, rect.bottom)
-
     fun applyCrop(filter: ImageFilter, rect: Rect): ImageFilter {
-        if (!useCropRects || rect == fullSurface) return filter
+        if (!useCropRects || rect == fullSurface && !graph.needsIntermediateCrop) return filter
         return ImageFilter.makeOffset(0f, 0f, filter, cropFor(rect)).also(owned::add)
     }
 
@@ -337,6 +369,26 @@ private fun buildSvgImageFilter(
         val builder = RuntimeShaderBuilder(effect).also(owned::add)
         val out = ImageFilter.makeRuntimeShader(builder, "src", input).also(owned::add)
         return applyCrop(out, rect)
+    }
+
+    fun linearMorphology(op: PlatformFilterOp.Morphology, index: Int): ImageFilter? {
+        // Skiko's runtime filter cannot declare a sampling halo. Request the entire input
+        // surface, or fall back if a later crop/transform could discard required neighbors.
+        if (!useCropRects || op.region != graph.sourceRegion || op.radiusX > 32 || op.radiusY > 32) return null
+        if (index != graph.outputIndex && (graph.needsIntermediateCrop || graph.ops.any { it.region != fullSurface })) return null
+        val effect = morphologyEffect ?: return null
+        var current = inputFilter(op.input)
+        fun pass(dx: Float, dy: Float, radius: Int) {
+            val builder = RuntimeShaderBuilder(effect).also(owned::add)
+            val bounds = graph.sourceRegion
+            builder.uniform("bounds", bounds.left.toFloat(), bounds.top.toFloat(), bounds.right.toFloat(), bounds.bottom.toFloat())
+            builder.uniform("params", dx, dy, radius.toFloat(), if (op.dilate) 1f else 0f)
+            builder.uniform("linearSpace", 1f)
+            current = ImageFilter.makeRuntimeShader(builder, "src", current).also(owned::add)
+        }
+        if (op.radiusX > 0) pass(1f, 0f, op.radiusX)
+        if (op.radiusY > 0) pass(0f, 1f, op.radiusY)
+        return current?.let { applyCrop(it, op.region) }
     }
 
     fun buildLinearComposite(first: ImageFilter?, second: ImageFilter?, modeIndex: Float, rect: Rect): ImageFilter? {
@@ -427,19 +479,19 @@ private fun buildSvgImageFilter(
                 }
             }
             is PlatformFilterOp.ComponentTransfer -> {
-                if (op.red == null && op.green == null && op.blue == null && op.alpha == null) {
+                if (op.isIdentity) {
                     ImageFilter.makeOffset(0f, 0f, inputFilter(op.input), crop).also(owned::add)
-                } else if (op.srgb) {
-                    val cf = ColorFilter.makeTableARGB(op.alpha, op.red, op.green, op.blue).also(owned::add)
+                } else if (op.srgb && !op.hasDiscrete) {
+                    val cf = ColorFilter.makeTableARGB(
+                        transferTable(op.alphaFunc), transferTable(op.redFunc), transferTable(op.greenFunc), transferTable(op.blueFunc),
+                    ).also(owned::add)
                     ImageFilter.makeColorFilter(cf, inputFilter(op.input), crop).also(owned::add)
                 } else {
                     val effect = componentTransferLutEffect ?: return null
-                    val lutPixels = buildComponentTransferLutPixels(op.redFunc, op.greenFunc, op.blueFunc, op.alphaFunc)
+                    val lutPixels = buildComponentTransferLutPixels(op)
                     val lutShader = makeLutShader(lutPixels, PLATFORM_TRANSFER_LUT_SIZE, 4, owned)
                     val builder = RuntimeShaderBuilder(effect).also(owned::add)
                     builder.child("lut", lutShader)
-                    builder.uniform("linearSpace", 1f)
-                    builder.uniform("lutMax", (PLATFORM_TRANSFER_LUT_SIZE - 1).toFloat())
                     val out = ImageFilter.makeRuntimeShader(builder, "src", inputFilter(op.input)).also(owned::add)
                     applyCrop(out, op.region)
                 }
@@ -515,11 +567,13 @@ private fun buildSvgImageFilter(
                 }
             }
             is PlatformFilterOp.Morphology -> {
-                // Min/max is monotonic across sRGB transfer curves, so sRGB and linearRGB are identical.
                 val rx = op.radiusX * invScaleX
                 val ry = op.radiusY * invScaleY
                 if (rx <= 0f && ry <= 0f) {
                     ImageFilter.makeOffset(0f, 0f, inputFilter(op.input), crop).also(owned::add)
+                } else if (!op.srgb && op.input != PLATFORM_FILTER_SOURCE_ALPHA) {
+                    // Compare premultiplied linear samples without storing dark linear colors in an 8-bit layer.
+                    linearMorphology(op, index) ?: return null
                 } else if (op.dilate) {
                     ImageFilter.makeDilate(rx, ry, inputFilter(op.input), crop).also(owned::add)
                 } else {
@@ -549,21 +603,24 @@ private fun buildSvgImageFilter(
                 ImageFilter.makeShader(shader, dither = false, crop = crop).also(owned::add)
             }
             is PlatformFilterOp.DisplacementMap -> {
-                val effect = displacementMapEffect ?: return null
+                val flood = op.flood
+                val effect = (if (flood == null) displacementMapEffect else displacementFloodEffect) ?: return null
                 val builder = RuntimeShaderBuilder(effect).also(owned::add)
                 builder.uniform("dispScale", op.scaleX * invScaleX, op.scaleY * invScaleY)
-                builder.uniform(
-                    "flags",
-                    op.xChannel.toFloat(),
-                    op.yChannel.toFloat(),
-                    if (op.srgb) 0f else 1f,
-                    0f,
-                )
-                val out = ImageFilter.makeRuntimeShader(
-                    builder,
-                    arrayOf("src", "map"),
-                    arrayOf(inputFilter(op.input), inputFilter(op.map)),
-                ).also(owned::add)
+                val out = if (flood == null) {
+                    builder.uniform("flags", op.xChannel.toFloat(), op.yChannel.toFloat(), if (op.srgb) 0f else 1f, 0f)
+                    ImageFilter.makeRuntimeShader(
+                        builder, arrayOf("src", "map"), arrayOf(inputFilter(op.input), inputFilter(op.map)),
+                    )
+                } else {
+                    val bounds = flood.region
+                    builder.uniform(
+                        "mapBounds", coordOffsetX + bounds.left * invScaleX, coordOffsetY + bounds.top * invScaleY,
+                        coordOffsetX + bounds.right * invScaleX, coordOffsetY + bounds.bottom * invScaleY,
+                    )
+                    builder.uniform("channels", flood.color.channel(op.xChannel, op.srgb).toFloat(), flood.color.channel(op.yChannel, op.srgb).toFloat())
+                    ImageFilter.makeRuntimeShader(builder, "src", inputFilter(op.input))
+                }.also(owned::add)
                 applyCrop(out, op.region)
             }
             is PlatformFilterOp.ConvolveMatrix -> {

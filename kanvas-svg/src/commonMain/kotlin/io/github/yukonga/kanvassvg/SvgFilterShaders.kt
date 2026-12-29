@@ -8,7 +8,7 @@ package io.github.yukonga.kanvassvg
  * Inter-node inputs and outputs are premultiplied sRGB unless otherwise documented.
  */
 internal object SvgFilterShaders {
-    private const val COLOR_SPACE_HELPERS = """
+    const val COLOR_SPACE_HELPERS = """
         float srgbToLinear(float c) {
             if (c <= 0.04045) return c / 12.92;
             if (c >= 1.0) return 1.0;
@@ -148,35 +148,17 @@ internal object SvgFilterShaders {
     const val COMPONENT_TRANSFER_LUT: String = """
         uniform shader src;
         uniform shader lut;
-        uniform float linearSpace;
-        uniform float lutMax;
-        $COLOR_SPACE_HELPERS
         float lookup16(float value, float row) {
-            float pos = clamp(value, 0.0, 1.0) * lutMax;
-            float i0 = floor(pos);
-            float i1 = min(i0 + 1.0, lutMax);
-            float frac = pos - i0;
-            float4 p0 = float4(lut.eval(float2(i0 + 0.5, row + 0.5)));
-            float4 p1 = float4(lut.eval(float2(i1 + 0.5, row + 0.5)));
-            float v0 = (floor(p0.r * 255.0 + 0.5) * 256.0 + floor(p0.g * 255.0 + 0.5)) / 65535.0;
-            float v1 = (floor(p1.r * 255.0 + 0.5) * 256.0 + floor(p1.g * 255.0 + 0.5)) / 65535.0;
-            return v0 + (v1 - v0) * frac;
+            float index = floor(clamp(value, 0.0, 1.0) * 255.0 + 0.5);
+            float4 p = float4(lut.eval(float2(index + 0.5, row + 0.5)));
+            return (floor(p.r * 255.0 + 0.5) * 256.0 + floor(p.g * 255.0 + 0.5)) / 65535.0;
         }
         half4 main(float2 coord) {
             float4 p = float4(src.eval(coord));
-            float a = clamp(p.a, 0.0, 1.0);
-            float3 s = a > 0.0 ? clamp(p.rgb / a, 0.0, 1.0) : float3(0.0);
-            float3 c = linearSpace > 0.5
-                ? float3(srgbToLinear(s.r), srgbToLinear(s.g), srgbToLinear(s.b))
-                : s;
-            float outR = lookup16(c.r, 0.0);
-            float outG = lookup16(c.g, 1.0);
-            float outB = lookup16(c.b, 2.0);
-            float outA = lookup16(a, 3.0);
-            float3 outSrgb = linearSpace > 0.5
-                ? float3(linearToSrgb(outR), linearToSrgb(outG), linearToSrgb(outB))
-                : float3(outR, outG, outB);
-            return half4(outSrgb * outA, outA);
+            float3 s = p.a > 0.0 ? p.rgb / p.a : float3(0.0);
+            float3 rgb = float3(lookup16(s.r, 0.0), lookup16(s.g, 1.0), lookup16(s.b, 2.0));
+            float a = lookup16(p.a, 3.0);
+            return half4(rgb * a, a);
         }
     """
 
@@ -260,6 +242,20 @@ internal object SvgFilterShaders {
                 ? float3(linearToSrgb(c.r), linearToSrgb(c.g), linearToSrgb(c.b))
                 : c.rgb;
             return half4(rgb * c.a, c.a);
+        }
+    """
+
+    // Numeric, non-color-managed in2 values. Outside the flood's clip in2 is transparent black.
+    const val DISPLACEMENT_FLOOD: String = """
+        uniform shader src;
+        uniform float2 dispScale;
+        uniform float2 channels;
+        uniform float4 mapBounds;
+        half4 main(float2 coord) {
+            bool inside = coord.x >= mapBounds.x && coord.y >= mapBounds.y &&
+                          coord.x < mapBounds.z && coord.y < mapBounds.w;
+            float2 field = inside ? channels : float2(0.0);
+            return src.eval(coord + dispScale * (field - float2(0.5)));
         }
     """
 
@@ -483,6 +479,8 @@ internal object SvgFilterShaders {
         uniform shader src;
         uniform float4 bounds; // left, top, right, bottom
         uniform float4 params; // x=stepX, y=stepY, z=radius(int 1..32), w=dilate(0/1)
+        uniform float linearSpace;
+        $COLOR_SPACE_HELPERS
         half4 main(float2 coord) {
             float radius = params.z;
             float dilate = params.w;
@@ -494,9 +492,10 @@ internal object SvgFilterShaders {
                 float4 s = (p.x >= bounds.x && p.x < bounds.z && p.y >= bounds.y && p.y < bounds.w)
                     ? float4(src.eval(p))
                     : float4(0.0);
+                if (linearSpace > 0.5) s = toLinearPremul(s);
                 acc = dilate > 0.5 ? max(acc, s) : min(acc, s);
             }
-            return half4(acc);
+            return linearSpace > 0.5 ? fromLinearPremul(acc) : half4(acc);
         }
     """
 }

@@ -3,6 +3,7 @@ package io.github.yukonga.kanvassvg
 import io.github.yukonga.kanvassvg.graphics.Bitmap
 import io.github.yukonga.kanvassvg.graphics.BlendMode
 import io.github.yukonga.kanvassvg.graphics.Rect
+import io.github.yukonga.kanvassvg.graphics.RectF
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -37,6 +38,8 @@ internal fun svgFilter(
     backgroundFor: (() -> Bitmap?)? = null,
     colorFor: (SvgStyle, String) -> Int? = ::svgStyleColor,
     softwareFiltering: Boolean = false,
+    sampleClip: Rect? = null,
+    filterBounds: RectF? = null,
 ): Bitmap {
     if (!softwareFiltering) {
         val compiled = compilePlatformSvgFilter(
@@ -53,6 +56,8 @@ internal fun svgFilter(
             surfaceScaleY = surfaceScaleY.toDouble(),
             zScale = primitiveZScale.toDouble(),
             viewport = viewport,
+            sampleClip = sampleClip,
+            filterBounds = filterBounds,
             styleOf = styleOf,
             colorFor = colorFor,
         )
@@ -64,7 +69,7 @@ internal fun svgFilter(
         source, unitX.toDouble(), unitY.toDouble(), budget,
         primitiveOriginX.toDouble(), primitiveOriginY.toDouble(), relativeWidth, relativeHeight,
         surfaceScaleX.toDouble(), surfaceScaleY.toDouble(), primitiveZScale.toDouble(), viewport,
-        imageFor, paintFor, backgroundFor, colorFor,
+        imageFor, paintFor, backgroundFor, colorFor, sampleClip, filterBounds,
     ).render(node, styleOf)
 }
 
@@ -135,13 +140,18 @@ private class FilterGraph(
     private val paintFor: ((stroke: Boolean) -> Bitmap?)? = null,
     private val backgroundFor: (() -> Bitmap?)? = null,
     private val colorFor: (SvgStyle, String) -> Int? = ::svgStyleColor,
+    sampleClip: Rect? = null,
+    filterBounds: RectF? = null,
 ) {
-    private val surface = FilterRect(0, 0, source.width, source.height)
+    // §9.4: the allocation includes partially intersecting pixels. The hard clip controls
+    // which samples can be read or written, including in every intermediate primitive.
+    private val storage = FilterRect(0, 0, source.width, source.height)
+    private val surface = storage.clippedSurface(sampleClip, filterBounds)
     private var samples = MAX_FILTER_SAMPLES
     private var sourceGraphic: FilterPlane? = null
 
     private fun checkSurface() {
-        require(surface.width.toLong() * surface.height <= MAX_FILTER_PIXELS) { "SVG filter surface is too large" }
+        require(storage.width.toLong() * storage.height <= MAX_FILTER_PIXELS) { "SVG filter surface is too large" }
         require(unitX.isFinite() && unitY.isFinite() && unitX >= 0 && unitY >= 0)
         require(originX.isFinite() && originY.isFinite())
     }
@@ -180,9 +190,9 @@ private class FilterGraph(
     }
 
     fun render(filter: SvgNode, styleOf: (SvgNode) -> SvgStyle): Bitmap {
-        val steps = compile(filter)
-        if (steps.isEmpty()) return source.createCompatibleBitmap()
         checkSurface()
+        val steps = compile(filter)
+        if (steps.isEmpty() || surface.isEmpty) return source.createCompatibleBitmap()
 
         // Resolve names once, then walk backward to avoid computing unused branches.
         val uses = IntArray(steps.size + FIRST_PRIMITIVE)
@@ -215,7 +225,7 @@ private class FilterGraph(
                     else -> error("Unresolved SVG filter input")
                 }
             }
-            results[result] = apply(step.node, inputs, styleOf(step.node))
+            results[result] = apply(step, inputs, styleOf(step.node))
             for (input in step.inputs) {
                 if (--uses[input] == 0) results[input] = null
             }
@@ -263,17 +273,23 @@ private class FilterGraph(
         return steps
     }
 
-    private fun apply(node: SvgNode, inputs: List<FilterPlane>, style: SvgStyle): FilterPlane {
-        val base = if (inputs.isEmpty() || node.name == "feTile") surface else {
+    private fun apply(step: FilterStep, inputs: List<FilterPlane>, style: SvgStyle): FilterPlane {
+        val node = step.node
+        // A standard input makes the default subregion the filter region, even if another
+        // referenced primitive declared a subregion extending outside that hard clip (§9.4).
+        val base = if (inputs.isEmpty() || node.name == "feTile" || step.inputs.any { it < FIRST_PRIMITIVE }) surface else {
             inputs.fold(FilterRect.EMPTY) { union, input -> union.union(input.extent) }
         }
-        val region = region(node, base, style)
+        val region = surface.primitiveRegion(node, base, style, originX, originY, unitX, unitY, relativeWidth, relativeHeight, viewport)
         if (region.isEmpty) return FilterPlane(region)
         val srgb = style["color-interpolation-filters"].equals("sRGB", ignoreCase = true)
         fun first() = inputs[0].inRegion(region)
         fun second() = inputs[1].inRegion(region)
         return when (node.name) {
-            "feFlood" -> FilterPlane(region, solid = flood(style, srgb), srgb = srgb)
+            "feFlood" -> {
+                val flood = svgFlood(style, colorFor)
+                FilterPlane(region, solid = flood.pixel(srgb), srgb = srgb, flood = flood)
+            }
             "feImage" -> image(node, region)
             "feTurbulence" -> turbulence(node, region, srgb)
             "feGaussianBlur" -> blur(node, inputs[0], srgb, region)
@@ -291,26 +307,6 @@ private class FilterGraph(
             "feDiffuseLighting", "feSpecularLighting" -> lighting(node, inputs[0], region, style, srgb)
             else -> error("Unrecognized SVG filter primitive")
         }
-    }
-
-    private fun region(node: SvgNode, base: FilterRect, style: SvgStyle): FilterRect {
-        val x = node["x"]
-        val y = node["y"]
-        val width = node["width"]
-        val height = node["height"]
-        if (x == null && y == null && width == null && height == null) return base
-        val fontSize = svgLength(style["font-size"], 16f, 16f)
-        val left = if (x == null) base.left.toDouble() else originX + svgLength(x, relativeWidth, fontSize = fontSize, viewport = viewport) * unitX
-        val top = if (y == null) base.top.toDouble() else originY + svgLength(y, relativeHeight, fontSize = fontSize, viewport = viewport) * unitY
-        val w = if (width == null) base.width.toDouble() else svgLength(width, relativeWidth, fontSize = fontSize, viewport = viewport) * unitX
-        val h = if (height == null) base.height.toDouble() else svgLength(height, relativeHeight, fontSize = fontSize, viewport = viewport) * unitY
-        if (w <= 0.0 || h <= 0.0) return FilterRect.EMPTY
-        return FilterRect(
-            floor(left).toInt().coerceIn(0, surface.right),
-            floor(top).toInt().coerceIn(0, surface.bottom),
-            ceil(left + w).toInt().coerceIn(0, surface.right),
-            ceil(top + h).toInt().coerceIn(0, surface.bottom),
-        )
     }
 
     private fun allocate(count: Int): LongArray {
@@ -342,6 +338,10 @@ private class FilterGraph(
         val width = region.width
         val stripHeight = minOf(64, region.height)
         val strip = IntArray(width * stripHeight)
+        // Keep runs of equal pixels in the same packed representation. In particular,
+        // Kotlin/JS need not construct a new 64-bit value for each sample of a solid fill.
+        var color = 0
+        var packed = 0L
         var index = 0
         var y = region.top
         while (y < region.bottom) {
@@ -351,7 +351,13 @@ private class FilterGraph(
             if (alphaOnly) {
                 for (i in 0 until count) data[index++] = (strip[i] ushr 24).toLong() * 257 shl ALPHA
             } else {
-                for (i in 0 until count) data[index++] = fromArgb(strip[i])
+                for (i in 0 until count) {
+                    if (color != strip[i]) {
+                        color = strip[i]
+                        packed = fromArgb(color)
+                    }
+                    data[index++] = packed
+                }
             }
             y += rows
         }
@@ -365,7 +371,9 @@ private class FilterGraph(
     }
 
     private fun bitmap(image: FilterPlane): Bitmap {
-        if (image.sourceGraphic && image.visible == surface) return source
+        if (image.sourceGraphic && image.visible.left == 0 && image.visible.top == 0 &&
+            image.visible.right == storage.right && image.visible.bottom == storage.bottom
+        ) return source
         val input = if (image.isTransparent) image else materialize(image)
         val region = input.visible
         if (!input.isTransparent) budget.charge(region.area.toLong())
@@ -377,6 +385,8 @@ private class FilterGraph(
             val stripHeight = minOf(64, region.height)
             val strip = IntArray(width * stripHeight)
             if (input.data == null) strip.fill(toArgb(input.solid, input.srgb))
+            var previous = 0L
+            var argb = 0
             var y = region.top
             while (y < region.bottom) {
                 val rows = minOf(stripHeight, region.bottom - y)
@@ -384,7 +394,14 @@ private class FilterGraph(
                     var i = 0
                     for (row in 0 until rows) {
                         val py = y + row
-                        for (col in 0 until width) strip[i++] = toArgb(input.pixel(region.left + col, py), input.srgb)
+                        for (col in 0 until width) {
+                            val pixel = input.pixel(region.left + col, py)
+                            if (pixel != previous) {
+                                previous = pixel
+                                argb = toArgb(pixel, input.srgb)
+                            }
+                            strip[i++] = argb
+                        }
                     }
                 }
                 result.setPixels(strip, 0, width, region.left, y, width, rows)
@@ -401,18 +418,12 @@ private class FilterGraph(
         val bitmap = imageFor?.invoke(node, Rect(region.left, region.top, region.right, region.bottom))
             ?: return FilterPlane(region)
         try {
-            require(bitmap.width == surface.width && bitmap.height == surface.height)
+            require(bitmap.width == storage.width && bitmap.height == storage.height)
             if (bitmap === source) return FilterPlane(region, sourceGraphic = true, srgb = true)
             return readBitmap(bitmap, region)
         } finally {
             if (bitmap !== source) bitmap.recycle()
         }
-    }
-
-    private fun flood(style: SvgStyle, srgb: Boolean): Long {
-        val color = colorFor(style, "flood-color") ?: 0xff000000.toInt()
-        val opacity = svgLength(style["flood-opacity"], 1f, 1f).toDouble().coerceIn(0.0, 1.0)
-        return scalePixel(convertColor(fromArgb(color), fromSrgb = true, toSrgb = srgb), opacity)
     }
 
     private fun offset(input: FilterPlane, region: FilterRect, dx: Double, dy: Double): FilterPlane {
@@ -453,11 +464,19 @@ private class FilterGraph(
             } else region
             current = blurAxis(current, horizontalRegion, sx, srgb, horizontal = true, edge)
         }
-        if (sy > 0) current = blurAxis(current, region, sy, srgb, horizontal = false, edge)
+        if (sy > 0) {
+            // Only the horizontal pass owns fresh, unaliased storage. Each vertical column
+            // is fully buffered before writing it back, with the same stride in both passes.
+            val scratch = if (sx > 0 && region.height <= current.extent.height) current.data else null
+            current = blurAxis(current, region, sy, srgb, horizontal = false, edge, scratch)
+        }
         return current
     }
 
-    private fun blurAxis(input: FilterPlane, region: FilterRect, sigma: Double, srgb: Boolean, horizontal: Boolean, edge: Edge): FilterPlane {
+    private fun blurAxis(
+        input: FilterPlane, region: FilterRect, sigma: Double, srgb: Boolean, horizontal: Boolean, edge: Edge,
+        scratch: LongArray? = null,
+    ): FilterPlane {
         val length = if (horizontal) region.width else region.height
         val lines = if (horizontal) region.height else region.width
         val stride = if (horizontal) 1 else region.width
@@ -471,7 +490,7 @@ private class FilterGraph(
             val y = region.top + if (horizontal) line else position
             return input.pixel(extend(x, input.extent.left, input.extent.right), extend(y, input.extent.top, input.extent.bottom), srgb)
         }
-        val data = allocate(region.area)
+        val data = scratch ?: allocate(region.area)
         if (sigma < 2.0) {
             val radius = ceil(3.0 * sigma).toInt()
             val kernel = DoubleArray(radius * 2 + 1) {
@@ -525,7 +544,7 @@ private class FilterGraph(
     }
 
     private fun dropShadow(node: SvgNode, input: FilterPlane, region: FilterRect, style: SvgStyle, srgb: Boolean): FilterPlane {
-        val color = flood(style, srgb)
+        val color = svgFlood(style, colorFor).pixel(srgb)
         if (color == 0L || input.isTransparent) return input.inRegion(region)
         val dx = number(node, "dx", 2.0) * unitX
         val dy = number(node, "dy", 2.0) * unitY
@@ -585,20 +604,28 @@ private class FilterGraph(
     }
 
     private fun componentTransfer(node: SvgNode, input: FilterPlane, srgb: Boolean): FilterPlane {
-        fun function(name: String) = node.children.lastOrNull { it.name == name }?.let(::transferFunction)
-        val red = function("feFuncR")
-        val green = function("feFuncG")
-        val blue = function("feFuncB")
-        val alpha = function("feFuncA")
+        val red = svgTransferFunction(node, "feFuncR")
+        val green = svgTransferFunction(node, "feFuncG")
+        val blue = svgTransferFunction(node, "feFuncB")
+        val alpha = svgTransferFunction(node, "feFuncA")
         if (red == null && green == null && blue == null && alpha == null) return input
         val real = materialize(input)
-        return raster(input.extent, srgb) { x, y ->
-            val pixel = real.pixel(x, y, srgb)
+        fun transfer(pixel: Long): Long {
             val a = normalized(pixel, ALPHA)
             val r = straight(pixel, RED)
             val g = straight(pixel, GREEN)
             val b = straight(pixel, BLUE)
-            premultiply(alpha?.invoke(a) ?: a, red?.invoke(r) ?: r, green?.invoke(g) ?: g, blue?.invoke(b) ?: b)
+            return premultiply(alpha?.invoke(a) ?: a, red?.invoke(r) ?: r, green?.invoke(g) ?: g, blue?.invoke(b) ?: b)
+        }
+        var previous = 0L
+        var converted = transfer(previous)
+        return raster(input.extent, srgb) { x, y ->
+            val pixel = real.pixel(x, y, srgb)
+            if (pixel != previous) {
+                previous = pixel
+                converted = transfer(pixel)
+            }
+            converted
         }
     }
 
@@ -663,7 +690,8 @@ private class FilterGraph(
 
     private fun morphology(node: SvgNode, input: FilterPlane, region: FilterRect, srgb: Boolean): FilterPlane {
         val (rx, ry) = pair(node, "radius", 0.0)
-        if (rx < 0.0 || ry < 0.0 || rx == 0.0 && ry == 0.0) return input.inRegion(region)
+        // Filter Effects 1 §9.17: unlike Gaussian blur, either nonpositive radius disables the kernel.
+        if (rx <= 0.0 || ry <= 0.0) return input.inRegion(region)
         val extent = input.extent.union(region)
         val horizontal = floor(rx * unitX).toInt().coerceAtMost(extent.width)
         val vertical = floor(ry * unitY).toInt().coerceAtMost(extent.height)
@@ -724,27 +752,50 @@ private class FilterGraph(
     private fun displacement(node: SvgNode, input: FilterPlane, map: FilterPlane, region: FilterRect, srgb: Boolean): FilterPlane {
         val scale = number(node, "scale")
         if (scale == 0.0) return input.inRegion(region)
-        val xChannel = channelSelector(node["xChannelSelector"])
-        val yChannel = channelSelector(node["yChannelSelector"])
+        val xChannel = requireNotNull(svgDisplacementChannel(node["xChannelSelector"])) { "Invalid SVG displacement channel" }
+        val yChannel = requireNotNull(svgDisplacementChannel(node["yChannelSelector"])) { "Invalid SVG displacement channel" }
         val sx = scale * unitX
         val sy = scale * unitY
         val source = materialize(input)
-        val field = materialize(map)
         budget.charge(4L * region.area)
+        val flood = map.flood
+        if (flood != null) {
+            val dx = sx * (flood.channel(xChannel, srgb) - 0.5)
+            val dy = sy * (flood.channel(yChannel, srgb) - 0.5)
+            val clip = map.visible
+            return raster(region, source.srgb) { x, y ->
+                if (x in clip.left until clip.right && y in clip.top until clip.bottom) source.sample(x + dx, y + dy)
+                else source.sample(x - sx * 0.5, y - sy * 0.5)
+            }
+        }
+        val field = materialize(map)
+        val xShift = displacementShifts[xChannel]
+        val yShift = displacementShifts[yChannel]
         return raster(region, source.srgb) { x, y ->
             val p = field.pixel(x, y, srgb)
-            source.sample(x + sx * (straight(p, xChannel) - 0.5), y + sy * (straight(p, yChannel) - 0.5))
+            source.sample(x + sx * (straight(p, xShift) - 0.5), y + sy * (straight(p, yShift) - 0.5))
         }
     }
 
     private fun tile(input: FilterPlane, region: FilterRect): FilterPlane {
         val pattern = input.extent
         if (pattern.isEmpty) return FilterPlane(region)
-        if (pattern.intersect(region) == region) return input.inRegion(region)
+        val bounds = pattern.declared
+        if (bounds == null) {
+            if (pattern.intersect(region) == region) return input.inRegion(region)
+            val source = materialize(input)
+            return raster(region, input.srgb) { x, y ->
+                source.pixel(pattern.left + (x - pattern.left).mod(pattern.width),
+                    pattern.top + (y - pattern.top).mod(pattern.height))
+            }
+        }
+        // §9.20 repeats the declared subregion, including transparent portions outside the
+        // filter region. Neither the clipped input nor its integer envelope sets the period.
+        val xs = TileAxis(bounds.left, bounds.width)
+        val ys = TileAxis(bounds.top, bounds.height)
         val source = materialize(input)
-        return raster(region, input.srgb) { x, y ->
-            source.pixel(pattern.left + (x - pattern.left).mod(pattern.width),
-                pattern.top + (y - pattern.top).mod(pattern.height))
+        return raster(region, input.srgb, workPerPixel = xs.taps * ys.taps) { x, y ->
+            ys.sample(y) { row -> xs.sample(x) { column -> source.pixel(column, row) } }
         }
     }
 
@@ -1135,19 +1186,93 @@ private fun radians(angle: Double): Double = angle % 360.0 * PI / 180.0
 
 private fun norm(x: Double, y: Double, z: Double): Double = sqrt(x * x + y * y + z * z)
 
-private data class FilterRect(val left: Int, val top: Int, val right: Int, val bottom: Int) {
+// §9.4 permits a larger integral allocation than the authored subregion. Keep the latter
+// through named results and implicit unions when it cannot be recovered from the samples.
+internal data class PrimitiveBounds(val left: Double, val top: Double, val width: Double, val height: Double)
+
+private class TileAxis(start: Double, private val period: Double) {
+    private val first = ceil(start - 0.5)
+    private val span = ceil(start + period - 0.5) - 1.0 - first
+    private val single = if (span < 0.0) floor(start + period * 0.5).toInt() else first.toInt()
+    val taps = if (span <= 0.0 || period == floor(period)) 1 else 2
+
+    // Interpolate between adjacent sample centers, including across the seam where
+    // the distance from the last center to the next tile's first can differ from one.
+    inline fun sample(index: Int, read: (Int) -> Long): Long {
+        if (span <= 0.0) return read(single)
+        val phase = (index - first).mod(period)
+        val offset = min(floor(phase), span)
+        val a = read((first + offset).toInt())
+        if (phase == offset) return a
+        val seam = offset == span
+        val next = if (seam) first else first + offset + 1.0
+        val weight = if (seam) (phase - offset) / (period - span) else phase - offset
+        return weightedSum(a, 1.0 - weight, read(next.toInt()), weight)
+    }
+}
+
+internal data class FilterRect(
+    val left: Int, val top: Int, val right: Int, val bottom: Int, val declared: PrimitiveBounds? = null,
+) {
+    val x: Double get() = declared?.left ?: left.toDouble()
+    val y: Double get() = declared?.top ?: top.toDouble()
+    val declaredWidth: Double get() = declared?.width ?: width.toDouble()
+    val declaredHeight: Double get() = declared?.height ?: height.toDouble()
     val width: Int get() = right - left
     val height: Int get() = bottom - top
     val area: Int get() = width * height
     val isEmpty: Boolean get() = left >= right || top >= bottom
 
+    fun samples(): Rect = Rect(left, top, right, bottom)
+
+    fun clippedSurface(clip: Rect?, bounds: RectF?): FilterRect {
+        if (clip == null && bounds == null) return this
+        val samples = if (clip == null) this else FilterRect(clip.left, clip.top, clip.right, clip.bottom)
+        if (bounds == null || bounds.left == samples.left.toFloat() && bounds.top == samples.top.toFloat() &&
+            bounds.right == samples.right.toFloat() && bounds.bottom == samples.bottom.toFloat()
+        ) return samples
+        return samples.copy(declared = PrimitiveBounds(
+            bounds.left.toDouble(), bounds.top.toDouble(), bounds.width().toDouble(), bounds.height().toDouble(),
+        ))
+    }
+
+    // Inherit coordinates from the declared subregion, then clip only its sample storage.
+    fun primitiveRegion(
+        node: SvgNode, base: FilterRect, style: SvgStyle, originX: Double, originY: Double, unitX: Double, unitY: Double,
+        relativeWidth: Float, relativeHeight: Float, viewport: SvgViewport?,
+    ): FilterRect {
+        val x = node["x"]
+        val y = node["y"]
+        val width = node["width"]
+        val height = node["height"]
+        if (x == null && y == null && width == null && height == null) return base
+        val fontSize = svgLength(style["font-size"], 16f, 16f)
+        val left = if (x == null) base.x else originX + svgLength(x, relativeWidth, fontSize = fontSize, viewport = viewport) * unitX
+        val top = if (y == null) base.y else originY + svgLength(y, relativeHeight, fontSize = fontSize, viewport = viewport) * unitY
+        val w = if (width == null) base.declaredWidth else svgLength(width, relativeWidth, fontSize = fontSize, viewport = viewport) * unitX
+        val h = if (height == null) base.declaredHeight else svgLength(height, relativeHeight, fontSize = fontSize, viewport = viewport) * unitY
+        if (w <= 0.0 || h <= 0.0) return EMPTY
+        val l = floor(left).toInt().coerceIn(this.left, right)
+        val t = floor(top).toInt().coerceIn(this.top, bottom)
+        val r = ceil(left + w).toInt().coerceIn(this.left, right)
+        val b = ceil(top + h).toInt().coerceIn(this.top, bottom)
+        val exact = left == l.toDouble() && top == t.toDouble() && w == (r - l).toDouble() && h == (b - t).toDouble()
+        return FilterRect(l, t, r, b, if (exact) null else PrimitiveBounds(left, top, w, h))
+    }
+
     fun intersect(other: FilterRect): FilterRect =
         FilterRect(max(left, other.left), max(top, other.top), min(right, other.right), min(bottom, other.bottom))
 
-    fun union(other: FilterRect): FilterRect = when {
-        isEmpty -> other
-        other.isEmpty -> this
-        else -> FilterRect(min(left, other.left), min(top, other.top), max(right, other.right), max(bottom, other.bottom))
+    fun union(other: FilterRect): FilterRect {
+        if (isEmpty && declared == null) return other
+        if (other.isEmpty && other.declared == null) return this
+        val bounds = if (declared == null && other.declared == null) null else {
+            val l = min(x, other.x)
+            val t = min(y, other.y)
+            PrimitiveBounds(l, t, max(x + declaredWidth, other.x + other.declaredWidth) - l,
+                max(y + declaredHeight, other.y + other.declaredHeight) - t)
+        }
+        return FilterRect(min(left, other.left), min(top, other.top), max(right, other.right), max(bottom, other.bottom), bounds)
     }
 
     companion object {
@@ -1166,12 +1291,13 @@ private class FilterPlane(
     val srgb: Boolean = false,
     val sourceGraphic: Boolean = false,
     private val storage: FilterRect = extent,
+    val flood: SvgFlood? = null,
 ) {
     val isTransparent: Boolean get() = !sourceGraphic && (visible.isEmpty || data == null && solid == 0L)
 
     fun inRegion(region: FilterRect): FilterPlane {
         if (region == extent) return this
-        return FilterPlane(region, visible.intersect(region), data, solid, srgb, sourceGraphic, storage)
+        return FilterPlane(region, visible.intersect(region), data, solid, srgb, sourceGraphic, storage, flood)
     }
 
     fun pixel(x: Int, y: Int, asSrgb: Boolean = srgb): Long {
@@ -1275,13 +1401,35 @@ internal fun SvgNode.singleGaussianBlurSupport(boundsWidth: Float, boundsHeight:
 private val identityGaussianInputs = setOf("", "SourceGraphic")
 private val gaussianSupportInputs = setOf("", "SourceGraphic", "SourceAlpha")
 
-private fun channelSelector(value: String?): Int = when (value) {
-    "R" -> RED
-    "G" -> GREEN
-    "B" -> BLUE
-    null, "A" -> ALPHA
-    else -> throw IllegalArgumentException("Invalid SVG displacement channel")
+private val displacementShifts = intArrayOf(RED, GREEN, BLUE, ALPHA)
+
+internal fun svgDisplacementChannel(value: String?): Int? = when (value) {
+    "R" -> 0
+    "G" -> 1
+    "B" -> 2
+    null, "A" -> 3
+    else -> null
 }
+
+// §9.11 reads straight channels. Even a 16-bit premultiplied intermediate can erase
+// the color of a faint flood, so retain the authored color and opacity independently.
+internal class SvgFlood(private val color: Int, opacity: Double) {
+    private val alpha = (color ushr 24) / 255.0 * opacity
+    val argb: Int get() = ((alpha * 255).roundToInt() shl 24) or (color and 0xffffff)
+
+    fun channel(index: Int, srgb: Boolean): Double {
+        if (index == 3 || alpha == 0.0) return alpha
+        val value = (color ushr (16 - 8 * index) and 255) / 255.0
+        return if (srgb) value else svgSrgbToLinearChannel(value)
+    }
+
+    fun pixel(srgb: Boolean): Long = premultiply(alpha, channel(0, srgb), channel(1, srgb), channel(2, srgb))
+}
+
+internal fun svgFlood(style: SvgStyle, colorFor: (SvgStyle, String) -> Int?): SvgFlood = SvgFlood(
+    colorFor(style, "flood-color") ?: 0xff000000.toInt(),
+    svgLength(style["flood-opacity"], 1f, 1f).toDouble().coerceIn(0.0, 1.0),
+)
 
 private fun channel(pixel: Long, shift: Int): Int = (pixel ushr shift).toInt() and CHANNEL_MAX
 private fun normalized(pixel: Long, shift: Int): Double = channel(pixel, shift).toDouble() / CHANNEL_MAX
@@ -1518,16 +1666,22 @@ private fun box(source: LongArray, destination: LongArray, length: Int, size: In
     }
     val round = size / 2
     val count = length - size + 1
-    for (i in 0 until count) {
-        destination[start + i * stride] = packed(((a + round) / size).toInt(), ((r + round) / size).toInt(),
-            ((g + round) / size).toInt(), ((b + round) / size).toInt())
-        if (i + 1 == count) break
-        val incoming = source[i + size]
-        val outgoing = source[i]
-        a += channel(incoming, ALPHA) - channel(outgoing, ALPHA)
-        r += channel(incoming, RED) - channel(outgoing, RED)
-        g += channel(incoming, GREEN) - channel(outgoing, GREEN)
-        b += channel(incoming, BLUE) - channel(outgoing, BLUE)
+    fun average() = packed(((a + round) / size).toInt(), ((r + round) / size).toInt(),
+        ((g + round) / size).toInt(), ((b + round) / size).toInt())
+    var value = average()
+    destination[start] = value
+    for (i in 1 until count) {
+        val incoming = source[i + size - 1]
+        val outgoing = source[i - 1]
+        // Equal endpoints leave the entire window sum unchanged, even across an edge.
+        if (incoming != outgoing) {
+            a += channel(incoming, ALPHA) - channel(outgoing, ALPHA)
+            r += channel(incoming, RED) - channel(outgoing, RED)
+            g += channel(incoming, GREEN) - channel(outgoing, GREEN)
+            b += channel(incoming, BLUE) - channel(outgoing, BLUE)
+            value = average()
+        }
+        destination[start + i * stride] = value
     }
 }
 
@@ -1628,42 +1782,6 @@ internal fun svgColorMatrixValues(node: SvgNode): DoubleArray? = colorCoefficien
 
 internal fun cssAdjustmentMatrixDouble(function: CssFilter.Adjustment): DoubleArray = adjustmentMatrix(function)
 
-internal fun svgTransferTable(node: SvgNode, childName: String): ByteArray? {
-    val func = node.children.lastOrNull { it.name == childName }?.let(::transferFunction) ?: return null
-    return ByteArray(256) { index ->
-        (func(index / 255.0).coerceIn(0.0, 1.0) * 255.0).roundToInt().toByte()
-    }
-}
-
-internal fun svgTransferFuncSpec(node: SvgNode, childName: String): PlatformTransferFunc? {
-    val child = node.children.lastOrNull { it.name == childName } ?: return null
-    return when (child["type"]) {
-        null, "identity" -> null
-        "linear" -> {
-            val slope = number(child, "slope", 1.0)
-            val intercept = number(child, "intercept")
-            if (slope == 1.0 && intercept == 0.0) null
-            else PlatformTransferFunc.Linear(slope.toFloat(), intercept.toFloat())
-        }
-        "gamma" -> {
-            val amplitude = number(child, "amplitude", 1.0)
-            val exponent = number(child, "exponent", 1.0)
-            val offset = number(child, "offset")
-            if (amplitude == 1.0 && exponent == 1.0 && offset == 0.0) null
-            else PlatformTransferFunc.Gamma(amplitude.toFloat(), exponent.toFloat(), offset.toFloat())
-        }
-        "table", "discrete" -> {
-            val values = svgNumbers(child["tableValues"])
-            when {
-                values.isEmpty() -> null
-                values.size == 1 -> PlatformTransferFunc.Linear(0f, values[0])
-                else -> PlatformTransferFunc.Table(values.toFloatArray(), discrete = child["type"] == "discrete")
-            }
-        }
-        else -> throw IllegalArgumentException("Invalid SVG component transfer type")
-    }
-}
-
 internal data class SvgNoiseAxisSpec(val scale: Double, val period: Long, val wrap: Long)
 
 internal fun svgNoiseAxisSpec(frequency: Double, start: Int, size: Int, origin: Double, stitch: Boolean): SvgNoiseAxisSpec {
@@ -1705,31 +1823,42 @@ internal fun svgSrgbToLinearChannel(c: Double): Double =
 internal fun svgLinearToSrgbChannel(c: Double): Double =
     if (c <= 0.0031308) c * 12.92 else 1.055 * c.pow(1.0 / 2.4) - 0.055
 
-private fun transferFunction(node: SvgNode): ((Double) -> Double)? = when (node["type"]) {
+internal fun interface SvgTransferFunc {
+    operator fun invoke(c: Double): Double
+}
+
+internal class DiscreteTransfer(private val values: List<Float>) : SvgTransferFunc {
+    override fun invoke(c: Double): Double = values[(c * values.size).toInt().coerceAtMost(values.lastIndex)].toDouble()
+}
+
+internal fun svgTransferFunction(node: SvgNode, childName: String): SvgTransferFunc? =
+    node.children.lastOrNull { it.name == childName }?.let(::transferFunction)
+
+private fun transferFunction(node: SvgNode): SvgTransferFunc? = when (node["type"]) {
     null, "identity" -> null
     "linear" -> {
         val slope = number(node, "slope", 1.0)
         val intercept = number(node, "intercept")
-        if (slope == 1.0 && intercept == 0.0) null else ({ c: Double -> slope * c + intercept })
+        if (slope == 1.0 && intercept == 0.0) null else SvgTransferFunc { c -> slope * c + intercept }
     }
     "gamma" -> {
         val amplitude = number(node, "amplitude", 1.0)
         val exponent = number(node, "exponent", 1.0)
         val offset = number(node, "offset")
         if (amplitude == 1.0 && exponent == 1.0 && offset == 0.0) null
-        else ({ c: Double -> if (amplitude == 0.0) offset else amplitude * c.pow(exponent) + offset })
+        else SvgTransferFunc { c -> if (amplitude == 0.0) offset else amplitude * c.pow(exponent) + offset }
     }
     "table", "discrete" -> {
         val values = svgNumbers(node["tableValues"])
         when {
             values.isEmpty() -> null
-            values.size == 1 -> ({ _: Double -> values[0].toDouble() })
-            node["type"] == "discrete" -> ({ c: Double -> values[(c * values.size).toInt().coerceAtMost(values.lastIndex)].toDouble() })
-            else -> ({ c: Double ->
+            values.size == 1 -> SvgTransferFunc { values[0].toDouble() }
+            node["type"] == "discrete" -> DiscreteTransfer(values)
+            else -> SvgTransferFunc { c ->
                 val position = c * values.lastIndex
                 val i = position.toInt().coerceAtMost(values.lastIndex - 1)
                 values[i] + (values[i + 1].toDouble() - values[i]) * (position - i)
-            })
+            }
         }
     }
     else -> throw IllegalArgumentException("Invalid SVG component transfer type")

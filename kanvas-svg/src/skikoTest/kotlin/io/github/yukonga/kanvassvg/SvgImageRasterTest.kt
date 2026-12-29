@@ -5868,7 +5868,7 @@ class SvgImageRasterTest {
 
     @Test
     fun negativeAndZeroMorphologyRadiiPreserveFilterInput() = svgRasterTest {
-        for (radius in listOf("0", "-1 2")) {
+        for (radius in listOf("0", "-1 2", "2 -1", "0 2", "2 0")) {
             val pixels = render("""
                 <filter id="offset" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="16">
                     <feMorphology operator="dilate" radius="$radius"/>
@@ -5878,6 +5878,7 @@ class SvgImageRasterTest {
             """).bitmap.toPixelMap()
             assertEquals(0xffff0000.toInt(), pixels[6, 6].toArgb(), radius)
             assertEquals(0, pixels[5, 6].toArgb(), radius)
+            assertEquals(0, pixels[6, 2].toArgb(), radius)
             assertEquals(0, pixels[2, 6].toArgb(), radius)
         }
     }
@@ -5886,7 +5887,7 @@ class SvgImageRasterTest {
     fun dilationSamplesOutsideItsOutputSubregion() = svgRasterTest {
         val pixels = render("""
             <filter id="dilate" filterUnits="userSpaceOnUse" x="0" y="0" width="40" height="16">
-                <feMorphology x="4" width="2" operator="dilate" radius="1 0"/>
+                <feMorphology x="4" width="2" operator="dilate" radius="1"/>
             </filter>
             <rect x="1" y="3" width="3" height="8" fill="red" filter="url(#dilate)"/>
         """).bitmap.toPixelMap()

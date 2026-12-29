@@ -5,9 +5,11 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asComposeImageBitmap
 import androidx.compose.ui.graphics.skiaCanvas
 import org.jetbrains.skia.Bitmap as SkBitmap
+import org.jetbrains.skia.BlendMode as SkBlendMode
 import org.jetbrains.skia.Canvas as SkCanvas
 import org.jetbrains.skia.Codec
 import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorFilter
 import org.jetbrains.skia.ColorSpace
 import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.Data
@@ -121,40 +123,35 @@ internal actual class Bitmap(internal val native: SkBitmap) {
     }
 }
 
-internal actual class Canvas private constructor(
+internal actual fun ComposeCanvas.svgDeviceMatrix(): Matrix = Matrix(skiaCanvas.localToDeviceAsMatrix33)
+
+internal actual class Canvas internal constructor(
     internal val native: SkCanvas,
-    private val ownsBitmap: Boolean,
-    private val ownsIdentityBase: Boolean,
-    private val canvasWidth: Int,
-    private val canvasHeight: Int,
+    actual val width: Int,
+    actual val height: Int,
+    internal val target: Target = Target.Unknown,
 ) {
+    // A caller-supplied Compose canvas can itself wrap a software bitmap or a recorder.
+    internal enum class Target { Raster, Recording, External, Unknown }
+
+    private val ownsIdentityBase = target == Target.Raster || target == Target.Recording
     private val baseMatrix: Matrix33 = if (ownsIdentityBase) Matrix33.IDENTITY else native.localToDeviceAsMatrix33
     private val baseInverse: Matrix33 = if (ownsIdentityBase) Matrix33.IDENTITY else {
         val inverse = Matrix()
         if (Matrix(baseMatrix).invert(inverse)) inverse.native else Matrix33.IDENTITY
     }
 
-    actual constructor(bitmap: Bitmap) : this(bitmap.newCanvas(), true, true, bitmap.width, bitmap.height)
+    actual constructor(bitmap: Bitmap) : this(bitmap.newCanvas(), bitmap.width, bitmap.height, Target.Raster)
 
     actual constructor(composeCanvas: ComposeCanvas, width: Int, height: Int) : this(
-        composeCanvas.skiaCanvas,
-        ownsBitmap = false,
-        ownsIdentityBase = false,
-        canvasWidth = width,
-        canvasHeight = height,
+        composeCanvas.skiaCanvas, width, height, Target.External,
     )
 
-    internal constructor(skCanvas: SkCanvas, width: Int, height: Int, ownsIdentityBase: Boolean = false) : this(
-        skCanvas,
-        ownsBitmap = false,
-        ownsIdentityBase = ownsIdentityBase,
-        canvasWidth = width,
-        canvasHeight = height,
-    )
-
-    actual val width: Int get() = canvasWidth
-    actual val height: Int get() = canvasHeight
-    actual val isHardwareAccelerated: Boolean get() = !ownsBitmap
+    actual val supportsDirectFilters: Boolean get() = when (target) {
+        Target.Recording, Target.External -> true
+        Target.Raster, Target.Unknown -> false
+    }
+    actual val supportsDisplayLists: Boolean get() = target == Target.External || target == Target.Recording
     actual val saveCount: Int get() = native.saveCount
     actual val clipBounds: Rect get() = native.localClipBounds.let {
         Rect(floor(it.left).toInt(), floor(it.top).toInt(), ceil(it.right).toInt(), ceil(it.bottom).toInt())
@@ -211,6 +208,18 @@ internal actual class Canvas private constructor(
         val bounds = SkRect(0f, 0f, bitmap.width.toFloat(), bitmap.height.toFloat())
         Image.makeFromBitmap(bitmap.native).use { image ->
             native.drawImageRect(image, bounds, bounds, paint.sampling, paint.native, strict = true)
+        }
+    }
+
+    actual fun drawLuminanceMask(mask: Bitmap, opacity: Float) {
+        Image.makeFromBitmap(mask.freeze()).use { image ->
+            SkPaint().use { paint ->
+                // Skia's luma filter dots premultiplied RGB, so coverage already includes mask alpha.
+                paint.colorFilter = ColorFilter.luma
+                paint.setAlphaf(opacity)
+                paint.blendMode = SkBlendMode.DST_IN
+                native.drawImage(image, 0f, 0f, paint)
+            }
         }
     }
 

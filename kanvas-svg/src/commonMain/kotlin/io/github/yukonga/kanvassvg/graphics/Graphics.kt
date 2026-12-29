@@ -20,13 +20,18 @@ internal expect class Bitmap {
     }
 }
 
+/** The host transform is a sampling hint, never part of the SVG layout or its link coordinates. */
+internal expect fun ComposeCanvas.svgDeviceMatrix(): Matrix
+
 internal expect class Canvas {
     constructor(bitmap: Bitmap)
     constructor(composeCanvas: ComposeCanvas, width: Int, height: Int)
 
     val width: Int
     val height: Int
-    val isHardwareAccelerated: Boolean
+    /** May apply filters on this canvas without rasterizing the source first. Not a GPU probe. */
+    val supportsDirectFilters: Boolean
+    val supportsDisplayLists: Boolean
     val saveCount: Int
     val clipBounds: Rect
 
@@ -48,6 +53,8 @@ internal expect class Canvas {
     fun drawRect(left: Float, top: Float, right: Float, bottom: Float, paint: Paint)
     fun drawBitmap(bitmap: Bitmap, x: Float, y: Float, paint: Paint)
     fun drawMutableBitmap(bitmap: Bitmap, paint: Paint)
+    /** Consumes a completed sRGB mask, intersecting the destination at (0, 0) with alpha × luminance × opacity. */
+    fun drawLuminanceMask(mask: Bitmap, opacity: Float)
     fun drawBitmap(bitmap: Bitmap, source: Rect?, destination: RectF, paint: Paint)
 }
 
@@ -94,7 +101,7 @@ internal expect class Path() {
     fun measuredLength(): Double
     fun sampleAtDistance(distance: Double, closedLoop: Boolean): PathSample?
     /** Returns true when ([x], [y]) lies in the filled area of this path under its fill type. */
-    fun contains(x: Float, y: Float): Boolean
+    fun contains(x: Float, y: Float, toLayout: Matrix? = null): Boolean
     /** Returns the fill outline of this path stroked with [paint]. */
     fun strokeOutline(paint: Paint): Path
     fun computeStrokeBounds(paint: Paint, bounds: RectF)

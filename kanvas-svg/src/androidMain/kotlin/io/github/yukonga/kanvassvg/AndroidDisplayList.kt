@@ -10,14 +10,17 @@ import io.github.yukonga.kanvassvg.graphics.Canvas
 import kotlin.math.ceil
 
 internal actual class SvgDisplayList(
-    private val node: RenderNode,
+    node: RenderNode,
     actual val width: Float,
     actual val height: Float,
 ) {
-    actual fun isValid(): Boolean = node.hasDisplayList()
+    private var node: RenderNode? = node
+
+    actual fun isValid(): Boolean = node?.hasDisplayList() == true
 
     actual fun replay(composeCanvas: ComposeCanvas, targetWidth: Float, targetHeight: Float): Boolean {
         val target = composeCanvas.nativeCanvas
+        val node = node ?: return false
         if (!target.isHardwareAccelerated || !node.hasDisplayList()) return false
         val save = target.save()
         try {
@@ -33,7 +36,8 @@ internal actual class SvgDisplayList(
     }
 
     actual fun dispose() {
-        node.discardDisplayList()
+        // drawRenderNode records a reference. The parent can still be waiting for its first frame.
+        node = null
     }
 }
 

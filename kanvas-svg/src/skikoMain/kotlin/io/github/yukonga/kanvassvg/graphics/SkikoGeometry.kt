@@ -156,7 +156,7 @@ internal actual class Path(native: SkPath?) {
         }
     }
 
-    actual fun contains(x: Float, y: Float): Boolean = native.contains(x, y)
+    actual fun contains(x: Float, y: Float, toLayout: Matrix?): Boolean = native.contains(x, y)
 
     actual fun strokeOutline(paint: Paint): Path = Path(org.jetbrains.skia.PathUtils.fillPathWithPaint(native, paint.native))
 
