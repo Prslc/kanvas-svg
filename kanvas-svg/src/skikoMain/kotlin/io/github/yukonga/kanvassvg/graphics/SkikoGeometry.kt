@@ -210,6 +210,7 @@ private val Path.Direction.skia: PathDirection get() = when (this) {
 internal actual class Matrix(internal var native: Matrix33) {
     actual constructor() : this(Matrix33.IDENTITY)
     actual constructor(other: Matrix) : this(other.native)
+    actual val isIdentity: Boolean get() = native.mat.contentEquals(Matrix33.IDENTITY.mat)
 
     actual fun setScale(sx: Float, sy: Float) { native = Matrix33.makeScale(sx, sy) }
     actual fun setTranslate(dx: Float, dy: Float) { native = Matrix33.makeTranslate(dx, dy) }

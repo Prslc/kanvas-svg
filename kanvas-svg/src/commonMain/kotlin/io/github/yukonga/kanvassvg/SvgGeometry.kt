@@ -3,6 +3,7 @@ package io.github.yukonga.kanvassvg
 import io.github.yukonga.kanvassvg.graphics.Matrix
 import io.github.yukonga.kanvassvg.graphics.Path
 import io.github.yukonga.kanvassvg.graphics.RectF
+import kotlin.concurrent.Volatile
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.asin
@@ -14,12 +15,34 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.math.tan
 
-internal class SvgGeometry(
+internal open class SvgGeometry(
     val path: Path,
     val markers: List<SvgMarkerVertex>,
     val singleClosedSubpath: Boolean,
     val stroke: SvgStrokePath? = null,
 )
+
+// Only immutable, marker-free paths with a fixed winding rule reach this cache. Store
+// the local box, never an instance's transformed or stroke-expanded reference box.
+internal class SvgCachedStaticShape(parsed: SvgGeometry, val hasCollapsedSubpath: Boolean) :
+    SvgGeometry(parsed.path, emptyList(), parsed.singleClosedSubpath) {
+    val empty = path.isEmpty // Finalize the native path before publication.
+    @Volatile private var tight: RectF? = null
+    @Volatile private var hull: RectF? = null
+
+    fun localBounds(): RectF {
+        val box = tight ?: path.svgBounds().also { tight = it }
+        return RectF(box)
+    }
+
+    // An enclosing control box is sufficient only for rejection. The actual fill
+    // still uses the backend's winding test, and SVG 2 §8.10 uses the tight box.
+    fun mayContain(x: Float, y: Float): Boolean {
+        // A preceding bounds query must not change which edge samples reach the native hit test.
+        val box = hull ?: RectF().also { path.computeBounds(it, false); hull = it }
+        return x >= box.left && x <= box.right && y >= box.top && y <= box.bottom
+    }
+}
 
 internal class SvgMarkerVertex(
     val x: Float, val y: Float, private val incoming: Float, val kind: SvgMarkerKind, private val outgoing: Float = incoming,
@@ -83,26 +106,17 @@ internal fun svgShape(
                 "polygon" -> 1
                 else -> 2
             }
-            val key = SvgStaticPathKey(kind, data, fillType)
-            val cached = pathCache.get(key)
-            if (cached != null) {
-                if (!checkCapsOnly || !cached.hasCollapsedSubpath) {
-                    return SvgGeometry(cached.path, emptyList(), cached.singleClosedSubpath, stroke = null)
-                }
-            } else {
+            val cached = pathCache.get(kind, data, fillType) ?: run {
                 val builder = if (node.name == "path") {
                     parsePath(data, includeMarkers = false, stroke = null)
                 } else {
                     parsePointsBuilder(data, node.name == "polygon", includeMarkers = false, stroke = null)
                 }
                 val parsed = builder.finish()
-                val collapsed = builder.hasCollapsedSubpath
                 parsed.path.fillType = fillType
-                // Finalize internal builder snapshot before publishing to thread-safe cache.
-                parsed.path.isEmpty
-                pathCache.put(key, SvgCachedStaticShape(parsed.path, parsed.singleClosedSubpath, collapsed))
-                if (!checkCapsOnly || !collapsed) return parsed
+                SvgCachedStaticShape(parsed, builder.hasCollapsedSubpath).also { pathCache.put(kind, data, fillType, it) }
             }
+            if (!checkCapsOnly || !cached.hasCollapsedSubpath) return cached
             // Degenerate zero-length subpath with round/square cap: replay with full stroke outline tracking.
             return if (node.name == "path") {
                 parsePath(data, includeMarkers = false, stroke = SvgStrokePath(customJoin = false)).finish()
@@ -144,6 +158,7 @@ internal fun svgShape(
         return if (details != null && details.requiresReplay) parse(SvgStrokePath(customJoin = false)) else geometry
     }
 
+    if (node.name != "line" && node.name != "rect" && node.name != "circle" && node.name != "ellipse") return null
     val fontSize = svgLength(value("font-size"), 16f, 16f)
     fun length(raw: String?, relative: Float) = svgLength(raw, relative, fontSize = fontSize, viewport = viewport).finiteCoordinate()
     fun x(name: String) = length(value(name), viewport.width)

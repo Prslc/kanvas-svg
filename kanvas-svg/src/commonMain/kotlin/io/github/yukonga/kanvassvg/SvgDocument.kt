@@ -137,52 +137,58 @@ private const val PATH_BUCKET_COUNT = 128
 private const val MAX_PATH_BUCKET_DEPTH = 8
 private const val MAX_COMPILED_STYLESHEET_CACHE_ENTRIES = 4
 
-internal data class SvgStaticPathKey(
-    val kind: Byte,
-    val data: String,
-    val fillType: Path.FillType,
-)
-
-internal class SvgCachedStaticShape(
-    val path: Path,
-    val singleClosedSubpath: Boolean,
-    val hasCollapsedSubpath: Boolean,
-)
-
 @OptIn(ExperimentalAtomicApi::class)
 internal class SvgStaticPathCache {
-    // Immutable chains bound both collision work and storage. Inserting a path never copies unrelated entries.
-    private class Entry(val key: SvgStaticPathKey, val shape: SvgCachedStaticShape, val next: Entry?)
+    // Probe by the actual components. A hit needs neither a temporary key nor a new geometry.
+    private class Entry(
+        val kind: Byte, val data: String, val fillType: Path.FillType, val shape: SvgCachedStaticShape, val next: Entry?,
+    ) {
+        fun matches(kind: Byte, data: String, fillType: Path.FillType) =
+            this.kind == kind && this.fillType == fillType && this.data == data
+    }
     private val entries = AtomicReference<AtomicArray<Entry?>?>(null)
 
-    private fun bucket(key: SvgStaticPathKey): Int {
-        val hash = key.hashCode()
+    private fun bucket(kind: Byte, data: String, fillType: Path.FillType): Int {
+        val hash = (kind * 31 + data.hashCode()) * 31 + fillType.ordinal
         return (hash xor (hash ushr 16)) and (PATH_BUCKET_COUNT - 1)
     }
 
-    fun get(key: SvgStaticPathKey): SvgCachedStaticShape? {
-        var entry = entries.load()?.loadAt(bucket(key))
-        while (entry != null) {
-            if (entry.key == key) return entry.shape
-            entry = entry.next
+    fun get(kind: Byte, data: String, fillType: Path.FillType): SvgCachedStaticShape? {
+        val table = entries.load() ?: return null
+        val index = bucket(kind, data, fillType)
+        // Chains only grow. A second bucket can contain this key only if the first filled up.
+        repeat(2) { offset ->
+            var entry = table.loadAt((index + offset) and (PATH_BUCKET_COUNT - 1))
+            var depth = 0
+            while (entry != null) {
+                if (entry.matches(kind, data, fillType)) return entry.shape
+                depth++
+                entry = entry.next
+            }
+            if (depth < MAX_PATH_BUCKET_DEPTH) return null
         }
         return null
     }
 
-    fun put(key: SvgStaticPathKey, value: SvgCachedStaticShape) {
+    fun put(kind: Byte, data: String, fillType: Path.FillType, shape: SvgCachedStaticShape) {
         val table = entries.load() ?: AtomicArray(arrayOfNulls<Entry>(PATH_BUCKET_COUNT)).let {
             entries.compareAndExchange(null, it) ?: it
         }
-        val index = bucket(key)
-        while (true) {
-            val head = table.loadAt(index)
-            var current = head
-            var depth = 0
-            while (current != null) {
-                if (current.key == key || ++depth >= MAX_PATH_BUCKET_DEPTH) return
-                current = current.next
+        val index = bucket(kind, data, fillType)
+        repeat(2) { offset ->
+            val slot = (index + offset) and (PATH_BUCKET_COUNT - 1)
+            while (true) {
+                val head = table.loadAt(slot)
+                var current = head
+                var depth = 0
+                while (current != null) {
+                    if (current.matches(kind, data, fillType)) return
+                    depth++
+                    current = current.next
+                }
+                if (depth == MAX_PATH_BUCKET_DEPTH) break
+                if (table.compareAndSetAt(slot, head, Entry(kind, data, fillType, shape, head))) return
             }
-            if (table.compareAndSetAt(index, head, Entry(key, value, head))) return
         }
     }
 

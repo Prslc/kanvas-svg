@@ -43,6 +43,31 @@ class SvgPerformanceCacheParityTest {
     }
 
     @Test
+    fun sharedGeometryRetainsLocalExtremaStrokeHitsAndInstancePaint() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="84" height="40">
+              <defs><path id="arch" d="M0 20 Q10 -20 20 20 Z"/></defs>
+              <a href="#first"><use id="first" href="#arch" x="4" y="8" color="red" fill="currentColor"/></a>
+              <use id="second" href="#arch" transform="translate(36 8) scale(2 1)" color="blue" fill="currentColor" stroke="lime" stroke-width="6"/>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        repeat(2) {
+            // Within the control hull but outside the fill, then outside the fill box but inside the stroke.
+            assertEquals(null, doc.hitTestResult(6f, 10f).getOrThrow())
+            assertEquals("second", doc.hitTestResult(56f, 30f).getOrThrow()?.elementId)
+            assertEquals(SvgRect(36f, 8f, 40f, 20f), doc.measureElementBounds("second"))
+            assertEquals(SvgRect(4f, 8f, 20f, 20f), doc.measureElementBounds("first"))
+            val image = doc.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow()
+            val pixels = image.bitmap.toPixelMap()
+            assertEquals(Color.Red, pixels[14, 18])
+            assertEquals(Color.Blue, pixels[56, 18])
+            assertEquals(Color.Green, pixels[56, 30])
+            assertEquals("#first", image.hitTest(14f, 18f)?.href)
+            assertEquals("first", doc.hitTest(14f, 18f)?.elementId)
+        }
+    }
+
+    @Test
     fun compiledStyleSheetCacheRespectsDarkModeViewportMediaAndHasSelector() = svgRasterTest {
         val svg = """
             <svg xmlns="http://www.w3.org/2000/svg" width="100%" height="100%" viewBox="0 0 60 30">

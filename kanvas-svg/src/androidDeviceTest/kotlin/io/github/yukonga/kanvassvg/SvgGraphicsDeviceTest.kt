@@ -33,6 +33,31 @@ class SvgGraphicsDeviceTest {
     }
 
     @Test
+    fun cachedFillRejectionStillTestsTheStrokeAndReusesOnlyLocalBounds() {
+        val doc = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="90" height="40">
+              <defs><path id="p" d="M0 20 Q10 -20 20 20 Z"/></defs>
+              <use id="left" href="#p" x="4" y="8" fill="red"/>
+              <use id="right" href="#p" transform="translate(36 8) scale(2 1)" fill="blue" stroke="lime" stroke-width="6"/>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        repeat(2) {
+            assertNull(doc.hitTestResult(6f, 10f).getOrThrow())
+            assertEquals("right", doc.hitTestResult(56f, 30f).getOrThrow()?.elementId)
+            assertEquals(SvgRect(36f, 8f, 40f, 20f), doc.measureElementBounds("right"))
+            assertEquals(SvgRect(4f, 8f, 20f, 20f), doc.measureElementBounds("left"))
+            val pixels = doc.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.asAndroidBitmap()
+            try {
+                assertEquals(Color.RED, pixels.getPixel(14, 18))
+                assertEquals(Color.BLUE, pixels.getPixel(56, 18))
+                assertEquals(Color.GREEN, pixels.getPixel(56, 30))
+            } finally {
+                pixels.recycle()
+            }
+        }
+    }
+
+    @Test
     fun groupMeasurementComposesTransformsBeforeBoundingCurvesAndLines() {
         val doc = parseSvgDocumentResult("""
             <svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">

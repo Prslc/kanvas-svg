@@ -947,10 +947,17 @@ private class SvgRenderer(
         return viewport.copy(rootFontSize = rootStyle.rootFontSize, dpi = renderDpi)
     }
 
+    // A sampled animation on a sibling cannot contribute to this element's CTM.
+    private fun hasTransform(node: SvgNode, style: SvgStyle): Boolean =
+        style.hasTransformProps || node.name == "use" || node["transform"] != null ||
+            !smilSample.isEmpty && (smilSample.supplementalTransform(node) != null ||
+                smilSample.motionMatrix(node) != null || smilSample.attribute(node, "transform") != null)
+
     private fun elementMatrix(
         node: SvgNode, style: SvgStyle, parent: Matrix, viewport: SvgViewport,
         shape: SvgGeometry?, text: List<SvgTextRun>?, elementViewport: RectF?,
     ): Matrix {
+        if (!hasTransform(node, style)) return parent
         val transform = style["transform"] ?: nodeAttr(node, "transform")
         if (transform != null && isSvgTransformReference(transform)) {
             val root = constrainedRootMatrix ?: run {
@@ -985,7 +992,7 @@ private class SvgRenderer(
             val shape = geometry(node, style, viewport)
             val text = if (node.name in textBlocks) text(node, style, viewport) else null
             val nodeMatrix = elementMatrix(node, style, matrix, viewport, shape, text, elementViewport)
-            val clipValue = style["clip-path"]
+            val clipValue = if (style.hasEffectsOrClip) style["clip-path"] else null
             if (clipValue != null && clipValue != "none") {
                 val server = paintServer(clipValue, style, "clip-path")?.takeIf { it.name == "clipPath" }
                 val clip = resolveClip(clipValue, server, style, viewport) { stroked ->
@@ -1035,7 +1042,7 @@ private class SvgRenderer(
                 else -> null
             }
             if (childHit != null) return@visit childHit
-            val events = style["pointer-events"]?.lowercase() ?: "visiblepainted"
+            val events = style.pointerEvents()
             if (text != null) {
                 val point = localPoint(nodeMatrix, x, y) ?: return@visit null
                 val owner = textHitOwner(text, point[0], point[1]) ?: return@visit null
@@ -1142,12 +1149,14 @@ private class SvgRenderer(
         if ((pointerEvents == "auto" || pointerEvents.startsWith("visible")) && !style["visibility"].equals("visible", true)) return false
         if (node.name == "image") return imageRect(node, style, viewport)?.covers(px, py) == true
         if (node.name == "foreignObject") return elementViewport?.covers(px, py) == true
-        if (shape == null || shape.path.isEmpty && shape.stroke == null) return false
+        if (shape == null || shape.isEmpty && shape.stroke == null) return false
         val painted = pointerEvents in paintedPointerEvents
         val testFill = pointerEvents != "stroke" && pointerEvents != "visiblestroke" && (!painted || !style["fill"].equals("none", true))
-        if (testFill) {
-            val rule = fillType(style["fill-rule"])
-            if (shape.path.fillType != rule) shape.path.fillType = rule
+        if (testFill && (shape !is SvgCachedStaticShape || shape.mayContain(px, py))) {
+            if (shape !is SvgCachedStaticShape) {
+                val rule = fillType(style["fill-rule"])
+                if (shape.path.fillType != rule) shape.path.fillType = rule
+            }
             if (shape.path.contains(px, py, matrix)) return true
         }
         if (pointerEvents == "fill" || pointerEvents == "visiblefill" || painted && style["stroke"].equals("none", true)) return false
@@ -1167,7 +1176,7 @@ private class SvgRenderer(
                 shape.path.transform(matrix, transformed)
                 transformed.strokeOutline(paint).contains(x, y)
             } else {
-                val bounds = expandStrokeBounds(shape.path.svgBounds(), style, viewport, includeUnpainted = true)
+                val bounds = expandStrokeBounds(shape.boundsIn(null), style, viewport, includeUnpainted = true)
                 (bounds == null || bounds.covers(px, py)) && shape.path.strokeOutline(paint).contains(px, py, matrix)
             }
         }
@@ -1273,16 +1282,31 @@ private class SvgRenderer(
     private fun stylesFor(node: SvgNode): SvgStyles = importedStyles?.get(node) ?: styles
     private fun definition(node: SvgNode): SvgStyle = stylesFor(node).resolve(node)
 
+    private var plainInk: String? = null
+    private var plainColor = 0
+    private var plainDarkMode = false
+
     private fun styleColor(
         style: SvgStyle, property: String, value: String? = style[property], currentStyle: SvgStyle = style,
     ): Int? {
         val ink = value?.trim() ?: return null
-        val currentColor = if (property != "color" && ink.contains("currentColor", ignoreCase = true)) {
+        if (ink == plainInk && style.darkMode == plainDarkMode) return plainColor
+        val contextual = ink.contains("currentColor", ignoreCase = true)
+        val currentColor = if (property != "color" && contextual) {
             styleColor(currentStyle, "color") ?: Color.BLACK
         } else Color.BLACK
         val fallback = svgColor(ink, currentColor, darkMode = style.darkMode) ?: return null
         val suffix = svgIccSuffixStart(ink)
-        if (suffix < 0) return fallback
+        if (suffix < 0) {
+            // Inherited colors recur across a run. Contextual values and ICC profiles
+            // depend on more than their spelling and the current color scheme.
+            if (!contextual) {
+                plainInk = ink
+                plainColor = fallback
+                plainDarkMode = style.darkMode
+            }
+            return fallback
+        }
         val alternate = SvgIccColor.parse(ink, suffix) ?: return fallback
         val color = when (val profile = namedIccProfile(alternate.name, style.referenceOrigin(property)?.document)) {
             SvgSourceProfile.Srgb -> alternate.srgb()
@@ -1492,8 +1516,7 @@ private class SvgRenderer(
             val markers = style.hasMarkers
             val shape = geometry(node, style, drawing.viewport, markers)
             val text = if (node.name in textBlocks) text(node, style, drawing.viewport) else null
-            val hasAnyTransform = style.hasTransformProps || node["transform"] != null ||
-                !smilSample.isEmpty || node.name == "use"
+            val hasAnyTransform = hasTransform(node, style)
             val transformRef = if (hasAnyTransform) {
                 (style["transform"] ?: nodeAttr(node, "transform"))?.takeIf(::isSvgTransformReference)
             } else null
@@ -1512,6 +1535,12 @@ private class SvgRenderer(
                     canvas.concat(nodeMatrix)
                 }
                 val hasEffectsOrClip = style.hasEffectsOrClip
+                if (shape != null && !hasEffectsOrClip && alpha == 1f && blend == null && !isolate) {
+                    // No group operation is needed. Keep the ordinary paint order,
+                    // marker context and linear-light paint compositing in drawContent.
+                    drawContent(node, style, drawing, shape, text, elementViewport)
+                    return@visit
+                }
                 val clipValue = if (hasEffectsOrClip) style["clip-path"] else null
                 val clip = if (clipValue != null && clipValue != "none") {
                     paintServer(clipValue, style, "clip-path")?.takeIf { it.name == "clipPath" }
@@ -1817,12 +1846,12 @@ private class SvgRenderer(
     private fun recordLinkRegion(node: SvgNode, style: SvgStyle, drawing: SvgDrawing, visible: Boolean) {
         if (!drawing.collectLinks || !hasRootRasterInverse) return
         val href = nodeAttr(node, "href")?.takeIf(String::isNotEmpty) ?: return
-        val pointerEvents = style["pointer-events"]?.lowercase() ?: "visiblepainted"
+        val pointerEvents = style.pointerEvents()
         if (pointerEvents == "none") return
         val requiresVisible = pointerEvents == "auto" || pointerEvents.startsWith("visible")
         if (requiresVisible && !visible) return
         val toLayout = drawing.toRoot().apply { postConcat(rootRasterInverse) }
-        val bounds = localBounds(node, style, drawing.viewport, toSpace = toLayout, clipText = true) ?: return
+        val bounds = localBounds(node, style, drawing.viewport, toSpace = toLayout.takeUnless { it.isIdentity }, clipText = true) ?: return
         addLinkBounds(node, href, bounds)
     }
 
@@ -1965,9 +1994,11 @@ private class SvgRenderer(
             }
         })
 
-    private fun passesFontConditions(node: SvgNode): Boolean = if (node["requiredFonts"] == null) {
-        node.passesRenderingConditions(fonts)
-    } else stylesFor(node).passesFontConditions(node, ::textFontTarget)
+    private fun passesFontConditions(node: SvgNode): Boolean = when {
+        !node.hasConditions -> true
+        node["requiredFonts"] == null -> node.passesRenderingConditions(fonts)
+        else -> stylesFor(node).passesFontConditions(node, ::textFontTarget)
+    }
 
     private fun loadWebFont(source: SvgFontSource, stylesheetUri: String?, weight: Int, italic: Boolean): SvgResolvedFont? {
         val origin = source.origin
@@ -2066,10 +2097,10 @@ private class SvgRenderer(
             }
         }
         if (shape != null) {
-            if (shape.path.isEmpty) return noBounds
+            if (shape.isEmpty) return noBounds
             if (strokeBox) return strokeReferenceBounds(shape, style, viewport, budget, toSpace)
             if (painted && markerProperties.any { paintServer(style[it], style, it)?.name == "marker" }) return null
-            val bounds = shape.path.boundsIn(toSpace)
+            val bounds = shape.boundsIn(toSpace)
             return if (painted) expandStrokeBounds(bounds, style, viewport) else bounds
         }
         if (text != null) {
@@ -2136,13 +2167,14 @@ private class SvgRenderer(
         return visit<RectF?>(node, linked, noBounds) {
             val style = stylesFor(node).resolve(node, inherited, useRoot)
             if (style["display"] == "none") return@visit noBounds
+            val transformed = hasTransform(node, style)
             // Its position in parent space depends on the live transform, which may be singular.
-            if (isSvgTransformReference(style["transform"] ?: nodeAttr(node, "transform"))) return@visit null
+            if (transformed && isSvgTransformReference(style["transform"] ?: nodeAttr(node, "transform"))) return@visit null
             val shape = geometry(node, style, viewport)
             val text = if (node.name in textBlocks) text(node, style, viewport) else null
-            val local = drawingTransform(node, style, viewport) { stroked ->
+            val local = if (transformed) drawingTransform(node, style, viewport) { stroked ->
                 transformBox(node, style, viewport, shape, text, override, stroked)
-            }
+            } else null
             if (!painted) {
                 return@visit localBounds(node, style, viewport, shape, text, override,
                     strokeBox = strokeBox, toSpace = toSpace.composeLocal(local), clipText = clipText)
@@ -2369,8 +2401,10 @@ private class SvgRenderer(
         boundsProvider: (() -> RectF)? = null,
     ) {
         // SVG 2 §11.9: fill-rule does not apply to text.
-        val desiredFill = if (textRun == null) fillType(style["fill-rule"]) else Path.FillType.WINDING
-        if (path.fillType != desiredFill) path.fillType = desiredFill
+        if (shape !is SvgCachedStaticShape) {
+            val desiredFill = if (textRun == null) fillType(style["fill-rule"]) else Path.FillType.WINDING
+            if (path.fillType != desiredFill) path.fillType = desiredFill
+        }
         val canvas = drawing.canvas
         val rendering = when {
             shape != null -> style["shape-rendering"]
@@ -2380,7 +2414,8 @@ private class SvgRenderer(
         val antiAlias = rendering != "crispedges" && rendering != "optimizespeed"
         val linear = drawing.target != null && style.isLinearColorInterpolation
         var cachedBounds: RectF? = initialBounds
-        fun lazyBounds(): RectF = cachedBounds ?: (boundsProvider?.invoke() ?: path.svgBounds()).also { cachedBounds = it }
+        fun lazyBounds(): RectF = cachedBounds ?: (boundsProvider?.invoke() ?: shape?.boundsIn(null) ?: path.svgBounds())
+            .also { cachedBounds = it }
 
         withScratchPaint(antiAlias) { paint ->
             fun fill() {
@@ -2393,7 +2428,8 @@ private class SvgRenderer(
                     } else null
                     paintInto(drawing, linear, region) { target ->
                         if (textRun == null) {
-                            if (!path.isEmpty) target.canvas.drawPath(path, paint)
+                            if (shape?.isEmpty ?: path.isEmpty) return@paintInto
+                            target.canvas.drawPath(path, paint)
                         } else textRun.drawFill(target.canvas, paint) { alpha, ink -> saveOpacityLayer(target.canvas, alpha, ink) }
                     }
                 }
@@ -2455,9 +2491,12 @@ private class SvgRenderer(
                 paint.pathEffect = null
             }
             val paintOrder = style["paint-order"]
-            val phases = if (paintOrder == null || paintOrder == "normal") SvgPaintPhase.entries
-            else svgPaintOrder(paintOrder) ?: SvgPaintPhase.entries
-            for (phase in phases) {
+            val phases = if (paintOrder == null || paintOrder == "normal") null else svgPaintOrder(paintOrder)
+            if (phases == null) {
+                fill()
+                stroke()
+                if (shape != null && style.hasMarkers) drawMarkers(drawing, shape, style)
+            } else for (phase in phases) {
                 when (phase) {
                     SvgPaintPhase.Fill -> fill()
                     SvgPaintPhase.Stroke -> stroke()
@@ -2499,7 +2538,7 @@ private class SvgRenderer(
             context = source.parent
         }
         val owner = source?.style ?: style
-        val property = contextProperty ?: alphaProperty.removeSuffix("-opacity")
+        val property = contextProperty ?: if (alphaProperty == "fill-opacity") "fill" else "stroke"
         val url = svgPaintUrl(ink)
         val server = url?.let {
             resolvePaintReference(it.href, owner, property)?.takeUnless { node -> node.inTextSubtree }
@@ -2538,8 +2577,9 @@ private class SvgRenderer(
             }
             else -> styleColor(owner, property, url?.fallback ?: ink, currentStyle = style) ?: return false
         }
-        paint.color = withAlpha(color, alpha)
-        return paint.alpha > 0
+        val argb = withAlpha(color, alpha)
+        paint.color = argb
+        return Color.alpha(argb) > 0
     }
 
     private fun pattern(
@@ -4233,11 +4273,15 @@ private fun Matrix?.composeLocal(local: Matrix?): Matrix? = when {
     else -> Matrix(this).apply { preConcat(local) }
 }
 
-private fun Path.boundsIn(toSpace: Matrix?): RectF {
-    if (toSpace == null) return svgBounds()
+private val SvgGeometry.isEmpty: Boolean get() = if (this is SvgCachedStaticShape) empty else path.isEmpty
+
+private fun SvgGeometry.boundsIn(toSpace: Matrix?): RectF = path.boundsIn(toSpace, this as? SvgCachedStaticShape)
+
+private fun Path.boundsIn(toSpace: Matrix?, cached: SvgCachedStaticShape? = null): RectF {
+    if (toSpace == null) return cached?.localBounds() ?: svgBounds()
     val m = FloatArray(9).also(toSpace::getValues)
     if (m[6] == 0f && m[7] == 0f && (m[1] == 0f && m[3] == 0f || m[0] == 0f && m[4] == 0f)) {
-        return svgBounds().also(toSpace::mapRect)
+        return (cached?.localBounds() ?: svgBounds()).also(toSpace::mapRect)
     }
     val mapped = Path()
     transform(toSpace, mapped)
@@ -4248,7 +4292,7 @@ private fun strokeReferenceBounds(
     shape: SvgGeometry, style: SvgStyle, viewport: SvgViewport, budget: SvgBudget, toSpace: Matrix? = null,
 ): RectF {
     val path = shape.path
-    val bounds = path.boundsIn(toSpace)
+    val bounds = shape.boundsIn(toSpace)
     val width = strokeWidth(style, viewport)
     if (width <= 0f || style["stroke"] == "none") return bounds
     val paint = Paint()
@@ -4305,7 +4349,15 @@ private fun Path.svgBounds(result: RectF) = computeBounds(result, true)
 
 
 private fun fontSize(style: SvgStyle): Float = svgLength(style["font-size"], 16f, 16f)
-private fun opacity(value: String?): Float = svgLength(value, 1f, 1f).coerceIn(0f, 1f)
+private fun SvgStyle.pointerEvents(): String = when (val value = this["pointer-events"]) {
+    null, "visiblePainted" -> "visiblepainted"
+    else -> value.lowercase()
+}
+private fun opacity(value: String?): Float = when (value) {
+    null, "1" -> 1f
+    "0" -> 0f
+    else -> svgLength(value, 1f, 1f).coerceIn(0f, 1f)
+}
 private fun withAlpha(color: Int, alpha: Float): Int = (color and 0x00ffffff) or ((Color.alpha(color) * alpha).roundToInt() shl 24)
 
 private fun fillType(value: String?): Path.FillType = if (value == "evenodd") Path.FillType.EVEN_ODD else Path.FillType.WINDING

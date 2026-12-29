@@ -310,16 +310,19 @@ internal actual class Paint private constructor(internal val native: AndroidPain
         set(value) { native.strokeMiter = value }
     actual var shader: Shader? = native.shader?.let(::Shader)
         set(value) {
+            if (field === value) return
             field = value
             native.shader = value?.native
         }
     actual var pathEffect: PathEffect? = native.pathEffect?.let(::PathEffect)
         set(value) {
+            if (field === value) return
             field = value
             native.pathEffect = value?.native
         }
     actual var blendMode: BlendMode? = null
         set(value) {
+            if (field == value) return
             field = value
             native.blendMode = value?.android
         }
@@ -525,6 +528,7 @@ internal actual class Path(internal val native: AndroidPath) {
 internal actual class Matrix(internal val native: AndroidMatrix) {
     actual constructor() : this(AndroidMatrix())
     actual constructor(other: Matrix) : this(AndroidMatrix(other.native))
+    actual val isIdentity: Boolean get() = native.isIdentity
 
     actual fun setScale(sx: Float, sy: Float) = native.setScale(sx, sy)
     actual fun setTranslate(dx: Float, dy: Float) = native.setTranslate(dx, dy)

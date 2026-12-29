@@ -122,6 +122,7 @@ internal class PathSample(
 
 internal expect class Matrix() {
     constructor(other: Matrix)
+    val isIdentity: Boolean
 
     fun setScale(sx: Float, sy: Float)
     fun setTranslate(dx: Float, dy: Float)
