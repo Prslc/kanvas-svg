@@ -376,7 +376,8 @@ internal class SvgStyles(
     private var mutableFirstLetterRules: ArrayList<StyleRule>? = null
     private var mutableRollbackProperties: HashSet<String>? = null
     private val variableBudget = CssVariableBudget()
-    private var selectorWork = SVG_MAX_WORK * 256
+    internal var selectorWork = SVG_MAX_WORK * 256
+        private set
     internal var hasMediaQueries: Boolean = false
         private set
     internal var hasViewportMediaQueries: Boolean = false

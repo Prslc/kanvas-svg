@@ -3,6 +3,7 @@ package io.github.yukonga.kanvassvg
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 
 class SvgCssCascadeTest {
     @Test
@@ -18,6 +19,27 @@ class SvgCssCascadeTest {
             var remaining = 2
             node.inlineDeclarations { remaining -= it; require(remaining >= 0) }
         }
+    }
+
+    @Test
+    fun resolvingInlineStyleChargesOverwrittenDeclarationsOnEverySample() {
+        val node = SvgNode("rect", mapOf("style" to "fill:red;fill:blue;stroke:black"), emptyList())
+        repeat(2) { assertInlineStyleWork(SvgStyles(node), node) }
+    }
+
+    @Test
+    fun resolvingInlineStyleChargesDeclarationsCachedByTheNodeIndex() {
+        val node = SvgNode("rect", mapOf("style" to "fill:red;fill:blue;color-interpolation:sRGB"), emptyList())
+        val styles = SvgStyles(node)
+        assertNotNull(node.cachedInlineDeclarations)
+        assertInlineStyleWork(styles, node)
+        assertInlineStyleWork(SvgStyles(node), node)
+    }
+
+    private fun assertInlineStyleWork(styles: SvgStyles, node: SvgNode) {
+        val before = styles.selectorWork
+        assertEquals("blue", styles.resolve(node)["fill"])
+        assertEquals(5, before - styles.selectorWork)
     }
 
     @Test
