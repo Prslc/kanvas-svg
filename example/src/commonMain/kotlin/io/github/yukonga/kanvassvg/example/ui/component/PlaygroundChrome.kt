@@ -55,7 +55,6 @@ import top.yukonga.miuix.kmp.basic.Text
 import top.yukonga.miuix.kmp.blur.LayerBackdrop
 import top.yukonga.miuix.kmp.glass.GlassIconButton
 import top.yukonga.miuix.kmp.glass.GlassTopAppBar
-import top.yukonga.miuix.kmp.glass.GlassTopAppBarDefaults
 import top.yukonga.miuix.kmp.squircle.squircleBackground
 import top.yukonga.miuix.kmp.theme.MiuixTheme
 import top.yukonga.miuix.kmp.utils.overScrollVertical as miuixOverScrollVertical
@@ -211,26 +210,15 @@ internal fun AdaptivePlaygroundTopBar(
     val startInset = LocalTopBarStartInset.current
     val titleAlpha = LocalTopAppBarTitleAlpha.current
     val centerObstructionStart = LocalTopAppBarCenterObstructionStart.current()
-    val surfaceColor = MiuixTheme.colorScheme.surface
-    val bandBrush = remember(surfaceColor) { GlassTopAppBarDefaults.bandBrush(surfaceColor) }
-    val isScrolled by remember(scrollBehavior) {
-        derivedStateOf {
-            val state = scrollBehavior.state
-            state.contentOffset < -1f || state.overscrollOffset < -1f
-        }
-    }
 
     GlassTopAppBar(
         title = title,
         subtitle = subtitle,
-        isContentScrolled = isScrolled,
         contentModifier = Modifier.startInsetOffset(startInset),
         expandable = !LocalIsWideScreen.current,
         progressiveBlur = backdrop != null,
         backdrop = backdrop,
         scrollBehavior = scrollBehavior,
-        bandBrush = bandBrush,
-        bandOverhang = GlassTopAppBarDefaults.BandOverhang,
         titleAlpha = titleAlpha,
         centerObstructionStart = centerObstructionStart,
         actions = {

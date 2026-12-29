@@ -7,7 +7,7 @@ xmlutil = "1.0.2"
 imagekodec = "0.4.0"
 coroutines = "1.11.0"
 androidx-activity = "1.13.1"
-miuix = "0.9.5-rc06"
+miuix = "0.9.5-rc07"
 
 [libraries]
 compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose" }

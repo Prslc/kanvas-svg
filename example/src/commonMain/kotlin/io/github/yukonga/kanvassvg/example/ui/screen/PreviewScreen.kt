@@ -416,10 +416,11 @@ private fun SamplePickerSheet(
     onSelectLocalFile: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val backdrop = LocalPageBackdrop.current
     GlassBottomSheet(
         show = show,
-        backdrop = LocalPageBackdrop.current,
-        progressiveBlur = true,
+        backdrop = backdrop,
+        progressiveBlur = backdrop != null,
         title = "Samples",
         onDismissRequest = onDismiss,
         endAction = {
