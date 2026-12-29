@@ -34,7 +34,7 @@ when (val result = renderSvgImageResult(svgBytes)) {
 
 同时提供可空及 `String` 重载（`renderSvgImage`、`parseSvgDocument`、`ParsedSvgDocument.render`、`draw`、`measureLayoutSize`、`measureElementBounds`、`hitTest`）和 `SvgResult` 扩展（`getOrThrow`、`map`、`onSuccess`、`onFailure`、`getOrElse`）。
 
-### 一次解析，复用渲染或 GPU 矢量直绘
+### 一次解析，多次渲染或直接绘制到 Canvas
 
 ```kotlin
 val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
@@ -52,7 +52,7 @@ val raster = doc.renderResult(SvgRenderOptions {
 // 2）静态 Compose Painter（复用显示列表缓存，支持 alpha 与 ColorFilter）
 val painter = rememberSvgPainter(doc, SvgRenderOptions { currentColor = Color.White })
 
-// 3）直接绘制到 Compose Canvas（不分配输出位图）
+// 3）直接绘制到 Compose Canvas
 Canvas(modifier = Modifier.size(240.dp)) {
     drawSvg(doc)
 }
@@ -77,7 +77,9 @@ Image(
 )
 ```
 
-`AnimatedSvgPainter` 仅在绘制阶段刷新而不触发外层重组；当 `controller.needsFrames` 为 `false`（静态 SVG、暂停且无运行中 CSS 过渡、或有限时长动画播放结束）时，`rememberSvgAnimationController` 自动停止帧请求。也可通过 `play()`、`pause()`、`seekTo(millis)` 与 `speed` 命令式控制播放。
+通过 `play()`、`pause()`、`seekTo(millis)` 和 `speed` 控制播放。`rememberSvgAnimationController` 仅在 `needsFrames` 为 `true` 时请求下一帧。
+
+手动创建的 `AnimatedSvgPainter` 用完后请调用 `close()`；`rememberAnimatedSvgPainter` 会自动处理。
 
 ### 外部资源注入
 
@@ -112,6 +114,8 @@ Image(
 ./gradlew :kanvas-svg:desktopTest
 ./gradlew :kanvas-svg:svgReferenceAudit -PsvgReferenceRoot=<套件根目录> -PsvgReferencePlan=<计划文件.tsv>
 ```
+
+可通过 `-PsvgReferenceFontFamily=<字体族>` 与参考环境的默认字体保持一致。
 
 ## 开源协议
 

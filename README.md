@@ -34,7 +34,7 @@ when (val result = renderSvgImageResult(svgBytes)) {
 
 Nullable and `String` overloads (`renderSvgImage`, `parseSvgDocument`, `ParsedSvgDocument.render`, `draw`, `measureLayoutSize`, `measureElementBounds`, `hitTest`) and `SvgResult` helpers (`getOrThrow`, `map`, `onSuccess`, `onFailure`, `getOrElse`) are also provided.
 
-### Parse once, reuse or draw directly on GPU
+### Parse once, render or draw on a Canvas
 
 ```kotlin
 val doc = parseSvgDocumentResult(svgBytes).getOrNull() ?: return
@@ -52,7 +52,7 @@ val raster = doc.renderResult(SvgRenderOptions {
 // 2) Static Compose Painter (caches display lists, supports alpha & ColorFilter)
 val painter = rememberSvgPainter(doc, SvgRenderOptions { currentColor = Color.White })
 
-// 3) Direct vector drawing onto Compose Canvas (no output bitmap)
+// 3) Draw directly on a Compose Canvas
 Canvas(modifier = Modifier.size(240.dp)) {
     drawSvg(doc)
 }
@@ -77,7 +77,9 @@ Image(
 )
 ```
 
-`AnimatedSvgPainter` invalidates only the draw phase without recomposing the caller, and `rememberSvgAnimationController` stops requesting frames automatically whenever `controller.needsFrames` is `false` (static SVGs, paused timelines without active CSS transitions, or finished finite animations). Playback can also be controlled imperatively via `play()`, `pause()`, `seekTo(millis)`, and `speed`.
+Control playback with `play()`, `pause()`, `seekTo(millis)` and `speed`. The remembered controller requests frames only while `needsFrames` is true.
+
+Call `close()` when you finish using a directly constructed `AnimatedSvgPainter`. `rememberAnimatedSvgPainter` does this automatically.
 
 ### External resources
 
@@ -112,6 +114,8 @@ Per SVG 2 secure static mode, SVGs embedded via `<image>` never inherit the pare
 ./gradlew :kanvas-svg:desktopTest
 ./gradlew :kanvas-svg:svgReferenceAudit -PsvgReferenceRoot=<suite-root> -PsvgReferencePlan=<plan.tsv>
 ```
+
+Use `-PsvgReferenceFontFamily=<family>` to match the reference environment’s default font.
 
 ## License
 

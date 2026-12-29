@@ -42,6 +42,7 @@
 | --- | --- | --- |
 | 裁剪与遮罩 | 支持 | `<clipPath>`、CSS `clip-path` 基本形状（`inset`/`circle`/`ellipse`/`polygon`/`rect`/`xywh`/`path`/`shape`）、旧版 `clip: rect(...)`、`<mask>`（`alpha`/`luminance`）、多层 `mask-*`、CSS 渐变遮罩、`mask-border`。 |
 | 滤镜（Filter Effects 1） | 支持 | 全部 17 个 SVG 滤镜原语（含 `BackgroundImage`/`BackgroundAlpha`/`FillPaint`/`StrokePaint`）与全部 10 个 CSS `filter` 函数；符合条件的滤镜走 GPU/Skia 加速，其余回退 CPU 软算（`softwareFiltering = true` 强制软算）。 |
+| SVG 1.1 [`filterRes`](https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion) | 支持 | 在光栅尺寸限制内指定滤镜分辨率。值为零时不绘制引用该滤镜的元素。 |
 | 合成与混合 | 支持 | 全部 16 种 `mix-blend-mode`、`isolation`、`opacity` 与 `color-interpolation="linearRGB"` 合成。 |
 
 ## 5. 文本、字体与 `<foreignObject>`
@@ -60,7 +61,7 @@
 | SMIL / SVG 动画 | 支持 | `<animate>`、`<animateTransform>`、`<animateMotion>`（`<mpath>`、`rotate="auto\|auto-reverse\|<angle>"`）、`<animateColor>`、`<set>`。时钟值、多区间 `begin`/`end`、有界 DAG 同步基准（`id.begin`/`id.end`）、指针事件定时（`click`/`mouseover`/`mouseout`/`mousedown`/`mouseup`）、`repeatCount`/`repeatDur`、`min`/`max`、`restart`、`fill="remove\|freeze"`、`calcMode`（`discrete`/`linear`/`paced`/`spline` 及 `keyTimes`/`keySplines`/`keyPoints`）、`additive`/`accumulate`、Sandwich 合成序与同构路径 `d` 形变插值（含压缩弧标志）。 |
 | CSS Animations 1 | 支持 | `@keyframes`/`@-webkit-keyframes`（含 `@layer` 优先级与 `var()` 展开）、`animation` 简写及全部 8 个 `animation-*` 长属性、`cubic-bezier(...)` 与 `steps(...)`、`direction`、`fill-mode`、`play-state`、多动画叠加、变换列表与 2D 矩阵分解插值、CSS `filter`、色彩、长度/`calc()`、`offset-distance`、路径 `d` 及 `stroke-dasharray`。 |
 | CSS Transitions 1 | 支持 | `transition` 简写及 `transition-property`/`duration`/`timing-function`/`delay`，支持中断折返缩短因子；运行在 `SvgAnimationController` 独立交互时钟上，时间轴暂停时过渡仍可完成。 |
-| 命中测试与指针状态 | 支持 | `ParsedSvgDocument.hitTest`/`hitTestResult` 支持填充与描边轮廓几何命中，遵循 SVG 2 `pointer-events`、视口 `overflow` 裁剪、`non-scaling-stroke`、绘制顺序（`z-index`）与 `<use>` 重定向；支持 `:hover`/`:active` 及 Compose `SvgAnimationController`、`AnimatedSvgPainter`、`Modifier.svgPointerInteraction`（不扣除 `<clipPath>`/`<mask>`/`stroke-dasharray` 间隙；`<text>`/`<image>`/`<foreignObject>` 按布局边界框命中）。 |
+| 命中测试与指针状态 | 部分支持 | `ParsedSvgDocument.hitTest`/`hitTestResult` 考虑 `pointer-events`、视口溢出裁剪、裁剪路径、`non-scaling-stroke`、绘制顺序（`z-index`）及 `<use>` 重定向。遮罩与虚线间隙不排除命中。文本按字符单元命中，保留命中字符所属的元素和链接；`<image>` 和 `<foreignObject>` 按布局边界框命中。支持 `:hover`/`:active` 及 Compose `SvgAnimationController`、`AnimatedSvgPainter`、`Modifier.svgPointerInteraction`。 |
 
 ## 7. 超出范围
 
@@ -73,5 +74,5 @@
 | 层级 | 目标平台 | 能力与加速 |
 | --- | --- | --- |
 | 共享核心（`commonMain`） | 全平台 | XML/SVGZ 解析、CSS 引擎、SMIL 与 CSS 动画/过渡引擎、Motion Path 1 采样、`pointer-events` 命中测试、几何与变换、滤镜 IR 与 16 位 CPU 参考实现、遮罩、文本/`<foreignObject>` 排版、`SvgAnimationController`、`SvgPainter`/`AnimatedSvgPainter` 及 Compose `Canvas`/`DrawScope` 矢量直绘。 |
-| Skiko（`skikoMain`） | Desktop、Apple、Web | 直绘提供有界 `Skia Picture` 显示列表缓存；通过 Skia `ImageFilter` + SkSL `RuntimeEffect` 加速全部 10 个 CSS 滤镜及除 `feImage` 外的 16 个 SVG 滤镜原语（含 `linearRGB`），其余回退至 CPU 软算。 |
+| Skiko（`skikoMain`） | Desktop、Apple、Web | 直绘缓存 `Skia Picture` 显示列表。符合条件的滤镜使用 Skia `ImageFilter` 和 SkSL `RuntimeEffect`，是否在 GPU 执行取决于目标画布。`feImage` 等其余情况使用软件渲染。 |
 | Android（`androidMain`，`minSdk 29`） | Android | 硬件画布安全矩阵追踪、`RenderNode` 显示列表缓存、缩放局部 `Region` 路径命中、`TextShaper`（API 31+，API 29–30 回退），以及通过 `RenderEffect`（API 31+）与 AGSL `RuntimeShader`（API 33+，覆盖全部 10 个 CSS 滤镜及除 `feImage` 外的 16 个 SVG 滤镜原语，含 `linearRGB`）加速滤镜，其余回退至 CPU 软算。 |
