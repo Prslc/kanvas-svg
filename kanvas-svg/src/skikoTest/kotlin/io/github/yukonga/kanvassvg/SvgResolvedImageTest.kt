@@ -197,6 +197,68 @@ class SvgResolvedImageTest {
     }
 
     @Test
+    fun fractionalImageViewportFillsExactlyTheMappedDeviceArea() = svgRasterTest {
+        for (geometry in listOf("width='50' height='50'", "viewBox='0 0 50 50'")) {
+            val tile = SvgImageResource(SVG_MIME_TYPE, """
+                <svg $geometry><rect width="50" height="50" fill="lime"/></svg>
+            """.trimIndent().encodeToByteArray())
+            val doc = assertNotNull(parseSvgDocument("""
+                <svg width="200" height="200" viewBox="0 0 3 3">
+                    <image width="1.5" href="tile.svg"/>
+                    <image x=".75" y="1.5" width="1.5" height="1.5" href="tile.svg"/>
+                </svg>
+            """.trimIndent()))
+            val pixels = doc.renderResult(SvgRenderOptions {
+                maxRasterScale = 1f
+                imageResolver = SvgImageResolver { tile }
+            }).getOrThrow().bitmap.toPixelMap()
+            for (y in listOf(0, 50, 99, 100, 150, 199)) {
+                val start = if (y < 100) 0 else 50
+                for (x in start until start + 100) assertEquals(Color.Green, pixels[x, y], "$geometry ($x,$y)")
+                assertEquals(Color.Transparent, pixels[start + 100, y])
+            }
+        }
+    }
+
+    @Test
+    fun nestedImageMapsTheFullViewBoxUnderNonUniformAndReflectedTransforms() = svgRasterTest {
+        val tile = SvgImageResource(SVG_MIME_TYPE, """
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="10 20 4 2" preserveAspectRatio="none">
+                <svg x="10" y="20" width="4" height="2" viewBox="0 0 10 10" preserveAspectRatio="none">
+                    <rect width="5" height="10" fill="red"/><rect x="5" width="5" height="10" fill="lime"/>
+                </svg>
+            </svg>
+        """.trimIndent().encodeToByteArray())
+        val document = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="80" height="40">
+                <g transform="translate(2.5 2) scale(3 2)">
+                    <image x=".5" y="1" width="8" height="4" href="tile.svg" preserveAspectRatio="none"/>
+                </g>
+                <g transform="translate(76 4) scale(-3 2)">
+                    <image width="8" height="4" href="tile.svg" preserveAspectRatio="none"/>
+                </g>
+                <g transform="translate(12 14) rotate(90) scale(3 2)">
+                    <image width="8" height="4" href="tile.svg" preserveAspectRatio="none"/>
+                </g>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        val pixels = document.renderResult(SvgRenderOptions {
+            maxRasterScale = 1f
+            imageResolver = SvgImageResolver { tile }
+        }).getOrThrow().bitmap.toPixelMap()
+        for (offset in 0 until 24) {
+            val color = if (offset < 12) Color.Red else Color.Green
+            assertEquals(color, pixels[4 + offset, 8])
+            assertEquals(color, pixels[75 - offset, 8])
+            assertEquals(color, pixels[8, 14 + offset])
+        }
+        assertEquals(Color.Transparent, pixels[3, 8])
+        assertEquals(Color.Transparent, pixels[28, 8])
+        assertEquals(Color.Transparent, pixels[76, 8])
+        assertEquals(Color.Transparent, pixels[8, 38])
+    }
+
+    @Test
     fun imageContextSynthesizesMissingViewBoxAxesFromTheRenderedSize() = svgRasterTest {
         val document = svg("""<image width="8" height="8" href="tile.svg" preserveAspectRatio="none"/>""")
         for ((geometry, lastPaintedRow) in listOf(

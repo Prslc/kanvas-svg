@@ -1,6 +1,7 @@
 package io.github.yukonga.kanvassvg
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -34,12 +35,35 @@ import kotlin.math.roundToInt
  * Drawing subscribes directly to [SvgAnimationController.revision] inside [onDraw], invalidating only the draw phase
  * when timeline ticks, transitions, or pointer states change. Supports group [alpha] and [ColorFilter] tinting via
  * native `saveLayer`, matching [SvgPainter].
+ *
+ * A directly constructed painter contributes its CSS animation bounds to the shared controller until [close].
+ * Call [close] when you stop using it. [rememberAnimatedSvgPainter] manages this lifetime automatically.
+ * Changes to an external stylesheet take effect on the next draw; an idle painter does not poll its loader.
  */
 @OptIn(ExperimentalAtomicApi::class)
-public class AnimatedSvgPainter(
+public class AnimatedSvgPainter internal constructor(
     public val controller: SvgAnimationController,
-    public val options: SvgRenderOptions = SvgRenderOptions.Default,
+    public val options: SvgRenderOptions,
+    managed: Boolean,
 ) : Painter() {
+    public constructor(
+        controller: SvgAnimationController,
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+    ) : this(controller, options, managed = false)
+
+    // Remembered painters bind in an effect instead, never mutating the controller during composition.
+    private var detach: (() -> Unit)? = if (managed) null else controller.attachPainter(options)
+
+    internal fun attach() {
+        if (detach == null) detach = controller.attachPainter(options)
+    }
+
+    /** Releases this painter's timeline registration. Other painters sharing [controller] remain registered. */
+    public fun close() {
+        detach?.invoke()
+        detach = null
+    }
+
     /** The document rendered by this painter. */
     public val document: ParsedSvgDocument
         get() = controller.document
@@ -82,10 +106,14 @@ public class AnimatedSvgPainter(
         }
         val alpha = currentAlpha.coerceIn(0f, 1f)
         val filter = currentColorFilter
-        val frameOptions = controller.renderOptions(options)
+        val sample = if (detach != null) controller.drawSample(options) else null
+        val frameOptions = controller.frameOptions(options, sample)
         val execute = {
             when (val result = drawSvg(document, frameOptions)) {
-                is SvgResult.Success -> lastLinkRegions.store(result.value)
+                is SvgResult.Success -> {
+                    lastLinkRegions.store(result.value)
+                    if (sample?.resolved == true) controller.acceptDrawSample(options, sample)
+                }
                 is SvgResult.Failure -> lastLinkRegions.store(emptyList())
             }
         }
@@ -144,7 +172,7 @@ public fun rememberAnimatedSvgPainter(
     options: SvgRenderOptions = SvgRenderOptions.Default,
 ): AnimatedSvgPainter {
     DriveSvgAnimation(controller)
-    return remember(controller, options) { AnimatedSvgPainter(controller, options) }
+    return rememberBoundSvgPainter(controller, options)
 }
 
 /**
@@ -159,11 +187,22 @@ public fun rememberAnimatedSvgPainter(
     speed: Float = 1f,
 ): AnimatedSvgPainter {
     val controller = rememberSvgAnimationController(document, autoPlay = autoPlay, loop = loop, speed = speed)
-    return remember(controller, options) { AnimatedSvgPainter(controller, options) }
+    return rememberBoundSvgPainter(controller, options)
+}
+
+@Composable
+private fun rememberBoundSvgPainter(controller: SvgAnimationController, options: SvgRenderOptions): AnimatedSvgPainter {
+    val painter = remember(controller, options) { AnimatedSvgPainter(controller, options, managed = true) }
+    DisposableEffect(painter) {
+        painter.attach()
+        onDispose { painter.close() }
+    }
+    return painter
 }
 
 @Composable
 private fun DriveSvgAnimation(controller: SvgAnimationController) {
+    LaunchedEffect(controller) { controller.observeTimelineChanges() }
     val ownerToken = remember { Any() }
     // derivedStateOf avoids per-frame recomposition while also reacting immediately when another
     // consumer sharing `controller` leaves composition and releases `frameDriverOwner`.
@@ -213,7 +252,7 @@ public fun Modifier.svgPointerInteraction(
 ): Modifier {
     val doc = controller.document
     if (doc.input != SvgInput.Default) return this
-    if (!doc.isInteractive && options.additionalCss == null && options.styleSheetLoader == null) return this
+    if (!doc.isInteractive && !options.mayChangeSvgSelectors()) return this
     return pointerInput(controller, options, contentScale, alignment, layoutDirection) {
         val intrinsic = computeSvgPainterIntrinsicSize(doc, options)
         var activePointerId: PointerId? = null

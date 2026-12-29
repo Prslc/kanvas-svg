@@ -52,6 +52,7 @@ internal fun svgShape(
     value: (String) -> String? = { node[it] },
     fillType: Path.FillType? = null,
     pathCache: SvgStaticPathCache? = null,
+    smilSample: SmilEvaluatedSample = SmilEvaluatedSample.Empty,
 ): SvgGeometry? {
     fun stroke(closedShape: Boolean = false, smooth: Boolean = false, checkCaps: Boolean = false): SvgStrokePath? {
         if (value("stroke") == "none") return null
@@ -65,7 +66,8 @@ internal fun svgShape(
         return SvgStrokePath(customJoin = false, checkCaps = checkCaps && !dashed)
     }
     if (node.name == "path" || node.name == "polygon" || node.name == "polyline") {
-        val data = value(if (node.name == "path") "d" else "points").orEmpty()
+        val attribute = if (node.name == "path") "d" else "points"
+        val data = value(attribute).orEmpty()
         val hasStroke = value("stroke") != "none"
         val join = if (hasStroke) value("stroke-linejoin") else null
         val customJoin = hasStroke && (join == "miter-clip" || join == "arcs")
@@ -73,7 +75,8 @@ internal fun svgShape(
         val needsCapCheck = cap == "round" || cap == "square"
         val dashed = if (needsCapCheck) value("stroke-dasharray")?.let { !it.equals("none", ignoreCase = true) } == true else false
         val checkCapsOnly = !customJoin && needsCapCheck && !dashed
-        val canUseCache = pathCache != null && !includeMarkers && fillType != null &&
+        // Never retain a frame's interpolated path or a caller's transient CSS override in the parsed document.
+        val canUseCache = pathCache != null && !includeMarkers && fillType != null && data == node[attribute] &&
             (!hasStroke || (!customJoin && (!needsCapCheck || checkCapsOnly)))
         if (canUseCache) {
             val kind: Byte = when (node.name) {
@@ -109,9 +112,20 @@ internal fun svgShape(
             }
         }
         val details = stroke(checkCaps = true)
-        fun parse(strokeDetails: SvgStrokePath?): SvgGeometry = if (node.name == "path") {
-            parsePath(data, includeMarkers, strokeDetails).finish()
-        } else parsePoints(data, node.name == "polygon", includeMarkers, strokeDetails)
+        fun parse(strokeDetails: SvgStrokePath?): SvgGeometry {
+            if (node.name == "path") {
+                val commands = smilSample.pathCommands(node, data)
+                if (commands != null) return replayPath(commands, includeMarkers, strokeDetails)
+                return parsePath(data, includeMarkers, strokeDetails).finish()
+            }
+            val points = smilSample.pointCoordinates(node, data)
+                ?: return parsePoints(data, node.name == "polygon", includeMarkers, strokeDetails)
+            val builder = SvgPathBuilder(includeMarkers, strokeDetails)
+            builder.moveTo(points[0].toFloat(), points[1].toFloat())
+            for (i in 2 until points.size step 2) builder.lineTo(points[i].toFloat(), points[i + 1].toFloat())
+            if (node.name == "polygon") builder.close()
+            return builder.finish()
+        }
 
         // Ordinary round and square caps stay on the native path. Retain segment data only
         // if a collapsed subpath actually needs to be painted alongside other subpaths.
@@ -420,25 +434,92 @@ internal fun svgTransform(
 private fun parsePoints(value: String, closed: Boolean, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgGeometry =
     parsePointsBuilder(value, closed, includeMarkers, stroke).finish()
 
-private fun parsePointsBuilder(value: String, closed: Boolean, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgPathBuilder {
+// SVG 2 §10.6: unlike path arguments, points require whitespace or a single comma.
+// Emit complete pairs only. Geometry keeps the prefix on error; animation must not
+// turn a malformed list into a valid interpolation endpoint.
+private inline fun readPointPairs(value: String, emit: (Float, Float) -> Unit): Boolean {
     val input = SvgNumberReader(value)
-    val builder = SvgPathBuilder(includeMarkers, stroke)
-    var hasPoint = false
+    if (input.peek() == null) return false
     try {
-        while (input.peek() != null) {
-            val x = input.number()
-            val y = input.number()
-            if (hasPoint) builder.lineTo(x, y) else {
-                builder.moveTo(x, y)
-                hasPoint = true
-            }
+        var x = input.number(pointCoordinate = true)
+        while (true) {
+            val y = input.separatedNumber(pointCoordinate = true)
+            emit(x, y)
+            val end = input.offset
+            if (input.peek() == null) return true
+            if (input.offset == end && value[end] != ',') return false
+            x = input.number(pointCoordinate = true)
         }
     } catch (_: SvgNumberSyntaxException) {
-        // Incomplete pairs never contribute a vertex; keep the completed prefix.
+        return false
+    }
+}
+
+internal fun parseAnimatedPointCoordinates(value: String): DoubleArray? {
+    var coordinates = DoubleArray(8)
+    var count = 0
+    val valid = readPointPairs(value) { x, y ->
+        if (count == 2048) return null
+        if (count == coordinates.size) coordinates = coordinates.copyOf(count * 2)
+        coordinates[count++] = x.toDouble()
+        coordinates[count++] = y.toDouble()
+    }
+    if (!valid) return null
+    return if (count == coordinates.size) coordinates else coordinates.copyOf(count)
+}
+
+private fun parsePointsBuilder(value: String, closed: Boolean, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgPathBuilder {
+    val builder = SvgPathBuilder(includeMarkers, stroke)
+    var hasPoint = false
+    readPointPairs(value) { x, y ->
+        if (hasPoint) builder.lineTo(x, y) else {
+            builder.moveTo(x, y)
+            hasPoint = true
+        }
     }
     if (closed && hasPoint) builder.close()
     return builder
 }
+
+// Normalized SMIL commands still go through the ordinary path builder for tangents, markers and caps.
+private fun replayPath(commands: List<PathCmd>, includeMarkers: Boolean, stroke: SvgStrokePath?): SvgGeometry {
+    val builder = SvgPathBuilder(includeMarkers, stroke)
+    var previous = ' '
+    var controlX = 0f
+    var controlY = 0f
+    for (command in commands) {
+        val v = command.args
+        when (command.verb) {
+            'M' -> builder.moveTo(v[0].toFloat(), v[1].toFloat())
+            'L' -> builder.lineTo(v[0].toFloat(), v[1].toFloat())
+            'H' -> builder.lineTo(v[0].toFloat(), builder.curY)
+            'V' -> builder.lineTo(builder.curX, v[0].toFloat())
+            'Q', 'T' -> {
+                val smooth = command.verb == 'T'
+                val reflect = previous == 'Q' || previous == 'T'
+                controlX = if (smooth) reflectedControl(builder.curX, controlX, reflect) else v[0].toFloat()
+                controlY = if (smooth) reflectedControl(builder.curY, controlY, reflect) else v[1].toFloat()
+                builder.quadTo(controlX, controlY, v[v.size - 2].toFloat(), v.last().toFloat())
+            }
+            'C', 'S' -> {
+                val smooth = command.verb == 'S'
+                val reflect = previous == 'C' || previous == 'S'
+                val x1 = if (smooth) reflectedControl(builder.curX, controlX, reflect) else v[0].toFloat()
+                val y1 = if (smooth) reflectedControl(builder.curY, controlY, reflect) else v[1].toFloat()
+                controlX = v[v.size - 4].toFloat()
+                controlY = v[v.size - 3].toFloat()
+                builder.cubicTo(x1, y1, controlX, controlY, v[v.size - 2].toFloat(), v.last().toFloat())
+            }
+            'A' -> builder.arcTo(v[0].toFloat(), v[1].toFloat(), v[2].toFloat(), v[3] != 0.0, v[4] != 0.0, v[5].toFloat(), v[6].toFloat())
+            'Z' -> builder.close()
+        }
+        previous = command.verb
+    }
+    return builder.finish()
+}
+
+private fun reflectedControl(current: Float, control: Float, reflect: Boolean) =
+    if (reflect) current + (current - control) else current
 
 private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokePath? = null): SvgPathBuilder {
     val input = SvgNumberReader(value)
@@ -513,12 +594,10 @@ private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokeP
                         if (!relative) { cx1 = rx; cy1 = ry }
                         else if (bearing == 0f) { cx1 = builder.curX + rx; cy1 = builder.curY + ry }
                         else { cx1 = builder.curX + rx * cosBearing - ry * sinBearing; cy1 = builder.curY + rx * sinBearing + ry * cosBearing }
-                    } else if (previous == 'C' || previous == 'S') {
-                        cx1 = builder.curX + (builder.curX - controlX)
-                        cy1 = builder.curY + (builder.curY - controlY)
                     } else {
-                        cx1 = builder.curX
-                        cy1 = builder.curY
+                        val reflect = previous == 'C' || previous == 'S'
+                        cx1 = reflectedControl(builder.curX, controlX, reflect)
+                        cy1 = reflectedControl(builder.curY, controlY, reflect)
                     }
                     val r2x = input.number()
                     val r2y = input.number()
@@ -547,12 +626,10 @@ private fun parsePath(value: String, includeMarkers: Boolean, stroke: SvgStrokeP
                         if (!relative) { qx = rx; qy = ry }
                         else if (bearing == 0f) { qx = builder.curX + rx; qy = builder.curY + ry }
                         else { qx = builder.curX + rx * cosBearing - ry * sinBearing; qy = builder.curY + rx * sinBearing + ry * cosBearing }
-                    } else if (previous == 'Q' || previous == 'T') {
-                        qx = builder.curX + (builder.curX - controlX)
-                        qy = builder.curY + (builder.curY - controlY)
                     } else {
-                        qx = builder.curX
-                        qy = builder.curY
+                        val reflect = previous == 'Q' || previous == 'T'
+                        qx = reflectedControl(builder.curX, controlX, reflect)
+                        qy = reflectedControl(builder.curY, controlY, reflect)
                     }
                     val rex = input.number()
                     val rey = input.number()
@@ -626,14 +703,16 @@ private class SvgNumberReader(private val source: String) {
 
     fun point(origin: SvgPoint = SvgPoint.Origin) = SvgPoint(number() + origin.x, number() + origin.y)
 
-    fun number(allowUnit: Boolean = false): Float {
+    fun number(allowUnit: Boolean = false, pointCoordinate: Boolean = false): Float {
         prepareValue()
         val start = offset
         skipSign()
         val hasInteger = skipDigits()
         val hasFraction = if (source.getOrNull(offset) == '.') {
             offset++
-            skipDigits()
+            val digits = skipDigits()
+            if (pointCoordinate && !digits) throw SvgNumberSyntaxException("Expected fractional digits at offset $offset")
+            digits
         } else {
             false
         }
@@ -646,13 +725,15 @@ private class SvgNumberReader(private val source: String) {
             skipSign()
             if (!skipDigits()) throw SvgNumberSyntaxException("Expected SVG exponent at offset $offset")
         }
-        return parseFastFloat(source, start, offset).finiteCoordinate()
+        val result = parseFastFloat(source, start, offset)
+        if (pointCoordinate && !result.isFinite()) throw SvgNumberSyntaxException("Invalid point coordinate at offset $start")
+        return result.finiteCoordinate()
     }
 
-    fun separatedNumber(): Float {
+    fun separatedNumber(pointCoordinate: Boolean = false): Float {
         val start = offset
         if (!consume(',') && offset == start) throw SvgNumberSyntaxException("Expected separator at offset $offset")
-        return number()
+        return number(pointCoordinate = pointCoordinate)
     }
 
     fun mathExpression(): String? {

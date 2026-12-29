@@ -2,6 +2,11 @@ package io.github.yukonga.kanvassvg
 
 import io.github.yukonga.kanvassvg.graphics.Color
 
+internal fun SvgRenderOptions.mayChangeSvgSelectors(): Boolean =
+    additionalCss != null || styleSheetLoader != null || darkMode || viewport != null ||
+        renderDpi != SvgRenderOptions.DEFAULT_RENDER_DPI || cssVariables.isNotEmpty() || viewBox != null ||
+        fragment != null || targetId != null
+
 internal val cssTransitionDefaults = mapOf(
     "transition-property" to "all",
     "transition-duration" to "0s",
@@ -80,16 +85,16 @@ internal class CssTransitionRecord(
     val property: String,
     val from: String,
     val to: String,
-    val startMillis: Long,
-    val durationMillis: Long,
+    val startMillis: Double,
+    val durationMillis: Double,
     val timing: CssTimingFunction,
     val reversingStart: String,
     val reversingShorteningFactor: Double,
 ) {
-    fun endMillis(): Long = startMillis + durationMillis
+    val endMillis = kotlin.math.ceil(svgSnapInteger(startMillis + durationMillis)).toLong()
 
     fun progress(wallMillis: Long): Double =
-        if (durationMillis <= 0L) 1.0 else ((wallMillis - startMillis).toDouble() / durationMillis).coerceIn(0.0, 1.0)
+        if (durationMillis <= 0.0) 1.0 else ((wallMillis - startMillis) / durationMillis).coerceIn(0.0, 1.0)
 
     /** Returns the before-change value during a positive delay, then the eased interpolation. */
     fun sample(
@@ -105,6 +110,8 @@ internal class CssTransitionRecord(
     }
 }
 
+internal class SvgPointerChange(val timeMillis: Long, val hovered: Set<SvgNode>, val active: Set<SvgNode>)
+
 /**
  * An immutable snapshot of pointer state, declarative event triggers, and running CSS transitions,
  * produced by [SvgAnimationController] and applied through [SvgRenderOptions.Builder.interactionState].
@@ -116,10 +123,28 @@ public class SvgInteractionState internal constructor(
     internal val events: List<SmilEventTrigger>,
     internal val transitions: List<CssTransitionRecord>,
     internal val wallMillis: Long,
+    internal val cssClocks: CssAnimationClocks? = null,
+    internal val cssSample: CssAnimationSample? = null,
+    private val pointerChanges: List<SvgPointerChange> = emptyList(),
 ) {
     internal val hasTransitions: Boolean get() = transitions.isNotEmpty()
     internal val hasActiveInteraction: Boolean
-        get() = hovered.isNotEmpty() || active.isNotEmpty() || events.isNotEmpty() || transitions.isNotEmpty()
+        get() = hovered.isNotEmpty() || active.isNotEmpty() || events.isNotEmpty() || transitions.isNotEmpty() ||
+            !cssClocks.isNullOrEmpty() || cssSample != null || pointerChanges.isNotEmpty()
+
+    // A frozen SMIL value resolves selectors at its own sampling instant, not at the next redraw.
+    internal fun atDocumentTime(timeMillis: Double): SvgInteractionState {
+        if (pointerChanges.isEmpty() || pointerChanges.last().timeMillis <= timeMillis) return this
+        val change = pointerChanges.lastOrNull { it.timeMillis <= timeMillis } ?: return Empty
+        return SvgInteractionState(change.hovered, change.active, emptyList(), emptyList(), 0L)
+    }
+
+    internal fun withCss(
+        clocks: CssAnimationClocks?, sample: CssAnimationSample? = null,
+        records: List<CssTransitionRecord> = transitions,
+    ): SvgInteractionState =
+        if (transitions === records && cssSample === sample && (cssClocks === clocks || cssClocks.isNullOrEmpty() && clocks.isNullOrEmpty())) this
+        else SvgInteractionState(hovered, active, events, records, wallMillis, clocks, sample, pointerChanges)
 
     internal fun transitionValues(
         node: SvgNode,
@@ -143,6 +168,50 @@ public class SvgInteractionState internal constructor(
     internal companion object {
         val Empty = SvgInteractionState(emptySet(), emptySet(), emptyList(), emptyList(), 0L)
     }
+}
+
+/** One style sample. The intrinsic sizing pass and both transition endpoints share only this sample's resources. */
+internal class SvgInteractionStyles(
+    document: ParsedSvgDocument,
+    private val options: SvgRenderOptions,
+    private val timeMillis: Long,
+    state: SvgInteractionState,
+    loader: SvgStyleSheetLoader? = options.styleSheetLoader,
+) {
+    private val svg = document.svgDocument
+    private val view = resolveEffectiveView(svg, options.fragment, options.viewBox, options.preserveAspectRatio, options.targetId)
+    private val sheets = if (loader != null || options.additionalCss != null) {
+        SvgStyleSheets(svg.styleSheetLinks, loader?.let { it::load }, options.additionalCss, document.maxBytes)
+    } else null
+    private val defaultColor = options.currentColor.toCssColorString()
+    val viewport: SvgViewport
+    val current: SvgStyles
+
+    init {
+        val explicit = options.viewport?.let {
+            require(it.width <= options.maxLayoutSide && it.height <= options.maxLayoutSide) { "SVG viewport exceeds limits" }
+            SvgViewport(it.width.toFloat(), it.height.toFloat(), dpi = options.renderDpi)
+        }
+        val initial = styles(state, explicit)
+        viewport = explicit ?: svgIntrinsicViewport(
+            initial.resolve(svg.root), svg.root["viewBox"], document.input, view, options.renderDpi,
+        )
+        if (explicit == null) {
+            require(viewport.width >= 1f && viewport.width <= options.maxLayoutSide &&
+                viewport.height >= 1f && viewport.height <= options.maxLayoutSide) { "SVG layout size is out of range" }
+        }
+        current = when {
+            explicit != null -> initial
+            initial.hasViewportMediaQueries -> styles(state, viewport)
+            else -> initial.also { it.updateViewport(viewport) }
+        }
+    }
+
+    fun styles(state: SvgInteractionState, viewport: SvgViewport? = this.viewport): SvgStyles = SvgStyles(
+        svg.root, target = view?.target, mediaViewport = viewport, darkMode = options.darkMode, styleSheets = sheets,
+        defaultFontFamily = options.defaultFontFamily, defaultColor = defaultColor, detachedSubtrees = svg.detachedSubtrees,
+        rootCssVariables = options.cssVariables, animationTimeMillis = timeMillis, interaction = state, ownerDocument = svg,
+    )
 }
 
 /** The topmost SVG element under a point, per SVG 2 §15.6 `pointer-events` rules. */
@@ -192,7 +261,7 @@ internal fun startCssTransitions(
 ): List<CssTransitionRecord> {
     val byKey = HashMap<Pair<SvgNode, String>, CssTransitionRecord>()
     for (record in running) {
-        if (record.endMillis() > wallMillis) byKey[record.node to record.property] = record
+        if (record.endMillis > wallMillis) byKey[record.node to record.property] = record
     }
     fun visit(node: SvgNode) {
         if (node.name == "#text") return
@@ -222,19 +291,17 @@ internal fun startCssTransitions(
             val timings = list("transition-timing-function")
 
             // Fast path: check if any layer has combined duration (max(duration, 0) + delay) > 0 before resolving `before`.
-            val maxDelayMillis = 86_400_000L * 365L // 1 year cap prevents wallMillis + delay Long overflow
-            fun layerTiming(index: Int): Triple<Long, Long, CssTimingFunction> {
-                val durSec = parseCssTimeSeconds(durations[index % durations.size], false) ?: 0.0
-                val delaySec = parseCssTimeSeconds(delays[index % delays.size], true) ?: 0.0
-                val dur = (durSec * 1000.0).coerceIn(0.0, maxDelayMillis.toDouble()).toLong()
-                val del = (delaySec * 1000.0).coerceIn(-maxDelayMillis.toDouble(), maxDelayMillis.toDouble()).toLong()
+            val maxDelayMillis = 86_400_000.0 * 365.0
+            fun layerTiming(index: Int): Triple<Double, Double, CssTimingFunction> {
+                val dur = cssTimeMillis(durations[index % durations.size], false).coerceAtMost(maxDelayMillis)
+                val del = cssTimeMillis(delays[index % delays.size], true).coerceIn(-maxDelayMillis, maxDelayMillis)
                 val tim = parseCssTimingFunction(timings[index % timings.size]) ?: CssTimingFunction.Ease
                 return Triple(dur, del, tim)
             }
 
             val hasPositiveLayer = properties.indices.any { idx ->
                 val (dur, del, _) = layerTiming(idx)
-                dur + del > 0L
+                cssCombinedMillis(dur, del) > 0.0
             }
             if (!hasPositiveLayer) {
                 byKey.keys.removeAll { it.first === node }
@@ -248,6 +315,8 @@ internal fun startCssTransitions(
                     val name = raw.trim().lowercase()
                     if (name == "all") {
                         for (property in transitionCandidates(previous, next)) candidates[property] = index
+                        // An unrelated pointer change does not remove an already-matching transition.
+                        for ((owner, property) in byKey.keys) if (owner === node) candidates[property] = index
                     } else if (name !in nonTransitionableProperties) {
                         candidates[name] = index
                     }
@@ -259,7 +328,7 @@ internal fun startCssTransitions(
                     val key = node to property
                     val (rawDuration, rawDelay, timing) = layerTiming(index)
                     // CSS Transitions 1 §3: combined duration = max(duration, 0s) + delay.
-                    if (rawDuration + rawDelay <= 0L) {
+                    if (cssCombinedMillis(rawDuration, rawDelay) <= 0.0) {
                         byKey.remove(key)
                         continue
                     }
@@ -289,11 +358,11 @@ internal fun startCssTransitions(
                         shortening = kotlin.math.abs(
                             portion * existing.reversingShorteningFactor + (1.0 - existing.reversingShorteningFactor),
                         ).coerceIn(0.0, 1.0)
-                        duration = (duration * shortening).toLong()
-                        if (delay < 0L) delay = (delay * shortening).toLong()
+                        duration *= shortening
+                        if (delay < 0.0) delay *= shortening
                         reversingStart = existing.to
                     }
-                    if (duration + delay <= 0L) {
+                    if (cssCombinedMillis(duration, delay) <= 0.0) {
                         byKey.remove(key)
                         continue
                     }

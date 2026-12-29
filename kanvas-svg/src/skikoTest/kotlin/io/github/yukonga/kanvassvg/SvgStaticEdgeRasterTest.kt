@@ -41,6 +41,28 @@ class SvgStaticEdgeRasterTest {
     }
 
     @Test
+    fun clippingDoesNotChangeSiblingPaintOrder() = svgRasterTest {
+        val first = """<rect width="15" height="15" fill="purple"/>"""
+        val clipped = """<rect width="30" height="30" fill="purple" clip-path="url(#clip)"/>"""
+        val clip = """<clipPath id="clip"><rect width="10" height="10"/></clipPath>"""
+        val transform = "translate(2.8 4.8) scale(.96)"
+        assertPixelsMatch(
+            actual = """$clip<g transform="$transform">$first$clipped</g>""",
+            expected = """$clip<g transform="$transform">$first<g>$clipped</g></g>""",
+        )
+        val pixels = render("""
+            <rect width="10" height="10" fill="red" opacity=".5"/><rect width="8" height="8" fill="red"/>
+            <rect x="12" width="10" height="10" rx="5" fill="blue"/><rect x="12" width="4" height="4" fill="blue"/>
+            <rect x="25" width="10" height="10" fill="red"/><rect x="25" width="8" height="8" fill="lime"/>
+            <rect y="12" width="6" height="6" fill="red"/><rect y="12" width="8" height="8" fill="red"/>
+            <rect y="22" width="8" height="8" fill="red"/><rect y="22" width="8" height="8" fill="red" transform="translate(10)"/>
+        """)
+        for ((x, y) in listOf(3 to 3, 7 to 19, 12 to 24)) assertEquals(0xffff0000.toInt(), pixels[x, y].toArgb())
+        assertEquals(0xff0000ff.toInt(), pixels[12, 0].toArgb())
+        assertEquals(0xff00ff00.toInt(), pixels[26, 2].toArgb())
+    }
+
+    @Test
     fun opaqueMaskPreservesCoverageOfTransformedSubpixelEdges() = svgRasterTest {
         fun shape(mask: String) = """
             <rect x="4.25" y="3.25" width="10.5" height="4.5" fill="red"

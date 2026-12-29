@@ -549,7 +549,7 @@ public class ParsedSvgDocument internal constructor(
     private val document: SvgDocument,
     private val parseOptions: SvgParseOptions,
 ) {
-    private val metrics by lazy { measureSvgDocument(document, parseOptions.input) }
+    private val metrics by lazy { measureSvgDocument(this) }
     private val displayListCache = SvgDisplayListCache()
     internal val displayListCacheHits: Int get() = displayListCache.hitCount
 
@@ -595,15 +595,15 @@ public class ParsedSvgDocument internal constructor(
     public val isInteractive: Boolean get() = metrics.isInteractive
 
     internal val svgDocument: SvgDocument get() = document
-    internal val cssAnimated: Boolean get() = metrics.cssAnimated
     internal val cssDurationMillis: Long? get() = metrics.cssDurationMillis
+    internal val dynamicCssReferences: Boolean get() = metrics.dynamicCssReferences
     internal val input: SvgInput get() = parseOptions.input
     internal val maxBytes: Int get() = parseOptions.maxBytes
 
     /**
      * Returns the topmost element at ([x], [y]) in CSS layout coordinates, following SVG 2 §15.6 `pointer-events`
      * rules for fill, stroke, visibility, and bounding boxes. Returns [SvgResult.Success] with null when nothing is hit.
-     * Hits inside a `<use>` instance report the `<use>` element. Clip paths, masks, and stroke dashing are not considered.
+     * Hits inside a `<use>` instance report the `<use>` element. Clip paths restrict hits; masks and dash gaps do not.
      */
     public fun hitTestResult(
         x: Float,
@@ -776,7 +776,7 @@ public class ParsedSvgDocument internal constructor(
     /**
      * Draws this SVG directly onto a Compose [ComposeCanvas] within [size], keeping vector paths,
      * gradients, clips, text, and eligible filters on the active GPU/native canvas pipeline
-     * without allocating a full-document output bitmap.
+     * where possible. Linear-light compositing may need an intermediate bitmap for the SVG backdrop.
      *
      * Returns clickable `<a>` link regions in the caller's coordinate space (`0..size.width`, `0..size.height`).
      */
@@ -796,15 +796,14 @@ public class ParsedSvgDocument internal constructor(
             SvgViewport(explicitViewport.width.toFloat(), explicitViewport.height.toFloat(), dpi = options.renderDpi)
         }
         val cachePolicy = options.displayListCachePolicy
-        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto && (
-            (isAnimated || options.additionalCss != null || options.styleSheetLoader != null) && options.sampleTimeMillis != 0L ||
-                options.interactionState?.hasActiveInteraction == true
-            )
+        val interacting = options.interactionState?.hasActiveInteraction == true
+        val skipAutoDynamicFrame = cachePolicy == SvgDisplayListCachePolicy.Auto &&
+            (interacting || options.sampleTimeMillis != 0L && (isAnimated || options.mayChangeSvgSelectors()))
         val useCache = cachePolicy != SvgDisplayListCachePolicy.Disabled && !skipAutoDynamicFrame
         val cacheKey = if (useCache) DisplayListCacheKey(options, size.width.toBits(), size.height.toBits()) else null
         if (cacheKey != null && size.width.isFinite() && size.height.isFinite() && size.width > 0f && size.height > 0f) {
-            displayListCache.tryReplay(cacheKey, canvas, size.width, size.height)?.let { links ->
-                return SvgResult.Success(links)
+            displayListCache.tryReplay(cacheKey, canvas, size.width, size.height)?.let { entry ->
+                return SvgResult.Success(entry.linkRegions)
             }
         }
         var usedExternalCallbacks = false
@@ -856,6 +855,9 @@ public class ParsedSvgDocument internal constructor(
                 sampleTimeMillis = options.sampleTimeMillis,
                 cssVariables = options.cssVariables,
                 interaction = options.interactionState,
+                frame = if (skipAutoDynamicFrame && !interacting && options.imageResolver == null &&
+                    options.fontResolver == null && options.styleSheetLoader == null
+                ) SvgStaticFrame(canvas, displayListCache, options, size.width, size.height) else null,
                 cache = if (useCache) displayListCache else null,
                 cacheKey = cacheKey,
                 canCache = {

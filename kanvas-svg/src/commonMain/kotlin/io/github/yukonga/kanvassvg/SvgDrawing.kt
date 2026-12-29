@@ -1,5 +1,6 @@
 package io.github.yukonga.kanvassvg
 
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Canvas as ComposeCanvas
 import io.github.yukonga.kanvassvg.graphics.Bitmap
 import io.github.yukonga.kanvassvg.graphics.BitmapShader
@@ -34,8 +35,8 @@ internal class SvgDocumentMetrics(
     val isAnimated: Boolean,
     val animationDurationMillis: Long?,
     val isInteractive: Boolean,
-    val cssAnimated: Boolean = false,
     val cssDurationMillis: Long? = 0L,
+    val dynamicCssReferences: Boolean = false,
 )
 
 private fun imageDimension(style: SvgStyle, name: String, relative: Float, viewport: SvgViewport? = null): Float? =
@@ -53,10 +54,12 @@ private fun directDescriptiveText(root: SvgNode, tagName: String): String? {
     return content.takeIf(String::isNotEmpty)
 }
 
-internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocumentMetrics {
+internal fun measureSvgDocument(parsed: ParsedSvgDocument): SvgDocumentMetrics {
+    val document = parsed.svgDocument
+    val input = parsed.input
     val node = document.root
     val parsedBox = node["viewBox"]?.let { svgViewBox(it, strictSyntax = input == SvgInput.Readme) }
-    val metricStyles = try {
+    var metricStyles = try {
         SvgStyles(node, detachedSubtrees = document.detachedSubtrees, readme = input == SvgInput.Readme, ownerDocument = document)
     } catch (_: IllegalArgumentException) {
         null
@@ -80,14 +83,32 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
     }
     val elementIds = buildSet { addAll(document.ids.keys) }
     val smilPlan = document.smilPlan
-    val (cssAnimated, cssDuration) = try {
+    val (cssAnimated, initialCssEnd) = try {
+        val viewport = SvgViewport(intrinsicWidth, intrinsicHeight)
+        if (metricStyles?.hasViewportMediaQueries == true) {
+            metricStyles = SvgStyles(node, mediaViewport = viewport,
+                detachedSubtrees = document.detachedSubtrees, readme = input == SvgInput.Readme, ownerDocument = document)
+        } else if (metricStyles?.hasCssAnimations == true) metricStyles.updateViewport(viewport)
         metricStyles?.cssAnimationSummary() ?: (false to 0L)
     } catch (_: IllegalArgumentException) {
         false to 0L
     }
+    val dynamicReferences = metricStyles?.hasDynamicCssReferences == true
+    val smilEnd = smilPlan.durationMillis
+    // A frozen SMIL set or a forwards CSS animation can leave a different paint
+    // server active. Only references still in use after the change extend playback.
+    val cssDuration = if (dynamicReferences && smilEnd != null) {
+        val edge = metricStyles.cssReferenceChangeEndMillis
+        val end = maxOf(smilEnd, initialCssEnd ?: 0L, edge)
+        val awaitingKeyframes = metricStyles.hasViewportMediaQueries && !metricStyles.hasCssAnimations
+        val sample = CssAnimationSample(if (awaitingKeyframes) emptyMap() else null, end, rebind = awaitingKeyframes)
+        if (sampleSvgCssTimeline(parsed, SvgRenderOptions.Default, end, SvgInteractionState.Empty, sample)) {
+            sample.endMillis?.let { maxOf(edge, it) }
+        } else initialCssEnd
+    } else initialCssEnd
     val durations = listOfNotNull(
         smilPlan.takeIf { it.isAnimated }?.let { it.durationMillis ?: -1L },
-        if (cssAnimated) cssDuration ?: -1L else null,
+        if (cssAnimated || cssDuration != 0L) cssDuration ?: -1L else null,
     )
     // -1 marks an indefinite timeline, which makes the whole document indefinite.
     val animationDuration = when {
@@ -104,13 +125,31 @@ internal fun measureSvgDocument(document: SvgDocument, input: SvgInput): SvgDocu
         svgVersion = node["version"]?.takeIf(String::isNotEmpty),
         viewIds = viewIds,
         elementIds = elementIds,
-        cssAnimated = cssAnimated,
         cssDurationMillis = cssDuration,
-        isAnimated = smilPlan.isAnimated || cssAnimated,
+        dynamicCssReferences = dynamicReferences,
+        isAnimated = smilPlan.isAnimated || cssAnimated || cssDuration != 0L,
         animationDurationMillis = animationDuration,
         isInteractive = metricStyles?.hasPointerSelectors == true || smilPlan.specs.any { spec ->
             spec.beginSpecs.any { it is SmilTimeSpec.Event } || spec.endSpecs.any { it is SmilTimeSpec.Event }
         },
+    )
+}
+
+internal fun svgIntrinsicViewport(
+    style: SvgStyle, viewBox: String?, input: SvgInput, view: SvgView?, renderDpi: Float,
+): SvgViewport {
+    val parsedBox = viewBox?.let { svgViewBox(it, strictSyntax = input == SvgInput.Readme) }
+    // SVG 2 §8.6 treats negative viewBox dimensions as if the attribute were absent.
+    require(input != SvgInput.Readme || viewBox == null || parsedBox != null) { "Invalid SVG root viewBox" }
+    val dpiViewport = SvgViewport(0f, 0f, dpi = renderDpi)
+    val box = (view?.box ?: parsedBox)?.takeUnless(RectF::isEmpty)
+    val width = imageDimension(style, "width", Float.NaN, dpiViewport)
+    val height = imageDimension(style, "height", Float.NaN, dpiViewport)
+    val ratio = box?.let { it.width() / it.height() }
+    return SvgViewport(
+        width ?: height?.let { if (ratio != null) it * ratio else null } ?: box?.width() ?: 300f,
+        height ?: width?.let { if (ratio != null) it / ratio else null } ?: box?.height() ?: 150f,
+        dpi = renderDpi,
     )
 }
 
@@ -210,6 +249,24 @@ private fun <T> withMeasuredRenderer(
         SvgFailureReason.RenderLimitExceeded
     } else SvgFailureReason.RenderError
     SvgResult.Failure(reason, message)
+}
+
+// Keep timing-only samples on the renderer's actual SMIL and CSS cascade. They have
+// no painting side effects and cannot initiate image or font resolution.
+internal fun sampleSvgCssTimeline(
+    document: ParsedSvgDocument, options: SvgRenderOptions, timeMillis: Long,
+    interaction: SvgInteractionState, sample: CssAnimationSample,
+): Boolean {
+    val viewport = options.viewport?.let { SvgViewport(it.width.toFloat(), it.height.toFloat(), dpi = options.renderDpi) }
+    return withMeasuredRenderer(
+        document.svgDocument, document.maxBytes, options.maxLayoutSide, options.maxRasterSide, document.input,
+        options.fragment, viewport, imageResolver = null, darkMode = options.darkMode, fonts = null,
+        styleSheetLoader = options.styleSheetLoader?.let { it::load }, additionalCss = options.additionalCss,
+        defaultFontFamily = options.defaultFontFamily, defaultColor = options.currentColor.toCssColorString(),
+        renderDpi = options.renderDpi, viewBoxOverride = options.viewBox, preserveAspectRatioOverride = options.preserveAspectRatio,
+        targetId = options.targetId, softwareFiltering = options.softwareFiltering, sampleTimeMillis = timeMillis,
+        cssVariables = options.cssVariables, interaction = interaction.withCss(null, sample),
+    ) { renderer, layout, _, _ -> renderer.prepareRoot(layout) } is SvgResult.Success && sample.resolved
 }
 
 internal fun measureSvgLayoutSizeResult(
@@ -409,6 +466,7 @@ internal fun drawSvgToCanvasResult(
     sampleTimeMillis: Long = 0L,
     cssVariables: Map<String, String> = emptyMap(),
     interaction: SvgInteractionState? = null,
+    frame: SvgStaticFrame? = null,
     cache: SvgDisplayListCache? = null,
     cacheKey: DisplayListCacheKey? = null,
     canCache: (() -> Boolean)? = null,
@@ -418,11 +476,6 @@ internal fun drawSvgToCanvasResult(
         fragment != null && fragment.length > 65_536
     ) {
         throw SvgLimitException(SvgFailureReason.InvalidOptions, "Invalid SVG draw target or options")
-    }
-    if (cache != null && cacheKey != null) {
-        cache.tryReplay(cacheKey, composeCanvas, targetWidth, targetHeight)?.let { links ->
-            return SvgResult.Success(links)
-        }
     }
     val static = input == SvgInput.Default
     val view = resolveEffectiveView(document, fragment, viewBoxOverride, preserveAspectRatioOverride, targetId)
@@ -438,7 +491,7 @@ internal fun drawSvgToCanvasResult(
         imageResolver.takeIf { static }, darkMode, documentViewport, styleSheets, fonts.takeIf { static },
         defaultFontFamily.takeIf { static }, defaultColor = defaultColor, input = input, renderDpi = renderDpi,
         softwareFiltering = softwareFiltering, sampleTimeMillis = sampleTimeMillis, cssVariables = effectiveCssVars,
-        interaction = interaction.takeIf { static })
+        interaction = interaction.takeIf { static }, frame = frame)
     try {
         val viewport = documentViewport?.let(renderer::documentRootViewport) ?: renderer.intrinsicViewport()
         val (width, height) = documentViewport ?: viewport
@@ -449,12 +502,14 @@ internal fun drawSvgToCanvasResult(
             )
         }
         require(width >= 1f && height >= 1f) { "SVG layout size is empty: ${width}x$height" }
+        renderer.prepareRoot(viewport)
+        val rasterScale = if (renderer.trackColorLayers) composeCanvas.svgDeviceScale() else null
         val drawInto: (Canvas) -> Unit = { canvas ->
             val save = canvas.save()
             try {
                 canvas.clipRect(0f, 0f, targetWidth, targetHeight)
                 canvas.scale(targetWidth / width, targetHeight / height)
-                renderer.drawRoot(canvas, viewport, bitmap = null, linkRegionsInDeviceSpace = true)
+                renderer.drawPreparedRoot(canvas, viewport, directViewport = documentViewport ?: viewport, rasterScale = rasterScale)
             } finally {
                 canvas.restoreToCount(save)
             }
@@ -466,7 +521,7 @@ internal fun drawSvgToCanvasResult(
             val links = renderer.collectedLinkRegions()
             val shouldStore = canCache?.invoke() ?: true
             if (shouldStore) {
-                val entry = CachedDisplayList(cacheKey!!, recorded, links)
+                val entry = CachedDisplayList(cacheKey!!, recorded, links, rasterScale = rasterScale)
                 if (entry.tryAcquire()) {
                     try {
                         cache!!.put(entry)
@@ -595,6 +650,7 @@ private class SvgRenderer(
     private val sampleTimeMillis: Long = 0L,
     private val cssVariables: Map<String, String> = emptyMap(),
     private val interaction: SvgInteractionState? = null,
+    private val frame: SvgStaticFrame? = null,
 ) {
     private val importedDocuments by lazy { HashMap<SvgDocument, String>() }
     private val resolvedBases by lazy { HashMap<SvgXmlBase, String?>() }
@@ -608,20 +664,14 @@ private class SvgRenderer(
     private var styles: SvgStyles
 
     init {
-        smilSample = if (document.smilPlan.isAnimated) {
-            evaluateSmilAnimations(
-                plan = document.smilPlan,
-                sampleTimeMillis = sampleTimeMillis,
-                viewport = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi),
-                events = interaction?.events.orEmpty(),
-                shapeResolver = ::resolveSmilMpathReference,
-                chargeWork = { work ->
-                    budget.remaining -= work
-                    require(budget.remaining >= 0) { "SVG SMIL animation evaluation exceeds limits" }
-                },
-            )
-        } else SmilEvaluatedSample.Empty
-        mpathBaseStyles = null
+        if (document.smilPlan.isAnimated) {
+            try {
+                smilSample = sampleAnimations()
+            } finally {
+                mpathBaseStyles?.closeFonts()
+                mpathBaseStyles = null
+            }
+        }
         styles = SvgStyles(
             document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
             ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
@@ -629,7 +679,46 @@ private class SvgRenderer(
         )
     }
 
+    private fun sampleAnimations(): SmilEvaluatedSample = evaluateSmilAnimations(
+        plan = document.smilPlan,
+        sampleTimeMillis = sampleTimeMillis,
+        viewport = mediaViewport ?: (if (document.smilPlan.hasMixedPacing) smilBaseStyles().smilViewport else null)
+            ?: SvgViewport(300f, 150f, dpi = renderDpi),
+        events = interaction?.events.orEmpty(),
+        shapeResolver = ::resolveSmilMpathReference,
+        baseStyles = ::smilBaseStyles,
+        darkMode = darkMode,
+        rootViewBox = view?.box,
+        chargeWork = { work ->
+            budget.remaining -= work
+            require(budget.remaining >= 0) { "SVG SMIL animation evaluation exceeds limits" }
+        },
+    )
+
     private fun nodeAttr(node: SvgNode, name: String): String? = smilSample.getOrNode(node, name)
+
+    private fun smilBaseStyles(): SvgStyles {
+        mpathBaseStyles?.let { return it }
+        fun create(viewport: SvgViewport?) = SvgStyles(
+            document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
+            defaultColor = defaultColor, detachedSubtrees = document.detachedSubtrees, rootCssVariables = cssVariables,
+            animationTimeMillis = sampleTimeMillis, interaction = interaction, readme = input == SvgInput.Readme,
+            ownerDocument = document,
+        )
+        var base = create(mediaViewport)
+        if (mediaViewport == null) {
+            // A to-animation starts at the cascaded value in the actual CSS viewport, not
+            // at the value selected before the document's intrinsic dimensions were known.
+            val root = document.root
+            val viewport = svgIntrinsicViewport(base.resolve(root), root["viewBox"], input, view, renderDpi)
+            if (base.hasViewportMediaQueries) {
+                base.closeFonts()
+                base = create(viewport)
+            } else base.updateViewport(viewport)
+        }
+        mpathBaseStyles = base
+        return base
+    }
 
     private fun resolveSmilMpathReference(mpath: SvgNode): ResolvedMotionPath? {
         val href = mpath["href"] ?: return null
@@ -640,14 +729,10 @@ private class SvgRenderer(
         } ?: return null
         if (!motionPathRefs.add(target)) return null
         return try {
-            val ownerStyles = importedStyles?.get(target) ?: mpathBaseStyles ?: SvgStyles(
-                document.root, view?.target, mediaViewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                detachedSubtrees = document.detachedSubtrees, rootCssVariables = cssVariables,
-                readme = input == SvgInput.Readme, ownerDocument = document,
-            ).also { mpathBaseStyles = it }
+            val ownerStyles = importedStyles?.get(target) ?: smilBaseStyles()
             val targetStyle = ownerStyles.resolve(target)
             val vp = mediaViewport ?: SvgViewport(300f, 150f, dpi = renderDpi)
-            val geometry = svgShape(target, vp, value = targetStyle::get) ?: return null
+            val geometry = svgShape(target, vp, value = targetStyle::get, smilSample = smilSample) ?: return null
             val path = geometry.path
             elementTransform(target, targetStyle, vp) { path.svgBounds() }?.let(path::transform)
             ResolvedMotionPath(path, geometry.singleClosedSubpath, targetStyle.authorPathLength())
@@ -705,7 +790,7 @@ private class SvgRenderer(
         }
     }
     private var hasExternalColorInterpolation = false
-    private val trackColorLayers
+    val trackColorLayers
         get() = styles.hasColorInterpolationDeclarations || hasExternalColorInterpolation ||
             (imageResolver != null && styles.hasExternalNodeReferences)
     private val rootRasterMatrix = Matrix()
@@ -756,8 +841,25 @@ private class SvgRenderer(
         viewport: SvgViewport,
         bitmap: Bitmap? = null,
         stretchImage: Boolean = false,
-        linkRegionsInDeviceSpace: Boolean = false,
     ) {
+        prepareRoot(viewport)
+        drawPreparedRoot(canvas, viewport, bitmap, stretchImage)
+    }
+
+    fun prepareRoot(viewport: SvgViewport) {
+        updateRootStyles(viewport)
+        if (imageDepth == 0 && input == SvgInput.Default) interaction?.cssSample?.let { sample ->
+            // Scoped SMIL values can re-evaluate during timing traversal and charge this renderer.
+            val remaining = budget.remaining
+            try {
+                sample.prepare(styles)
+            } finally {
+                budget.remaining = remaining
+            }
+        }
+    }
+
+    private fun updateRootStyles(viewport: SvgViewport) {
         if (mediaViewport == null || imageDepth > 0 && mediaViewport != viewport) {
             mediaViewport = viewport
             if (styles.hasViewportMediaQueries) {
@@ -771,13 +873,40 @@ private class SvgRenderer(
                 styles.updateViewport(viewport)
             }
         }
+    }
+
+    fun drawPreparedRoot(
+        canvas: Canvas, viewport: SvgViewport, bitmap: Bitmap? = null, stretchImage: Boolean = false,
+        directViewport: SvgViewport? = null, rasterScale: Size? = null,
+    ) {
+        // The caller's canvas has no readable backdrop. Isolate just the SVG when its children need
+        // linear-light compositing, preserving the caller's transform and device-space link regions.
+        if (directViewport != null && rasterScale != null) {
+            val region = RectF(0f, 0f, directViewport.width, directViewport.height)
+            val sampling = Matrix().also(canvas::getMatrix)
+            sampling.postConcat(Matrix().apply { setScale(rasterScale.width, rasterScale.height) })
+            val (width, height) = surfaceSize(canvas, region, contextToDevice = sampling)
+            val layer = surface(region, width, height)
+            try {
+                layer.canvas.getMatrix(rootRasterMatrix)
+                hasRootRasterInverse = rootRasterMatrix.invert(rootRasterInverse)
+                rootRasterInverse.postConcat(Matrix().also(canvas::getMatrix))
+                drawRootContent(layer.canvas, viewport, layer.bitmap, stretchImage)
+                canvas.drawBitmap(layer.bitmap, null, region, bitmapPaint)
+            } finally {
+                layer.bitmap.recycle()
+            }
+            return
+        }
         canvas.getMatrix(rootRasterMatrix)
-        hasRootRasterInverse = if (linkRegionsInDeviceSpace) {
+        hasRootRasterInverse = if (directViewport != null) {
             rootRasterInverse.setScale(1f, 1f)
             true
-        } else {
-            rootRasterMatrix.invert(rootRasterInverse)
-        }
+        } else rootRasterMatrix.invert(rootRasterInverse)
+        drawRootContent(canvas, viewport, bitmap, stretchImage)
+    }
+
+    private fun drawRootContent(canvas: Canvas, viewport: SvgViewport, bitmap: Bitmap?, stretchImage: Boolean) {
         val root = document.root
         val rootStyle = definition(root)
         val rootViewport = viewport.copy(rootFontSize = rootStyle.rootFontSize, dpi = renderDpi)
@@ -812,19 +941,7 @@ private class SvgRenderer(
     }
 
     private fun prepareLayoutQuery(viewport: SvgViewport): SvgViewport {
-        if (mediaViewport == null || imageDepth > 0 && mediaViewport != viewport) {
-            mediaViewport = viewport
-            if (styles.hasViewportMediaQueries) {
-                styles.closeFonts()
-                styles = SvgStyles(
-                    document.root, view?.target, viewport, darkMode, styleSheets, fonts, defaultFontFamily,
-                    ::loadWebFont, defaultColor, document.detachedSubtrees, cssVariables, smilSample, sampleTimeMillis, interaction,
-                    readme = input == SvgInput.Readme, ownerDocument = document,
-                )
-            } else {
-                styles.updateViewport(viewport)
-            }
-        }
+        updateRootStyles(viewport)
         rootRasterMatrix.setScale(1f, 1f)
         val rootStyle = definition(document.root)
         rootViewportRect = RectF(0f, 0f, viewport.width, viewport.height)
@@ -1107,24 +1224,9 @@ private class SvgRenderer(
         return true
     }
 
-    fun intrinsicViewport(): SvgViewport {
-        val node = document.root
-        val style = definition(node)
-        val viewBox = nodeAttr(node, "viewBox")
-        val parsedBox = readViewBox(viewBox)
-        // SVG 2 §8.6 treats negative viewBox dimensions as if the attribute were absent.
-        require(input != SvgInput.Readme || viewBox == null || parsedBox != null) { "Invalid SVG root viewBox" }
-        val dpiViewport = SvgViewport(0f, 0f, dpi = renderDpi)
-        val box = (view?.box ?: parsedBox)?.takeUnless(RectF::isEmpty)
-        val width = imageDimension(style, "width", Float.NaN, dpiViewport)
-        val height = imageDimension(style, "height", Float.NaN, dpiViewport)
-        val ratio = box?.let { it.width() / it.height() }
-        return SvgViewport(
-            width ?: height?.let { if (ratio != null) it * ratio else null } ?: box?.width() ?: 300f,
-            height ?: width?.let { if (ratio != null) it / ratio else null } ?: box?.height() ?: 150f,
-            dpi = renderDpi,
-        )
-    }
+    fun intrinsicViewport(): SvgViewport = svgIntrinsicViewport(
+        definition(document.root), nodeAttr(document.root, "viewBox"), input, view, renderDpi,
+    )
 
     fun documentRootViewport(viewport: SvgViewport): SvgViewport {
         val node = document.root
@@ -1345,7 +1447,10 @@ private class SvgRenderer(
             val style = resolved ?: stylesFor(node).resolve(node, inherited, useRoot, template)
             val alpha = opacity(style["opacity"])
             val blend = svgBlendMode(style["mix-blend-mode"])
-            val isolate = style["isolation"].equals("isolate", ignoreCase = true)
+            // SVG 2 §3.10: an SVG fragment blends on a transparent backdrop. The
+            // outermost bitmap is already isolated; a caller's Canvas need not be.
+            val isolate = style["isolation"].equals("isolate", ignoreCase = true) ||
+                node.name == "svg" && (drawing.target == null || node !== document.root) && stylesFor(node).hasBlendModes
             if (style["display"] == "none" || alpha == 0f) return@visit
             if ((node.name == "svg" || node.name == "symbol") && viewBox(node, viewportOverride)?.isEmpty == true) return@visit
             val elementViewport = if (node.name == "foreignObject") {
@@ -1627,7 +1732,10 @@ private class SvgRenderer(
                     drawing.canvas.saved {
                         if (style["overflow"] != "visible") drawing.canvas.clipRect(viewportClip(viewport, style, drawing.viewport))
                         if (visible && node.name == "svg") drawViewportFill(drawing.canvas, viewport, style)
-                        drawing.canvas.concat(viewportMatrix(viewport, box, viewportAspectRatio(node, viewportOverride)))
+                        val aspect = viewportAspectRatio(node, viewportOverride)
+                        if (box != null && aspect?.align == SvgViewportAlignment.None && imageDepth > 0) {
+                            mapImageViewport(drawing.canvas, viewport, box)
+                        } else drawing.canvas.concat(viewportMatrix(viewport, box, aspect))
                         activeView(node, viewportOverride)?.transform?.let(drawing.canvas::concat)
                         val inner = SvgDrawing(drawing.canvas, innerViewport(viewport, box, drawing.viewport), drawing.deviceToRoot,
                             drawing.background, drawing.backgroundBounds, drawing.backgroundUnderlay, drawing.target,
@@ -1685,6 +1793,13 @@ private class SvgRenderer(
     }
 
     private fun drawChildren(node: SvgNode, style: SvgStyle, drawing: SvgDrawing, template: SvgUseShadow? = null) {
+        if (frame != null && node === document.root && drawing.target == null && drawing.canvas.supportsDisplayLists &&
+            !styles.hasStackLevels && !style.hasEffectsOrClip && !style.hasActiveMotionPath() && !isAnimatedNode(node, style) &&
+            (document.smilPlan.isAnimated || styles.hasCssAnimations)
+        ) {
+            drawAnimatedChildren(frame, node.children, style, drawing)
+            return
+        }
         if (node.children.size < 2 || !stylesFor(node).hasStackLevels) {
             for (child in node.children) draw(child, drawing, style, template = template)
             return
@@ -1695,6 +1810,84 @@ private class SvgRenderer(
             else child to stylesFor(child).resolve(child, style, template = template)
         }.sortedBy { (_, childStyle) -> childStyle["z-index"]?.toIntOrNull() ?: 0 }
         for ((child, childStyle) in children) draw(child, drawing, style, resolved = childStyle)
+    }
+
+    private fun isAnimatedNode(node: SvgNode, style: SvgStyle): Boolean =
+        node in document.animationTargets || styles.hasCssAnimations &&
+            style["animation-name"]?.let { !it.equals("none", ignoreCase = true) } == true
+
+    // Only self-contained solid geometry is independent of referenced resources, links and other frames.
+    private fun isStaticGeometry(node: SvgNode, parent: SvgStyle): Boolean {
+        if (node.name !in cacheableGeometry || node in document.animationTargets ||
+            node["requiredFonts"] != null || node["systemLanguage"] != null
+        ) return false
+        val style = styles.resolve(node, parent)
+        if (isAnimatedNode(node, style) || style.hasMarkers || style.hasEffectsOrClip || style.hasActiveMotionPath() ||
+            style["mix-blend-mode"] != "normal" || style["enable-background"] != "accumulate" ||
+            svgPaintUrl(style["fill"]) != null || svgPaintUrl(style["stroke"]) != null
+        ) return false
+        return node.name != "g" || node.children.all { isStaticGeometry(it, style) }
+    }
+
+    // Record complete adjacent runs in output coordinates; keep the live root clip and sibling order on replay.
+    private fun drawAnimatedChildren(frame: SvgStaticFrame, children: List<SvgNode>, parent: SvgStyle, drawing: SvgDrawing) {
+        val canvas = drawing.canvas
+        val transform = Matrix().also(canvas::getMatrix)
+        val recordedTransform = RecordedTransform(transform)
+        var index = 0
+        var runs = 0
+        while (index < children.size) {
+            val first = children[index]
+            if (runs >= 3 || first.name !in cacheableGeometry || first in document.animationTargets) {
+                draw(first, drawing, parent)
+                index++
+                continue
+            }
+            val key = frame.key(first, recordedTransform)
+            var hit: CachedDisplayList? = null
+            canvas.saved {
+                canvas.setMatrix(null)
+                hit = frame.cache.tryReplay(key, frame.canvas, frame.width, frame.height, budget.remaining, budget.remainingPixels)
+            }
+            val cached = hit
+            if (cached != null) {
+                budget.remaining -= cached.work
+                budget.remainingPixels -= cached.layerPixels
+                index = cached.nextChild
+                runs++
+                continue
+            }
+            var end = index
+            while (end < children.size && isStaticGeometry(children[end], parent)) end++
+            if (end == index || end == index + 1 && first.name != "g" && first.name != "path") {
+                draw(first, drawing, parent)
+                index++
+                continue
+            }
+            val work = budget.remaining
+            val pixels = budget.remainingPixels
+            val recorded = recordSvgDisplayList(frame.canvas, frame.width, frame.height) { target ->
+                target.concat(transform)
+                val layer = SvgDrawing(target, drawing.viewport)
+                for (i in index until end) draw(children[i], layer, parent)
+            }
+            var replayed = false
+            if (recorded != null) {
+                try {
+                    canvas.saved {
+                        canvas.setMatrix(null)
+                        replayed = recorded.replay(frame.canvas, frame.width, frame.height)
+                    }
+                    if (replayed) frame.cache.put(CachedDisplayList(key, recorded, emptyList(), end,
+                        work - budget.remaining, pixels - budget.remainingPixels))
+                } finally {
+                    if (!replayed) recorded.dispose()
+                }
+            }
+            if (!replayed) for (i in index until end) draw(children[i], drawing, parent)
+            index = end
+            runs++
+        }
     }
 
     private fun switchChild(node: SvgNode): SvgNode? =
@@ -1711,7 +1904,7 @@ private class SvgRenderer(
         trackTextRuns(svgText(node, style, viewport, stylesFor(node), fontTarget = ::textFontTarget, textForId = ::referencedText, forClip = forClip) { reference ->
             uri(reference)?.let { target ->
                 val targetStyle = definition(target)
-                svgShape(target, viewport, value = targetStyle::get)?.let { geometry ->
+                svgShape(target, viewport, value = targetStyle::get, smilSample = smilSample)?.let { geometry ->
                     val path = geometry.path
                     drawingTransform(target, targetStyle, viewport) { stroked ->
                         if (stroked) strokeReferenceBounds(geometry, targetStyle, viewport, budget) else path.svgBounds()
@@ -2181,6 +2374,7 @@ private class SvgRenderer(
                 server, source?.bounds ?: bounds(), paintDrawing.viewport, ::uri,
                 { node, parent, shadow -> stylesFor(node).resolve(node, parent, template = shadow) }, ::styleColor,
                 attrOf = ::nodeAttr,
+                smilSample = smilSample,
             )
             // A referenced pattern is outside the marker or use subtree. Its tile
             // must not capture that subtree's context in the shared pattern cache.
@@ -2237,7 +2431,15 @@ private class SvgRenderer(
         }
         val transform = svgPaintServerTransform(value, style, units) ?: return@visit null
         val font = fontSize(style)
-        fun length(name: String, extent: Float) = svgLength(attr(name), extent, fontSize = font, viewport = units)
+        fun length(name: String, extent: Float): Float {
+            // SVG 2 §14.1.1, §14.3.1: use the first template defining the attribute,
+            // but pace in the referencing pattern's effective coordinate system.
+            val coordinate = chain.firstNotNullOfOrNull { template ->
+                val raw = nodeAttr(template, name) ?: return@firstNotNullOfOrNull null
+                smilSample.sampleFor(template)?.paintCoordinate(name, style, units) ?: raw
+            }
+            return svgLength(coordinate, extent, fontSize = font, viewport = units)
+        }
         val left = length("x", units.width)
         val top = length("y", units.height)
         val width = length("width", units.width)
@@ -2284,12 +2486,10 @@ private class SvgRenderer(
                 drawChildren(contents, style, SvgDrawing(canvas, viewport, target = tile.bitmap), shadow)
                 rendered = true
                 if (patternTiles.size >= MAX_PATTERN_TILE_CACHE) {
-                    val iterator = patternTiles.entries.iterator()
-                    if (iterator.hasNext()) {
-                        val eldest = iterator.next()
-                        iterator.remove()
-                        eldest.value.recycle()
-                    }
+                    val iterator = patternTiles.values.iterator()
+                    val eldest = iterator.next()
+                    iterator.remove()
+                    eldest.recycle()
                 }
                 patternTiles[key] = tile.bitmap
                 tile.bitmap
@@ -2486,7 +2686,7 @@ private class SvgRenderer(
         if (node.name != "clipPath" && style["display"] == "none" || node.name == "foreignObject") return@visit SvgClip.Outline(Path())
         if (node.name != "clipPath" && !passesFontConditions(node)) return@visit SvgClip.Outline(Path())
         val contentViewport = if (contentBounds != null) viewport.userCoordinates(1f, 1f) else viewport
-        val shape = svgShape(node, contentViewport, value = style::get)
+        val shape = svgShape(node, contentViewport, value = style::get, smilSample = smilSample)
         val rawGeometry = when {
             shape != null -> SvgClip.Outline(when (style["visibility"]) {
                 "hidden", "collapse" -> Path()
@@ -3641,7 +3841,7 @@ private class SvgRenderer(
         if (!motionPathRefs.add(target)) return null
         return try {
             val targetStyle = definition(target)
-            val geometry = svgShape(target, viewport, value = targetStyle::get) ?: return null
+            val geometry = svgShape(target, viewport, value = targetStyle::get, smilSample = smilSample) ?: return null
             val path = geometry.path
             drawingTransform(target, targetStyle, viewport) { stroked ->
                 if (stroked) strokeReferenceBounds(geometry, targetStyle, viewport, budget) else path.svgBounds()
@@ -3814,10 +4014,12 @@ private sealed interface EmbeddedImage {
     class Vector(val renderer: SvgRenderer, override val dimensions: EmbeddedImageSize) : EmbeddedImage
 }
 
-private val nonDrawing = svgFontDefinitionElements + smilAnimationElements + setOf(
+internal val nonDrawing = svgFontDefinitionElements + smilAnimationElements + setOf(
     "#text", "defs", "title", "desc", "metadata", "style", "link", "linearGradient", "radialGradient", "stop", "symbol",
     "clipPath", "mask", "filter", "pattern", "marker", "view", "solidColor", "tbreak",
 )
+private val cacheableGeometry = setOf("g", "path", "polygon", "polyline", "line", "rect", "circle", "ellipse")
+private val paintedPointerEvents = setOf("visiblepainted", "painted", "auto")
 private val textBlocks = setOf("text", "textArea")
 private val markerProperties = listOf("marker-start", "marker-mid", "marker-end")
 
@@ -3963,23 +4165,46 @@ private fun viewportReference(value: String?, viewport: SvgViewport, fontSize: F
     }
 }
 
+// SVG 2 §12.3: the host has already fitted the image and clipped its positioning area.
+// Map the actual viewport edges before dividing by the inner viewBox. Multiplying two
+// rounded scales can leave an edge just short of the very clip it should coincide with.
+private fun mapImageViewport(canvas: Canvas, viewport: RectF, box: RectF) {
+    val parent = Matrix().also(canvas::getMatrix)
+    if (isAxisAlignedPositiveScale(parent)) {
+        // Use the same Float32 coordinates as the canvas clip, including on JS where
+        // arithmetic on scalar Floats is otherwise evaluated as JavaScript Numbers.
+        val corners = floatArrayOf(viewport.left, viewport.top, viewport.right, viewport.bottom)
+        parent.mapPoints(corners)
+        val mapped = RectF(corners[0], corners[1], corners[2], corners[3])
+        if (!mapped.isEmpty && mapped.width().isFinite() && mapped.height().isFinite()) {
+            canvas.setMatrix(viewportMatrix(mapped, box, SvgAspectRatio.Stretch))
+            return
+        }
+    }
+    canvas.concat(viewportMatrix(viewport, box, SvgAspectRatio.Stretch))
+}
+
 private fun viewportMatrix(rect: RectF, box: RectF?, preserve: SvgAspectRatio?): Matrix = Matrix().apply {
     if (box == null) {
         setTranslate(rect.left, rect.top)
         return@apply
     }
     val aspect = preserve ?: SvgAspectRatio.Default
-    val sx = rect.width() / box.width()
-    val sy = rect.height() / box.height()
+    val width = rect.right.toDouble() - rect.left
+    val height = rect.bottom.toDouble() - rect.top
+    val boxWidth = box.right.toDouble() - box.left
+    val boxHeight = box.bottom.toDouble() - box.top
+    val sx = width / boxWidth
+    val sy = height / boxHeight
     if (aspect.align == SvgViewportAlignment.None) {
-        setScale(sx, sy)
-        postTranslate(rect.left - box.left * sx, rect.top - box.top * sy)
+        setScale(sx.toFloat(), sy.toFloat())
+        postTranslate((rect.left - box.left * sx).toFloat(), (rect.top - box.top * sy).toFloat())
         return@apply
     }
     val scale = if (aspect.slice) maxOf(sx, sy) else minOf(sx, sy)
-    setScale(scale, scale)
-    postTranslate(rect.left + (rect.width() - box.width() * scale) * aspect.align.x - box.left * scale,
-        rect.top + (rect.height() - box.height() * scale) * aspect.align.y - box.top * scale)
+    setScale(scale.toFloat(), scale.toFloat())
+    postTranslate((rect.left + (width - boxWidth * scale) * aspect.align.x - box.left * scale).toFloat(),
+        (rect.top + (height - boxHeight * scale) * aspect.align.y - box.top * scale).toFloat())
 }
 
 private fun SvgStyle.authorPathLength(): Double? {

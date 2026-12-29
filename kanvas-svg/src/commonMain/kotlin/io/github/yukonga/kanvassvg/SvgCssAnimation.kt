@@ -91,11 +91,12 @@ internal sealed interface CssTimingFunction {
 
     class Steps(val steps: Int, val position: StepPosition) : CssTimingFunction {
         override fun evaluate(t: Double, beforeFlag: Boolean): Double {
-            var currentStep = floor(t * steps.toDouble()).toLong()
+            val positionInSteps = svgSnapInteger(t * steps)
+            var currentStep = floor(positionInSteps).toLong()
             if (position == StepPosition.JumpStart || position == StepPosition.JumpBoth) {
                 currentStep += 1L
             }
-            if (beforeFlag && (t * steps.toDouble()) % 1.0 == 0.0) {
+            if (beforeFlag && positionInSteps % 1.0 == 0.0) {
                 currentStep -= 1L
             }
             if (t >= 0.0 && currentStep < 0L) currentStep = 0L
@@ -390,15 +391,79 @@ private fun parseKeyframeSelectorOffsets(selectorRaw: String): List<Double>? {
 
 // --- Active CSS Animation Evaluation ---
 
+private fun cssAnimationIterations(raw: String): Double =
+    if (raw.equals("infinite", true)) Double.POSITIVE_INFINITY else cssNumericValue(raw)?.coerceAtLeast(0.0) ?: 1.0
+
+// Keep the fractional boundary for sampling. Only the next integer frame request is rounded up.
+internal fun cssTimeMillis(raw: String, allowNegative: Boolean): Double =
+    svgSnapInteger((parseCssTimeSeconds(raw, allowNegative) ?: 0.0) * 1000.0)
+
+internal fun cssCombinedMillis(active: Double, delay: Double): Double {
+    // If two independently computed fractional times cancel, the difference has lost the
+    // significant bits needed for a ULP check. Compare the operands instead of rounding tiny delays.
+    if (delay < 0.0 && svgSnapInteger(active / -delay) == 1.0) return 0.0
+    return svgSnapInteger(delay + active)
+}
+
+private fun cssAnimationEndMillis(duration: Double, delay: Double, iterations: Double): Double {
+    val active = if (duration == 0.0 || iterations == 0.0) 0.0 else svgSnapInteger(duration * iterations)
+    return cssCombinedMillis(active, delay)
+}
+
 internal class CssAnimationTimelineSummary(
-    val isAnimated: Boolean,
-    val durationMillis: Long?, // null if infinite
-)
+    private val keyframes: Map<String, CssKeyframesRule>,
+    private val sample: CssAnimationSample?,
+    private val dynamicReferences: Boolean,
+) {
+    private var animated = false
+    private var endMillis = 0.0
+    var referenceChangeEndMillis = 0L
+        private set
+    // A finite paint change can disconnect an infinite animation encountered earlier in the tree.
+    val done: Boolean get() = !dynamicReferences && sample == null && !endMillis.isFinite()
+
+    fun include(node: SvgNode, style: SvgStyle, opacityOnly: Boolean = false) {
+        val names = style["animation-name"]?.takeUnless { it.equals("none", true) }?.let(::splitTopLevelCommaList)
+        if (names == null) {
+            sample?.unanimated(node, style)
+            return
+        }
+        val clocks = sample?.include(node, style, keyframes)
+        if (!dynamicReferences && !endMillis.isFinite()) return
+        fun list(property: String) = style[property]?.let(::splitTopLevelCommaList)
+            ?: listOf(requireNotNull(cssAnimationDefaults[property]))
+        val durations = list("animation-duration")
+        val delays = list("animation-delay")
+        val counts = list("animation-iteration-count")
+        val playStates = list("animation-play-state")
+        val fillModes = list("animation-fill-mode")
+        for ((index, raw) in names.withIndex()) {
+            val rule = validCssKeyframeName(raw)?.let(keyframes::get) ?: continue
+            if (rule.animatedProperties.isEmpty() || opacityOnly && rule.animatedProperties.none { it == "opacity" || it.startsWith("--") }) continue
+            if (playStates[index % playStates.size].trim().equals("paused", true)) continue
+            val duration = cssTimeMillis(durations[index % durations.size], allowNegative = false)
+            val delay = cssTimeMillis(delays[index % delays.size], allowNegative = true)
+            if (duration == 0.0 && delay <= 0.0 && fillModes[index % fillModes.size].trim().equals("none", true)) continue
+            val end = cssAnimationEndMillis(duration, delay, cssAnimationIterations(counts[index % counts.size]))
+            animated = true
+            val start = clocks?.get(index)?.startMillis ?: 0L
+            val boundary = start + end
+            if (dynamicReferences && boundary.isFinite() && boundary > referenceChangeEndMillis &&
+                rule.animatedProperties.any { changesCssReferences(it) }
+            ) referenceChangeEndMillis = ceil(boundary).toLong()
+            endMillis = maxOf(endMillis, boundary)
+            if (!dynamicReferences && !endMillis.isFinite()) return
+        }
+    }
+
+    fun result(): Pair<Boolean, Long?> = animated to if (endMillis.isFinite()) ceil(endMillis).toLong() else null
+}
 
 internal fun evaluateElementCssAnimations(
     baseLookup: (String) -> String?,
     keyframesRegistry: Map<String, CssKeyframesRule>,
-    sampleTimeMillis: Long,
+    sampleTimeMillis: Double,
+    clocks: List<CssAnimationClock?>?,
     fontSize: Float,
     viewport: SvgViewport?,
     currentColor: Int = Color.BLACK,
@@ -423,7 +488,9 @@ internal fun evaluateElementCssAnimations(
     val fillModes = listFor("animation-fill-mode")
     val playStates = listFor("animation-play-state")
 
-    val nowSec = sampleTimeMillis.coerceAtLeast(0L).toDouble() / 1000.0
+    val now = sampleTimeMillis.coerceAtLeast(0.0)
+    // Direct renderOptions snapshots may predate a viewport-dependent list change.
+    val matched = clocks?.let { matchCssAnimationClocks(it, names, playStates, keyframesRegistry, now.toLong(), now.toLong()) }
     val overrides = LinkedHashMap<String, String>()
 
     for ((i, rawName) in names.withIndex()) {
@@ -432,25 +499,21 @@ internal fun evaluateElementCssAnimations(
         val rule = keyframesRegistry[kfName] ?: continue
         if (rule.animatedProperties.isEmpty()) continue
 
-        val durSec = parseCssTimeSeconds(durations[i % durations.size], allowNegative = false) ?: 0.0
+        val duration = cssTimeMillis(durations[i % durations.size], allowNegative = false)
         val defaultTiming = parseCssTimingFunction(timings[i % timings.size]) ?: CssTimingFunction.Ease
-        val delaySec = parseCssTimeSeconds(delays[i % delays.size], allowNegative = true) ?: 0.0
-        val iterRaw = iterCounts[i % iterCounts.size].trim().lowercase()
-        val iterCount: Double = if (iterRaw == "infinite") Double.POSITIVE_INFINITY
-            else (cssNumericValue(iterRaw)?.coerceAtLeast(0.0) ?: 1.0)
+        val delay = cssTimeMillis(delays[i % delays.size], allowNegative = true)
+        val iterCount = cssAnimationIterations(iterCounts[i % iterCounts.size])
         val direction = directions[i % directions.size].trim().lowercase()
         val fillMode = fillModes[i % fillModes.size].trim().lowercase()
         val paused = playStates[i % playStates.size].trim().equals("paused", ignoreCase = true)
 
-        val effectiveTimeSec = if (paused) 0.0 else nowSec
-        val elapsed = effectiveTimeSec - delaySec
-
-        val activeDur = if (!iterCount.isFinite()) {
-            if (durSec == 0.0) 0.0 else Double.POSITIVE_INFINITY
-        } else {
-            val product = durSec * iterCount
-            if (product.isFinite()) product else Double.POSITIVE_INFINITY
+        val clock = matched?.get(i)
+        val localTime = when {
+            clock != null -> clock.heldMillis?.toDouble() ?: (now - clock.startMillis)
+            paused -> 0.0
+            else -> now
         }
+        val end = cssAnimationEndMillis(duration, delay, iterCount)
 
         val fillsBackwards = fillMode == "backwards" || fillMode == "both"
         val fillsForwards = fillMode == "forwards" || fillMode == "both"
@@ -460,12 +523,12 @@ internal fun evaluateElementCssAnimations(
         var inBeforePhase = false
         var inAfterPhase = false
 
-        if (elapsed < 0.0) {
+        if (localTime < delay) {
             if (!fillsBackwards) continue
             inBeforePhase = true
             currentIteration = 0.0
             rawSimpleProgress = 0.0
-        } else if (elapsed >= activeDur && activeDur.isFinite()) {
+        } else if (localTime >= end) {
             if (!fillsForwards) continue
             inAfterPhase = true
             if (iterCount == 0.0) {
@@ -475,44 +538,28 @@ internal fun evaluateElementCssAnimations(
                 // `dur == 0s` with `infinite` iterations: ends at iteration progress 1.0 with finite parity.
                 currentIteration = 0.0
                 rawSimpleProgress = 1.0
-            } else if (durSec == 0.0) {
-                if (iterCount >= 9e15) {
-                    currentIteration = 0.0
-                    rawSimpleProgress = 1.0
-                } else {
-                    val whole = floor(iterCount)
-                    val frac = iterCount - whole
-                    if (frac == 0.0 && iterCount >= 1.0) {
-                        currentIteration = (whole - 1.0).coerceAtLeast(0.0)
-                        rawSimpleProgress = 1.0
-                    } else {
-                        currentIteration = whole.coerceAtLeast(0.0)
-                        rawSimpleProgress = frac.coerceIn(0.0, 1.0)
-                    }
-                }
-            } else if (iterCount >= 9e15) {
-                // IEEE-754 doubles >= 2^53 are always exact integers.
-                currentIteration = iterCount - 1.0
-                rawSimpleProgress = 1.0
             } else {
-                val exactInt = abs(iterCount - iterCount.roundToLong().toDouble()) < 1e-7
-                if (exactInt && iterCount >= 1.0) {
-                    currentIteration = (iterCount.roundToLong() - 1L).toDouble()
+                val whole = floor(iterCount)
+                if (whole == iterCount) {
+                    currentIteration = whole - 1.0
                     rawSimpleProgress = 1.0
                 } else {
-                    currentIteration = floor(iterCount)
-                    rawSimpleProgress = (iterCount - currentIteration).coerceIn(0.0, 1.0)
+                    currentIteration = whole
+                    rawSimpleProgress = iterCount - whole
                 }
             }
         } else {
-            // In active phase: 0 <= elapsed < activeDur (with durSec > 0)
-            val ratio = elapsed / durSec
+            val elapsed = localTime - delay
+            val ratio = svgSnapInteger(elapsed / duration)
             if (!ratio.isFinite()) {
                 currentIteration = 0.0
                 rawSimpleProgress = 0.0
             } else {
                 currentIteration = floor(ratio)
-                rawSimpleProgress = (ratio - currentIteration).coerceIn(0.0, 1.0)
+                // Subtract whole iterations in clock units before division. Subtracting from
+                // the quotient loses low bits at step boundaries in later iterations.
+                rawSimpleProgress = if (ratio == currentIteration) 0.0
+                    else ((elapsed - currentIteration * duration) / duration).coerceIn(0.0, 1.0)
             }
         }
 
@@ -820,10 +867,7 @@ private fun unwrapCssPathIfNeeded(raw: String): String {
 internal fun interpolateSvgPathDataStrings(a: String, b: String, t: Double): String? {
     val va = parseNormalizedSvgPathCommands(a) ?: return null
     val vb = parseNormalizedSvgPathCommands(b) ?: return null
-    if (va.size != vb.size) return null
-    for (i in va.indices) {
-        if (va[i].verb != vb[i].verb || va[i].args.size != vb[i].args.size) return null
-    }
+    if (!compatiblePathCommands(va, vb)) return null
     return buildString {
         for (i in va.indices) {
             if (i > 0) append(' ')
@@ -833,12 +877,9 @@ internal fun interpolateSvgPathDataStrings(a: String, b: String, t: Double): Str
             append(verb)
             for (j in argsA.indices) {
                 append(' ')
-                if (verb == 'A' && (j == 3 || j == 4)) {
-                    val flag = if (t < 0.5) argsA[j] else argsB[j]
-                    append(if (flag >= 0.5) '1' else '0')
-                } else {
-                    append(formatCssAnimNumber(argsA[j] + (argsB[j] - argsA[j]) * t))
-                }
+                val value = argsA[j] + (argsB[j] - argsA[j]) * t
+                if (va[i].isArcFlag(j)) append(if (value != 0.0) '1' else '0')
+                else append(formatCssAnimNumber(value))
             }
         }
     }

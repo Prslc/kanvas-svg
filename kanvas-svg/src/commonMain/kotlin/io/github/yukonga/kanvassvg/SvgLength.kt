@@ -242,7 +242,7 @@ internal fun svgGeometrySize(value: String?, relative: Float, default: Float, fo
     }
 }
 
-private fun resolveLength(
+internal fun resolveLength(
     number: Float, unit: String, relative: Float, fontSize: Float, viewport: SvgViewport?,
 ): Float? = when (unit.lowercase()) {
     "", "px" -> number

@@ -117,7 +117,7 @@ class SvgSmilAnimationTest {
                 <path d="M 0 0 H 10 V 10 H 0 Z" fill="#ff00ff">
                     <animate attributeName="d"
                         from="M 0 0 H 10 V 10 H 0 Z"
-                        to="M 0 0 L 20 0 L 20 20 L 0 20 Z"
+                        to="M 0 0 H 20 V 20 H 0 Z"
                         dur="1s" fill="freeze"/>
                 </path>
             </svg>
@@ -127,6 +127,11 @@ class SvgSmilAnimationTest {
         val p0 = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 0L })).bitmap.toPixelMap()
         assertEquals(Color.Magenta, p0[5, 5])
         assertEquals(Color.Transparent, p0[25, 25])
+
+        // Halfway, the 15-unit box spans 20 pixels in the 30-unit viewBox.
+        val halfway = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 500L })).bitmap.toPixelMap()
+        assertEquals(Color.Magenta, halfway[17, 17])
+        assertEquals(Color.Transparent, halfway[23, 23])
 
         // At t = 1000ms: viewBox 20x20 scaled 2x into 40x40, path morphed to 20x20 -> covers entire 40x40!
         val p1000 = assertNotNull(doc.render(SvgRenderOptions { maxRasterScale = 1f; sampleTimeMillis = 1000L })).bitmap.toPixelMap()

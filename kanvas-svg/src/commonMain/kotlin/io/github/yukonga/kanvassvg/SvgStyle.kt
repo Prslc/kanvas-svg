@@ -13,7 +13,6 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.pow
 import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 
 private val cssObjectStyles = mapOf("object-fit" to "fill", "object-position" to "50% 50%")
 
@@ -101,6 +100,7 @@ internal class SvgNodeIndex(
     val hasStaticColorInterpolation: Boolean,
     val hasStaticExternalNodeReferences: Boolean,
     val hasStaticStackLevels: Boolean,
+    val hasStaticBlendModes: Boolean,
 )
 
 internal class SvgCompiledStyleSheet(
@@ -116,6 +116,7 @@ internal class SvgCompiledStyleSheet(
     val hasPointerSelectors: Boolean,
     val hasColorInterpolationDeclarations: Boolean,
     val hasStackLevels: Boolean,
+    val hasBlendModes: Boolean,
     val hasMediaQueries: Boolean,
     val hasViewportMediaQueries: Boolean,
 )
@@ -127,6 +128,7 @@ internal fun buildSvgNodeIndex(root: SvgNode, detachedSubtrees: List<DetachedSvg
     var hasColorInterp = false
     var hasExternalRefs = false
     var hasStackLevels = false
+    var hasBlendModes = false
     var indexWork = SVG_MAX_WORK * 256
     val chargeIndexWork: (Int) -> Unit = { units ->
         indexWork -= units
@@ -136,12 +138,14 @@ internal fun buildSvgNodeIndex(root: SvgNode, detachedSubtrees: List<DetachedSvg
     fun walk(node: SvgNode, detached: Boolean) {
         if (!hasColorInterp) {
             val inline = node["style"]
-            hasColorInterp = node["color-interpolation"] != null || inline != null &&
-                (inline.contains("color-interpolation", ignoreCase = true) || '\\' in inline && run {
+            // color-interpolation-filters only controls filter primitives, not the SVG backdrop.
+            hasColorInterp = node.name in smilAnimationElements && node["attributeName"]?.trim().equals("color-interpolation", true) ||
+                node["color-interpolation"]?.equals("sRGB", true) == false || inline != null &&
+                (inline.contains("color-interpolation", ignoreCase = true) || '\\' in inline) && run {
                     val parsed = node.cachedInlineDeclarations
                         ?: parseDeclarations(inline, chargeIndexWork).also { node.cachedInlineDeclarations = it }
-                    parsed.any { it.property == "color-interpolation" }
-                })
+                    parsed.any { it.property == "color-interpolation" && !it.value.equals("sRGB", true) }
+                }
         }
         if (!hasExternalRefs && node.name != "image") {
             val href = node["href"]
@@ -154,6 +158,16 @@ internal fun buildSvgNodeIndex(root: SvgNode, detachedSubtrees: List<DetachedSvg
                 val profiles = elementIccProfiles ?: HashMap<String, SvgColorProfile>().also { elementIccProfiles = it }
                 profiles[name] = SvgColorProfile(node, node["href"], SvgIccIntent.parse(node["rendering-intent"]))
             }
+        }
+        if (!hasBlendModes) {
+            val inline = node["style"]
+            // Imported shadows can introduce blending after painting has begun. Isolate
+            // the enclosing SVG fragment, not <use> itself (SVG 2 §§3.2.4, 3.10).
+            val href = if (node.name == "use") node["href"] else null
+            val animated = if (node.name in smilAnimationElements) node["attributeName"]?.trim() else null
+            hasBlendModes = node["mix-blend-mode"] != null || animated == "mix-blend-mode" ||
+                inline != null && (inline.contains("mix-blend-mode", ignoreCase = true) || '\\' in inline) ||
+                href != null && (!href.startsWith('#') || node.xmlBase != null) || animated == "href" || animated == "xlink:href"
         }
         if (!hasStackLevels && (node["z-index"] != null || node["style"]?.contains("z-index", ignoreCase = true) == true)) {
             hasStackLevels = true
@@ -189,6 +203,7 @@ internal fun buildSvgNodeIndex(root: SvgNode, detachedSubtrees: List<DetachedSvg
         hasStaticColorInterpolation = hasColorInterp,
         hasStaticExternalNodeReferences = hasExternalRefs,
         hasStaticStackLevels = hasStackLevels,
+        hasStaticBlendModes = hasBlendModes,
     )
 }
 
@@ -198,7 +213,7 @@ private val leafStyleElements = setOf(
 
 internal class SvgStyle internal constructor(
     private val values: Map<String, String?>,
-    private val parent: SvgStyle?,
+    internal val parent: SvgStyle?,
     val language: String? = parent?.language,
     private val customProperties: Map<String, String?> = emptyMap(),
     internal val useShadow: SvgUseShadow? = parent?.useShadow,
@@ -211,6 +226,7 @@ internal class SvgStyle internal constructor(
     internal val hasTransformProps: Boolean = computeHasTransformProps(values),
     internal val hasEffectsOrClip: Boolean = computeHasEffectsOrClip(values),
 ) {
+    internal var instanceHost: SvgNode? = null
     val rootFontSize: Float = parent?.rootFontSize ?: (values["font-size"]?.toFloatOrNull() ?: 16f)
     // A paint inherited through <use> keeps the URI context of its original declaration.
     fun referenceOrigin(property: String): SvgReferenceOrigin? = referenceOrigins[property]
@@ -319,10 +335,17 @@ internal class SvgStyles(
     private val interaction: SvgInteractionState? = null,
     private val readme: Boolean = false,
     private val ownerDocument: SvgDocument? = null,
+    compiled: SvgCompiledStyleSheet? = null,
 ) {
     private val keyframes: Map<String, CssKeyframesRule>
     private val parsedKeyframes = ArrayList<Pair<CssLayer?, CssKeyframesRule>>()
     val hasCssAnimations: Boolean get() = keyframes.isNotEmpty()
+    private var dynamicReferences: Boolean? = null
+    val hasDynamicCssReferences: Boolean
+        get() = dynamicReferences ?: dynamicCssReferences(ownerDocument, keyframes, hasViewportMediaQueries)
+            .also { dynamicReferences = it }
+    var cssReferenceChangeEndMillis: Long = 0L
+        private set
     /** True when a selector uses `:hover` or `:active`, so pointer state can change computed styles. */
     var hasPointerSelectors: Boolean = false
         private set
@@ -360,6 +383,8 @@ internal class SvgStyles(
         private set
     var hasStackLevels = false
         private set
+    var hasBlendModes = false
+        private set
     var hasExternalNodeReferences = false
         private set
     private var nextRule = 0
@@ -367,7 +392,22 @@ internal class SvgStyles(
     private var mutableCssFontFaces: ArrayList<SvgFontFace>? = null
     val documentFonts by lazy { SvgDocumentFonts(root, cssFontFaces, detachedSubtrees) }
     val fonts: SvgFontResources?
-    private var hasAnchorsCache: HashMap<Pseudo.Has, Pair<SvgUseShadow?, Set<SvgNode>>>? = null
+    // Relational selectors and filtered sibling positions can themselves depend on
+    // :hover/:active. Never reuse their results across different pointer snapshots.
+    private class SelectorSnapshot(val pointer: SvgInteractionState?) {
+        var hasAnchorsCache: HashMap<Pseudo.Has, Pair<SvgUseShadow?, Set<SvgNode>>>? = null
+        val filteredSiblingPositions = HashMap<Pseudo.FilteredPosition, MutableMap<SvgNode, Map<SvgNode, Int>>>()
+    }
+    private val currentSelectors = SelectorSnapshot(interaction)
+    private var historicalSelectors: SelectorSnapshot? = null
+
+    private fun selectorsAt(millis: Double): SelectorSnapshot {
+        if (interaction == null || !hasPointerSelectors || millis >= animationTimeMillis) return currentSelectors
+        val pointer = interaction.atDocumentTime(millis)
+        if (pointer === interaction) return currentSelectors
+        historicalSelectors?.let { if (it.pointer === pointer) return it }
+        return SelectorSnapshot(pointer).also { historicalSelectors = it }
+    }
 
     fun updateViewport(viewport: SvgViewport) {
         if (mediaViewport != viewport) {
@@ -379,6 +419,7 @@ internal class SvgStyles(
     fun closeFonts() {
         if (fonts !== inheritedFonts) fonts?.close()
     }
+    val loadedStyleSheets: Map<String, String?> get() = styleSheets?.loaded.orEmpty()
     private val styleSheetPass = styleSheets?.newPass()
     private val cssLayers = CssLayer()
     private val elementIccProfiles: Map<String, SvgColorProfile>
@@ -389,6 +430,18 @@ internal class SvgStyles(
     fun cssIccProfile(name: String): SvgColorProfile? = cssIccProfiles[name]
     fun attr(node: SvgNode, name: String): String? = smilSample.getOrNode(node, name)
 
+    fun textPathStartOffset(
+        node: SvgNode, style: SvgStyle, measured: Float, declared: Double?, fontSize: Float, viewport: SvgViewport,
+    ): String? {
+        val name = "startOffset"
+        val sample = smilSample.sampleFor(node) ?: return node[name]
+        if (sample.pacedCoordinates?.contains(name) != true) return attr(node, name)
+        // SVG 2 §11.8.2: percentage distances span the entire measured path; only
+        // non-percentage lengths are calibrated by the author's pathLength.
+        val coordinates = SmilCoordinates(viewport, pathLength = measured, pathScale = declared?.let { measured / it } ?: 1.0, fontSize = fontSize)
+        return sample.scoped?.invoke(style, coordinates, name)?.attributes?.get(name)?.text ?: attr(node, name)
+    }
+
     init {
         val nodeIndex = ownerDocument?.nodeIndex ?: buildSvgNodeIndex(root, detachedSubtrees)
         links = nodeIndex.links
@@ -397,9 +450,10 @@ internal class SvgStyles(
         hasColorInterpolationDeclarations = nodeIndex.hasStaticColorInterpolation
         hasExternalNodeReferences = nodeIndex.hasStaticExternalNodeReferences
         hasStackLevels = nodeIndex.hasStaticStackLevels
+        hasBlendModes = nodeIndex.hasStaticBlendModes
 
         val canUseCompiledCache = ownerDocument != null && styleSheetPass == null && styleSheets == null
-        val cachedSheet = if (canUseCompiledCache) {
+        val cachedSheet = compiled ?: if (canUseCompiledCache) {
             ownerDocument.getCompiledStyleSheet(darkMode, mediaViewport)
         } else null
 
@@ -416,6 +470,7 @@ internal class SvgStyles(
             hasPointerSelectors = cachedSheet.hasPointerSelectors
             if (cachedSheet.hasColorInterpolationDeclarations) hasColorInterpolationDeclarations = true
             if (cachedSheet.hasStackLevels) hasStackLevels = true
+            if (cachedSheet.hasBlendModes) hasBlendModes = true
             hasMediaQueries = cachedSheet.hasMediaQueries
             hasViewportMediaQueries = cachedSheet.hasViewportMediaQueries
         } else {
@@ -479,26 +534,7 @@ internal class SvgStyles(
             cssIccProfiles = mutableCssIccProfiles ?: emptyMap()
 
             if (canUseCompiledCache) {
-                ownerDocument.putCompiledStyleSheet(
-                    darkMode,
-                    mediaViewport,
-                    SvgCompiledStyleSheet(
-                        tagRules = tagRules,
-                        classRules = classRules,
-                        idRules = idRules,
-                        otherRules = otherRules,
-                        firstLetterRules = firstLetterRules,
-                        rollbackProperties = rollbackProperties,
-                        keyframes = keyframes,
-                        cssFontFaces = cssFontFaces,
-                        cssIccProfiles = cssIccProfiles,
-                        hasPointerSelectors = hasPointerSelectors,
-                        hasColorInterpolationDeclarations = hasColorInterpolationDeclarations,
-                        hasStackLevels = hasStackLevels,
-                        hasMediaQueries = hasMediaQueries,
-                        hasViewportMediaQueries = hasViewportMediaQueries,
-                    ),
-                )
+                ownerDocument.putCompiledStyleSheet(darkMode, mediaViewport, compiledSheet())
             }
         }
 
@@ -509,12 +545,33 @@ internal class SvgStyles(
         } else inheritedFonts
     }
 
+    private fun compiledSheet() = SvgCompiledStyleSheet(
+        tagRules, classRules, idRules, otherRules, firstLetterRules, rollbackProperties,
+        keyframes, cssFontFaces, cssIccProfiles, hasPointerSelectors, hasColorInterpolationDeclarations,
+        hasStackLevels, hasBlendModes, hasMediaQueries, hasViewportMediaQueries,
+    )
+
+    // Timing walks need the same cascade, not another call to resource loaders or
+    // a share of the selector, variable and font budgets reserved for painting.
+    internal fun timingStyles() = SvgStyles(
+        root, target, mediaViewport, darkMode, defaultFontFamily = defaultFontFamily, defaultColor = defaultColor,
+        detachedSubtrees = detachedSubtrees, rootCssVariables = rootCssVariables, smilSample = smilSample,
+        animationTimeMillis = animationTimeMillis, interaction = interaction, readme = readme,
+        ownerDocument = ownerDocument, compiled = compiledSheet(),
+    )
+
+    internal val timingSmilSample: SmilEvaluatedSample get() = smilSample
+
     fun resolve(node: SvgNode, parent: SvgStyle? = null, useRoot: Boolean = false, template: SvgUseShadow? = null): SvgStyle {
         if (parent != null) {
             if (!useRoot && template == null && parent.useShadow == null && links[node]?.parent?.let(documentStyles::get) === parent) {
                 return documentStyles.getOrPut(node) { compute(node, parent, null) }
             }
-            val shadow = if (useRoot) SvgUseShadow(node, parent.language) else template ?: parent.useShadow
+            val shadow = when {
+                useRoot -> SvgUseShadow(node, parent.language, host = parent.instanceHost, outer = parent.useShadow)
+                template != null -> template.copy(host = parent.instanceHost, outer = parent.useShadow)
+                else -> parent.useShadow
+            }
             return compute(node, parent, shadow)
         }
         return documentStyles.getOrPut(node) {
@@ -527,7 +584,7 @@ internal class SvgStyles(
     fun firstLetter(node: SvgNode, parent: SvgStyle): SvgStyle? {
         val cascade = StyleCascade(rollbackProperties)
         for (rule in firstLetterRules) {
-            if (!matches(rule.selector, node, parent.useShadow)) continue
+            if (!currentSelectors.matches(rule.selector, node, parent.useShadow)) continue
             spendSelectorWork(rule.declarations.size)
             for (declaration in rule.declarations) {
                 if (declaration.property in firstLetterProperties || declaration.property.startsWith("--")) {
@@ -633,6 +690,8 @@ internal class SvgStyles(
                             .filterNot { it.important }
                             .map { it.property to it.value }
                     }?.let { parsed ->
+                        if ("color-interpolation" in parsed.animatedProperties) hasColorInterpolationDeclarations = true
+                        if ("mix-blend-mode" in parsed.animatedProperties) hasBlendModes = true
                         parsedKeyframes.add(ruleLayer to parsed)
                     }
                     continue
@@ -818,8 +877,11 @@ internal class SvgStyles(
 
     private fun addRule(rule: StyleRule) {
         if (!hasPointerSelectors && selectorHasPointerPseudo(rule.selector)) hasPointerSelectors = true
-        if (rule.declarations.any { it.property == "color-interpolation" }) hasColorInterpolationDeclarations = true
+        if (rule.declarations.any { it.property == "color-interpolation" && !it.value.equals("sRGB", true) }) {
+            hasColorInterpolationDeclarations = true
+        }
         if (rule.declarations.any { it.property == "z-index" }) hasStackLevels = true
+        if (!hasBlendModes && rule.declarations.any { it.property == "mix-blend-mode" }) hasBlendModes = true
         val subject = rule.selector.compounds.last()
         if (subject.firstLetter) {
             checkNotNull(mutableFirstLetterRules).add(rule)
@@ -877,7 +939,32 @@ internal class SvgStyles(
         return built
     }
 
+    internal val smilViewport: SvgViewport? get() = mediaViewport
+
     private fun compute(node: SvgNode, parent: SvgStyle?, shadow: SvgUseShadow?): SvgStyle {
+        val source = smilSample.sampleFor(node)
+        // SVG 2 §5.5.3–4: reuse timing, not the definition tree's inherited values or selector scope.
+        val scoped = if (shadow != null) source?.scoped else null
+        val animation = scoped?.invoke(cascadeStyle(node, parent, shadow, null), null, null) ?: source
+        return smilStyle(node, parent, shadow, animation)
+    }
+
+    // SMIL resolves the target without its own sandwich, under the sampled parent cascade.
+    internal fun smilStyle(
+        node: SvgNode, parent: SvgStyle?, shadow: SvgUseShadow?, animation: SmilNodeSample?,
+        sampleTimeMillis: Double = animationTimeMillis.toDouble(),
+    ): SvgStyle {
+        val style = cascadeStyle(node, parent, shadow, animation, sampleTimeMillis)
+        when (node.name) {
+            "use", "linearGradient", "radialGradient", "pattern" -> style.instanceHost = node
+        }
+        return style
+    }
+
+    private fun cascadeStyle(
+        node: SvgNode, parent: SvgStyle?, shadow: SvgUseShadow?, animation: SmilNodeSample?,
+        sampleTimeMillis: Double = animationTimeMillis.toDouble(),
+    ): SvgStyle {
         if (node.name == "#text") return SvgStyle(emptyMap(), parent, useShadow = shadow)
         val language = node.declaredLanguage() ?: parent?.language
         val inline = inlineDeclarationsFor(node)
@@ -923,7 +1010,7 @@ internal class SvgStyles(
                 if (number.toFloatOrNull()?.let { it.isFinite() && it >= 0f } == true) apply(Declaration(property, value), PRESENTATION_STYLE, 0)
             }
         } else {
-            val smilXml = smilSample.xmlAttributesFor(node)
+            val smilXml = animation?.xml
             if (smilXml == null) {
                 val presentation = staticPresentationFor(node)
                 for (declaration in presentation.shorthands) apply(declaration, PRESENTATION_STYLE, 0)
@@ -941,15 +1028,17 @@ internal class SvgStyles(
                 }
                 for ((property, value) in effectiveAttributes) {
                     if (isSvgPresentationProperty(property)) {
+                        spendSelectorWork(value.length)
                         for (declaration in styleDeclarations(property, value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 1)
                     }
                 }
             }
         }
+        val selectors = selectorsAt(sampleTimeMillis)
         fun applyRules(rules: List<StyleRule>?) {
             if (rules == null) return
             for (rule in rules) {
-                if (matches(rule.selector, node, shadow)) {
+                if (selectors.matches(rule.selector, node, shadow)) {
                     spendSelectorWork(rule.declarations.size)
                     for (declaration in rule.declarations) {
                         cascade.apply(declaration, rule.selector.specificity, rule.order, rule.layerOrder, rule.base)
@@ -974,11 +1063,14 @@ internal class SvgStyles(
         }
         spendSelectorWork(inline.size)
         for (declaration in inline) apply(declaration, INLINE_STYLE, 0)
-        val smilCss = smilSample.cssOverridesFor(node)
+        val smilCss = animation?.css
         if (smilCss != null) {
             spendSelectorWork(smilCss.size)
             var smilOrder = 0
             for ((prop, rawVal) in smilCss) {
+                // Even a <set> with no interpolated frames can repeatedly parse an
+                // arbitrary expression in the cascades of many different instances.
+                spendSelectorWork(rawVal.length)
                 val propKey = if (prop.startsWith("--")) prop else prop.lowercase()
                 val decls = if (readme) {
                     if (propKey.startsWith("--") || '\\' in rawVal) emptyList()
@@ -1005,17 +1097,19 @@ internal class SvgStyles(
         if (node.name == "symbol" && shadow?.root === node) cascade.winners.remove("display")
         val isLeaf = node.children.isEmpty() && !node.isXhtml && node.name in leafStyleElements && node !in detachedParents
         val base = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase, isLeaf)
-        if (keyframes.isEmpty()) return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
+        if (keyframes.isEmpty()) return selectors.withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
         val names = base["animation-name"]
         if (names == null || names.equals("none", ignoreCase = true)) {
-            return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
+            return selectors.withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
         }
         // CSS Cascade 4 §6.1: the animation origin sits above normal author declarations and below !important ones.
         val resolvedCurrentColor = base["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
         val overrides = evaluateElementCssAnimations(
             baseLookup = base::get,
             keyframesRegistry = keyframes,
-            sampleTimeMillis = animationTimeMillis,
+            sampleTimeMillis = sampleTimeMillis,
+            clocks = interaction?.cssSample?.clocksFor(node, shadow, base, keyframes)
+                ?: interaction?.cssClocks?.get(CssAnimationTarget(node, shadow)),
             fontSize = svgLength(base["font-size"], 16f, 16f),
             viewport = mediaViewport,
             currentColor = resolvedCurrentColor,
@@ -1027,7 +1121,7 @@ internal class SvgStyles(
             },
             chargeWork = ::spendSelectorWork,
         )
-        if (overrides.isEmpty()) return withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
+        if (overrides.isEmpty()) return selectors.withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
         spendSelectorWork(overrides.size)
         var animationOrder = 0
         for ((property, value) in overrides) {
@@ -1037,17 +1131,17 @@ internal class SvgStyles(
             for (declaration in styleDeclarations(property, specified)) apply(declaration, CSS_ANIMATION_STYLE, animationOrder++)
         }
         val animated = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase, isLeaf)
-        return withTransitions(node, animated, cascade, parent, language, uaDefaults, shadow, isLeaf)
+        return selectors.withTransitions(node, animated, cascade, parent, language, uaDefaults, shadow, isLeaf)
     }
 
     // CSS Cascade 4 §6.1: the transition origin overrides every other origin, including !important.
-    private fun withTransitions(
+    private fun SelectorSnapshot.withTransitions(
         node: SvgNode, style: SvgStyle, cascade: StyleCascade, parent: SvgStyle?, language: String?,
         uaDefaults: Map<String, String>?, shadow: SvgUseShadow?, isLeaf: Boolean = false,
     ): SvgStyle {
-        if (shadow != null || interaction?.hasTransitions != true) return style
+        if (shadow != null || pointer?.hasTransitions != true) return style
         val resolvedCurrentColor = style["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
-        val values = interaction.transitionValues(
+        val values = pointer.transitionValues(
             node, svgLength(style["font-size"], 16f, 16f), mediaViewport, resolvedCurrentColor, darkMode,
         ) ?: return style
         spendSelectorWork(values.size)
@@ -1061,46 +1155,13 @@ internal class SvgStyles(
         return computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase, isLeaf)
     }
 
-    /** Returns `(animated, finiteEndMillis or null when infinite)` for CSS animations in the root document. */
-    fun cssAnimationSummary(): Pair<Boolean, Long?> {
+    /** Returns `(animated, finiteEndMillis or null when infinite)` for rendered instances, not source definitions. */
+    fun cssAnimationSummary(sample: CssAnimationSample? = null): Pair<Boolean, Long?> {
         if (keyframes.isEmpty()) return false to 0L
-        var animated = false
-        var endSeconds = 0.0
-        fun visit(node: SvgNode): Boolean {
-            if (node.name == "#text" || node.name == "defs" || node.name == "symbol") return true
-            val style = resolve(node)
-            if (style["display"] == "none") return true
-            val names = style["animation-name"]?.takeUnless { it.equals("none", true) }?.let(::splitTopLevelCommaList)
-            if (names != null) {
-                fun list(property: String) = style[property]?.let(::splitTopLevelCommaList)
-                    ?: listOf(requireNotNull(cssAnimationDefaults[property]))
-                val durations = list("animation-duration")
-                val delays = list("animation-delay")
-                val counts = list("animation-iteration-count")
-                val playStates = list("animation-play-state")
-                val fillModes = list("animation-fill-mode")
-                for ((index, raw) in names.withIndex()) {
-                    val rule = validCssKeyframeName(raw)?.let(keyframes::get) ?: continue
-                    if (rule.animatedProperties.isEmpty()) continue
-                    if (playStates[index % playStates.size].trim().equals("paused", ignoreCase = true)) continue
-                    val duration = parseCssTimeSeconds(durations[index % durations.size], allowNegative = false) ?: 0.0
-                    val delay = parseCssTimeSeconds(delays[index % delays.size], allowNegative = true) ?: 0.0
-                    val fillMode = fillModes[index % fillModes.size].trim().lowercase()
-                    if (duration == 0.0 && fillMode == "none" && delay <= 0.0) continue
-                    val count = counts[index % counts.size].trim().lowercase()
-                    val iterations = if (count == "infinite") Double.POSITIVE_INFINITY else cssNumericValue(count) ?: 1.0
-                    animated = true
-                    if (!iterations.isFinite() && duration > 0.0) return false
-                    val active = if (iterations.isFinite()) duration * iterations else 0.0
-                    if (!active.isFinite() || !(delay + active).isFinite()) return false
-                    endSeconds = maxOf(endSeconds, delay + active)
-                }
-            }
-            return node.children.all(::visit)
-        }
-        val finite = visit(root)
-        if (!animated) return false to 0L
-        return true to if (finite) (endSeconds * 1000.0).roundToLong().coerceAtLeast(0L) else null
+        val summary = CssAnimationTimelineSummary(keyframes, sample, hasDynamicCssReferences)
+        CssAnimationTraversal(this, ownerDocument, fonts, summary).visit(root)
+        cssReferenceChangeEndMillis = summary.referenceChangeEndMillis
+        return summary.result()
     }
 
     private fun computedStyle(
@@ -1205,11 +1266,10 @@ internal class SvgStyles(
         return SvgStyle(values, parent, language, customProperties, shadow, referenceOrigins.orEmpty(), darkMode, isLeaf = isLeaf)
     }
 
-    private val filteredSiblingPositions = HashMap<Pseudo.FilteredPosition, MutableMap<SvgNode, Map<SvgNode, Int>>>()
     // Reuse positions across hosts with the same selector context and retain only one shadow result per parent.
     private val shadowFilteredSiblingPositions = HashMap<Pseudo.FilteredPosition, MutableMap<SvgNode, ShadowSiblingPositions>>()
 
-    private fun matchesFilteredPosition(
+    private fun SelectorSnapshot.matchesFilteredPosition(
         pseudo: Pseudo.FilteredPosition, node: SvgNode, parent: SvgNode?, shadow: SvgUseShadow?,
     ): Boolean {
         if (parent == null) return pseudo.formula.matches(1) && pseudo.selectors.any { matches(it, node, shadow) }
@@ -1226,7 +1286,7 @@ internal class SvgStyles(
         return pseudo.formula.matches(positions[node] ?: return false)
     }
 
-    private fun filteredPositions(pseudo: Pseudo.FilteredPosition, parent: SvgNode, shadow: SvgUseShadow?): Map<SvgNode, Int> {
+    private fun SelectorSnapshot.filteredPositions(pseudo: Pseudo.FilteredPosition, parent: SvgNode, shadow: SvgUseShadow?): Map<SvgNode, Int> {
         val siblings = parent.children
         val indices = if (pseudo.fromEnd) siblings.indices.reversed() else siblings.indices
         val positions = HashMap<SvgNode, Int>()
@@ -1239,7 +1299,7 @@ internal class SvgStyles(
         return positions
     }
 
-    private fun matches(selector: Selector, node: SvgNode, shadow: SvgUseShadow?): Boolean {
+    private fun SelectorSnapshot.matches(selector: Selector, node: SvgNode, shadow: SvgUseShadow?): Boolean {
         var part = selector.compounds.lastIndex
         if (!matches(selector.compounds[part], node, shadow)) return false
         if (part == 0) return true
@@ -1284,7 +1344,7 @@ internal class SvgStyles(
 
     // Work backwards from the subjects once per scope, so a general sibling search does not
     // rescan the remaining siblings for every possible anchor. Keep only the latest use scope.
-    private fun hasAnchors(pseudo: Pseudo.Has, shadow: SvgUseShadow?): Set<SvgNode> {
+    private fun SelectorSnapshot.hasAnchors(pseudo: Pseudo.Has, shadow: SvgUseShadow?): Set<SvgNode> {
         val cache = hasAnchorsCache ?: HashMap<Pseudo.Has, Pair<SvgUseShadow?, Set<SvgNode>>>().also { hasAnchorsCache = it }
         cache[pseudo]?.let { (cachedShadow, cachedAnchors) ->
             if (cachedShadow == shadow) return cachedAnchors
@@ -1334,7 +1394,7 @@ internal class SvgStyles(
         require(selectorWork >= 0) { "SVG selector evaluation exceeds limits" }
     }
 
-    private fun matches(compound: Compound, node: SvgNode, shadow: SvgUseShadow?): Boolean {
+    private fun SelectorSnapshot.matches(compound: Compound, node: SvgNode, shadow: SvgUseShadow?): Boolean {
         spendSelectorWork(1)
         if (compound.tag != null && compound.tag != node.name) return false
         if (compound.namespace != null && compound.namespace != node.namespace) return false
@@ -1357,8 +1417,8 @@ internal class SvgStyles(
                 Pseudo.OnlyChild -> link == null || link.last && link.previous == null
                 Pseudo.Empty -> node.children.isEmpty() && node.text.isEmpty()
                 Pseudo.AnyLink -> node.name == "a" && (node["href"] != null || node["xlink:href"] != null)
-                Pseudo.Hover -> shadow == null && interaction?.hovered?.contains(node) == true
-                Pseudo.Active -> shadow == null && interaction?.active?.contains(node) == true
+                Pseudo.Hover -> shadow == null && pointer?.hovered?.contains(node) == true
+                Pseudo.Active -> shadow == null && pointer?.active?.contains(node) == true
                 Pseudo.Scope -> link == null
                 is Pseudo.Dir -> {
                     var ancestor: SvgNode? = node
@@ -1415,7 +1475,13 @@ internal class SvgStyles(
 private fun SvgNode.declaredLanguage(): String? = get("xml:lang") ?: get("lang")
 
 // Paint servers use the same shadow model as <use>, but clone only the template's children.
-internal data class SvgUseShadow(val root: SvgNode, val hostLanguage: String?, val childrenOnly: Boolean = false)
+internal data class SvgUseShadow(
+    val root: SvgNode,
+    val hostLanguage: String?,
+    val childrenOnly: Boolean = false,
+    val host: SvgNode? = null,
+    val outer: SvgUseShadow? = null,
+)
 
 internal fun SvgNode.hasPaintTemplateContent(): Boolean = !inTextSubtree && children.any {
     !it.isXhtml && it.name !in paintTemplateExcludedContent
@@ -3496,10 +3562,11 @@ internal fun svgGradient(
     find: (SvgNode) -> SvgNode?,
     styleOf: (SvgNode, SvgStyle?, SvgUseShadow?) -> SvgStyle,
     colorFor: (SvgStyle, String) -> Int?,
-    attrOf: (SvgNode, String) -> String? = { n, k -> n[k] },
+    attrOf: (SvgNode, String) -> String?,
+    smilSample: SmilEvaluatedSample,
 ): Shader? {
     val style = styleOf(node, null, null)
-    val gradient = gradientAttributes(node, style.declaredTransform(), find, attrOf)
+    val gradient = gradientAttributes(node, style.declaredTransform(), find, attrOf, smilSample)
     val objectBounds = gradient.values["gradientUnits"]?.trim() != "userSpaceOnUse"
     if (objectBounds && bounds.isEmpty) return null
     val coordinates = if (objectBounds) viewport.userCoordinates(1f, 1f) else viewport
@@ -3525,8 +3592,12 @@ internal fun svgGradient(
     val height = coordinates.height
     val diagonal = if (objectBounds) 1f else viewport.diagonal
     val fontSize = svgLength(style["font-size"], 16f, 16f)
-    fun length(name: String, relative: Float, default: Float = 0f): Float =
-        svgLength(gradient.values[name], relative, default, fontSize, coordinates)
+    fun length(name: String, relative: Float, default: Float = 0f): Float {
+        // SVG 2 §8.11, §14.2: the effective gradientUnits and the painted element's
+        // viewport, not the template's ancestors, determine percentage distances.
+        val raw = gradient.paced?.get(name)?.paintCoordinate(name, style, coordinates) ?: gradient.values[name]
+        return svgLength(raw, relative, default, fontSize, coordinates)
+    }
 
     val spread = when (gradient.values["spreadMethod"]?.trim()) {
         "repeat" -> Shader.TileMode.REPEAT
@@ -3694,7 +3765,9 @@ internal fun templatePaintTransform(node: SvgNode, attrOf: (SvgNode, String) -> 
     return raw?.let { withoutCssComments(it, separateTokens = true).trim().takeIf(::validSvgTransform) }
 }
 
-private data class GradientAttributes(val values: Map<String, String>, val contents: SvgNode?, val transform: String?)
+private class GradientAttributes(
+    val values: Map<String, String>, val contents: SvgNode?, val transform: String?, val paced: Map<String, SmilNodeSample>?,
+)
 private val sharedGradientAttributes = listOf("gradientUnits", "spreadMethod")
 private val linearGradientAttributes = listOf("x1", "y1", "x2", "y2")
 private val radialGradientAttributes = listOf("cx", "cy", "r", "fx", "fy", "fr")
@@ -3703,9 +3776,11 @@ private fun gradientAttributes(
     node: SvgNode,
     declaredTransform: String?,
     find: (SvgNode) -> SvgNode?,
-    attrOf: (SvgNode, String) -> String? = { n, k -> n[k] },
+    attrOf: (SvgNode, String) -> String?,
+    smilSample: SmilEvaluatedSample,
 ): GradientAttributes {
     val values = HashMap<String, String>()
+    var paced: MutableMap<String, SmilNodeSample>? = null
     var contents: SvgNode? = null
     var transform = declaredTransform
     val coordinates = if (node.name == "linearGradient") linearGradientAttributes else radialGradientAttributes
@@ -3717,13 +3792,21 @@ private fun gradientAttributes(
             if (name !in values) attrOf(current, name)?.let { values[name] = it }
         }
         if (current.name == node.name) {
-            for (name in coordinates) if (name !in values) attrOf(current, name)?.let { values[name] = it }
+            val sample = smilSample.sampleFor(current)
+            for (name in coordinates) {
+                if (name in values) continue
+                values[name] = attrOf(current, name) ?: continue
+                if (sample?.pacedCoordinates?.contains(name) == true) {
+                    val tracks = paced ?: HashMap<String, SmilNodeSample>().also { paced = it }
+                    tracks[name] = sample
+                }
+            }
         }
         if (contents == null && current.hasPaintTemplateContent()) contents = current
         val target = find(current)
         current = target?.takeIf { it.name == "linearGradient" || it.name == "radialGradient" }
     }
-    return GradientAttributes(values, contents, transform)
+    return GradientAttributes(values, contents, transform, paced)
 }
 
 internal fun solidGradient(color: Int): Shader = LinearGradient(0f, 0f, 1f, 0f, color, color, Shader.TileMode.CLAMP)

@@ -148,6 +148,8 @@ internal class SvgStyleSheets(
     private var remainingBytes = byteLimit
     val additionalCss = additionalCss?.let(::accept)
     private val cache = HashMap<String, String?>()
+    // Between draws, advance clocks against the last rendered resources without calling the loader.
+    val loaded: Map<String, String?> get() = cache
 
     fun newPass(): Pass? = if (loader == null) null else Pass()
 

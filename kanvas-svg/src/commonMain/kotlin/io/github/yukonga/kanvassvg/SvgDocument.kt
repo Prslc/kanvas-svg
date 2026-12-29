@@ -3,6 +3,7 @@ package io.github.yukonga.kanvassvg
 import io.github.yukonga.kanvassvg.graphics.Path
 import io.github.yukonga.kanvassvg.graphics.svgXmlBytes
 import kotlin.concurrent.Volatile
+import kotlin.concurrent.atomics.AtomicArray
 import kotlin.concurrent.atomics.AtomicReference
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
 
@@ -129,7 +130,8 @@ public enum class SvgInput {
 
 internal class DetachedSvgSubtree(val parent: SvgNode, val node: SvgNode)
 
-private const val MAX_STATIC_PATH_CACHE_ENTRIES = 1_024
+private const val PATH_BUCKET_COUNT = 128
+private const val MAX_PATH_BUCKET_DEPTH = 8
 private const val MAX_COMPILED_STYLESHEET_CACHE_ENTRIES = 4
 
 internal data class SvgStaticPathKey(
@@ -146,24 +148,43 @@ internal class SvgCachedStaticShape(
 
 @OptIn(ExperimentalAtomicApi::class)
 internal class SvgStaticPathCache {
-    private val entries = AtomicReference<Map<SvgStaticPathKey, SvgCachedStaticShape>>(emptyMap())
+    // Immutable chains bound both collision work and storage. Inserting a path never copies unrelated entries.
+    private class Entry(val key: SvgStaticPathKey, val shape: SvgCachedStaticShape, val next: Entry?)
+    private val entries = AtomicReference<AtomicArray<Entry?>?>(null)
 
-    fun get(key: SvgStaticPathKey): SvgCachedStaticShape? = entries.load()[key]
+    private fun bucket(key: SvgStaticPathKey): Int {
+        val hash = key.hashCode()
+        return (hash xor (hash ushr 16)) and (PATH_BUCKET_COUNT - 1)
+    }
+
+    fun get(key: SvgStaticPathKey): SvgCachedStaticShape? {
+        var entry = entries.load()?.loadAt(bucket(key))
+        while (entry != null) {
+            if (entry.key == key) return entry.shape
+            entry = entry.next
+        }
+        return null
+    }
 
     fun put(key: SvgStaticPathKey, value: SvgCachedStaticShape) {
+        val table = entries.load() ?: AtomicArray(arrayOfNulls<Entry>(PATH_BUCKET_COUNT)).let {
+            entries.compareAndExchange(null, it) ?: it
+        }
+        val index = bucket(key)
         while (true) {
-            val current = entries.load()
-            if (key in current || current.size >= MAX_STATIC_PATH_CACHE_ENTRIES) return
-            val next = HashMap<SvgStaticPathKey, SvgCachedStaticShape>(current.size + 1).apply {
-                putAll(current)
-                put(key, value)
+            val head = table.loadAt(index)
+            var current = head
+            var depth = 0
+            while (current != null) {
+                if (current.key == key || ++depth >= MAX_PATH_BUCKET_DEPTH) return
+                current = current.next
             }
-            if (entries.compareAndSet(current, next)) return
+            if (table.compareAndSetAt(index, head, Entry(key, value, head))) return
         }
     }
 
     fun clear() {
-        entries.store(emptyMap())
+        entries.store(null)
     }
 }
 
@@ -186,8 +207,10 @@ internal class SvgDocument(
     val detachedSubtrees: List<DetachedSvgSubtree> = emptyList(),
     val input: SvgInput = SvgInput.Default,
 ) {
-    val smilPlan: SmilDocumentPlan by lazy { compileSmilDocumentPlan(this, input) }
     internal val nodeIndex: SvgNodeIndex by lazy { buildSvgNodeIndex(root, detachedSubtrees) }
+    // Complete bounded compilation inside the parser's result boundary, before metrics or controllers can read it.
+    val smilPlan = compileSmilDocumentPlan(this, input)
+    val animationTargets: Set<SvgNode> by lazy { smilPlan.specs.mapTo(HashSet()) { it.target } }
     internal val staticPathCache = SvgStaticPathCache()
     private val compiledStyleSheets = AtomicReference<List<Pair<SvgStyleSheetCacheKey, SvgCompiledStyleSheet>>>(emptyList())
 
