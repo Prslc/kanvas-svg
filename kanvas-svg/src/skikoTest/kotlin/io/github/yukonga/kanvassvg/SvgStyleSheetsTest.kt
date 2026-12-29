@@ -10,6 +10,68 @@ import kotlin.test.assertTrue
 
 class SvgStyleSheetsTest {
     @Test
+    fun geometryAndPaintFollowTheSampledParentAcrossRenders() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="52" height="10">
+                <g fill="red" font-size="10px">
+                    <set attributeName="fill" to="blue" begin="1s" dur="2s"/>
+                    <set attributeName="font-size" to="20px" begin="1s" dur="2s"/>
+                    <path d="M0 0H8V10H0Z"/>
+                    <rect x="1em" width="25%" height="10"/>
+                    <polygon points="35,0 42,0 42,10 35,10"/>
+                    <path d="M47 0V10" stroke="lime" stroke-width="0.4em"/>
+                </g>
+            </svg>
+        """.trimIndent()))
+        fun pixels(time: Long) = assertNotNull(doc.render(SvgRenderOptions {
+            maxRasterScale = 1f
+            sampleTimeMillis = time
+        })).bitmap.toPixelMap()
+
+        val during = pixels(1500L)
+        assertEquals(Color.Blue, during[4, 5])
+        assertEquals(Color.Transparent, during[12, 5])
+        assertEquals(Color.Blue, during[30, 5])
+        assertEquals(Color.Blue, during[38, 5])
+        assertEquals(Color.Green, during[44, 5])
+
+        val before = pixels(0L)
+        assertEquals(Color.Red, before[4, 5])
+        assertEquals(Color.Red, before[12, 5])
+        assertEquals(Color.Transparent, before[30, 5])
+        assertEquals(Color.Red, before[38, 5])
+        assertEquals(Color.Transparent, before[44, 5])
+    }
+
+    @Test
+    fun transitionOutlivesTheMatchingRuleWithoutChangingItsSibling() = svgRasterTest {
+        val doc = assertNotNull(parseSvgDocument("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="32" height="10">
+                <style>.tile:hover { width: 16px; fill: blue !important; }</style>
+                <rect class="tile" width="8" height="10" fill="lime" style="fill: red; transition: fill 1s linear"/>
+                <rect class="tile" x="20" width="8" height="10" fill="lime"/>
+            </svg>
+        """.trimIndent()))
+        val controller = SvgAnimationController(doc)
+        fun pixels() = assertNotNull(doc.render(controller.renderOptions(SvgRenderOptions { maxRasterScale = 1f }))).bitmap.toPixelMap()
+        controller.advance(0L)
+        assertEquals(Color.Red, pixels()[4, 5])
+        controller.pointerMove(4f, 5f)
+        controller.advance(1_100_000_000L)
+        val hovered = pixels()
+        assertEquals(Color.Blue, hovered[12, 5])
+        assertEquals(Color.Green, hovered[24, 5])
+
+        controller.pointerExit()
+        controller.advance(1_600_000_000L)
+        val leaving = pixels()
+        val mid = leaving[4, 5]
+        assertTrue(mid.red in 0.45f..0.55f && mid.blue in 0.45f..0.55f)
+        assertEquals(Color.Transparent, leaving[12, 5])
+        assertEquals(Color.Green, leaving[24, 5])
+    }
+
+    @Test
     fun linkedImportedAndSuppliedCssShareCascadeAndViewport() = svgRasterTest {
         val svg = """
             <?xml-stylesheet

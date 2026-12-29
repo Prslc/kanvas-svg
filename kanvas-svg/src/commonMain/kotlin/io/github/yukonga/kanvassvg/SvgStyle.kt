@@ -86,9 +86,14 @@ internal class SvgReferenceOrigin(val document: SvgDocument?, val xmlBase: SvgXm
 internal class SvgCachedPresentation(
     val shorthands: List<Declaration>,
     val attributes: List<Declaration>,
+    // Only validated, unchanged declaration strings. Never retain a parent, viewport or sampled style.
+    val literalValues: Map<String, String>?,
 ) {
+    val hasTransformProps = literalValues != null && computeHasTransformProps(literalValues)
+    val hasEffectsOrClip = literalValues != null && computeHasEffectsOrClip(literalValues)
+
     companion object {
-        val Empty = SvgCachedPresentation(emptyList(), emptyList())
+        val Empty = SvgCachedPresentation(emptyList(), emptyList(), emptyMap())
     }
 }
 
@@ -232,12 +237,10 @@ internal class SvgStyle internal constructor(
     fun referenceOrigin(property: String): SvgReferenceOrigin? = referenceOrigins[property]
         ?: if (property !in nonInheritedStyles && values[property] == null) parent?.referenceOrigin(property) else null
 
-    operator fun get(property: String): String? = values[property]
-        ?: (if (property in nonInheritedStyles) null else inherited[property])
-        ?: initialStyles[property]
+    // computeInheritedMap already excludes non-inherited properties, including geometry.
+    operator fun get(property: String): String? = values[property] ?: inherited[property] ?: initialStyles[property]
 
-    fun hasDeclared(property: String): Boolean = values[property] != null ||
-        (property !in nonInheritedStyles && inherited[property] != null)
+    fun hasDeclared(property: String): Boolean = values[property] != null || inherited[property] != null
 
     fun declaredTransform(): String? = values["transform"]
 
@@ -302,20 +305,19 @@ internal class SvgStyle internal constructor(
             return if (local != null) local.equals("linearRGB", ignoreCase = true)
             else parent?.isLinearColorInterpolation ?: false
         }
-
-        private fun computeHasTransformProps(values: Map<String, String?>): Boolean {
-            if (values.isEmpty()) return false
-            return values.containsKey("transform") || values.containsKey("translate") ||
-                values.containsKey("rotate") || values.containsKey("scale") ||
-                values.containsKey("offset-path")
-        }
-
-        private fun computeHasEffectsOrClip(values: Map<String, String?>): Boolean {
-            if (values.isEmpty()) return false
-            return values.containsKey("clip-path") || values.containsKey("mask-image") ||
-                values.containsKey("mask-border-source") || values.containsKey("filter")
-        }
     }
+}
+
+private fun computeHasTransformProps(values: Map<String, String?>): Boolean {
+    if (values.isEmpty()) return false
+    return values.containsKey("transform") || values.containsKey("translate") ||
+        values.containsKey("rotate") || values.containsKey("scale") || values.containsKey("offset-path")
+}
+
+private fun computeHasEffectsOrClip(values: Map<String, String?>): Boolean {
+    if (values.isEmpty()) return false
+    return values.containsKey("clip-path") || values.containsKey("mask-image") ||
+        values.containsKey("mask-border-source") || values.containsKey("filter")
 }
 
 internal class SvgStyles(
@@ -365,6 +367,7 @@ internal class SvgStyles(
     private val classRules: Map<String, List<StyleRule>>
     private val idRules: Map<String, List<StyleRule>>
     private val otherRules: List<StyleRule>
+    private val hasStyleRules: Boolean
     private val firstLetterRules: List<StyleRule>
     private val rollbackProperties: Set<String>
     private var mutableTagRules: HashMap<String, MutableList<StyleRule>>? = null
@@ -396,6 +399,10 @@ internal class SvgStyles(
     // Relational selectors and filtered sibling positions can themselves depend on
     // :hover/:active. Never reuse their results across different pointer snapshots.
     private class SelectorSnapshot(val pointer: SvgInteractionState?) {
+        private val transitionTargets = pointer?.transitions?.takeIf { it.size > 1 }?.mapTo(HashSet()) { it.node }
+        fun hasTransition(node: SvgNode): Boolean = pointer?.hasTransitions == true &&
+            (transitionTargets?.contains(node) ?: (pointer.transitions[0].node === node))
+
         var hasAnchorsCache: HashMap<Pseudo.Has, Pair<SvgUseShadow?, Set<SvgNode>>>? = null
         val filteredSiblingPositions = HashMap<Pseudo.FilteredPosition, MutableMap<SvgNode, Map<SvgNode, Int>>>()
     }
@@ -539,6 +546,7 @@ internal class SvgStyles(
             }
         }
 
+        hasStyleRules = tagRules.isNotEmpty() || classRules.isNotEmpty() || idRules.isNotEmpty() || otherRules.isNotEmpty()
         fonts = if (loadWebFont != null && cssFontFaces.any { it.webSources.isNotEmpty() }) {
             SvgFontResources(inheritedFonts) { family, weight, italic ->
                 documentFonts.webFont(family, weight, italic) { source, base -> loadWebFont.invoke(source, base, weight, italic) }
@@ -593,7 +601,7 @@ internal class SvgStyles(
                 }
             }
         }
-        return if (cascade.winners.isEmpty()) null else computedStyle(cascade, parent, parent.language, uaDefaults = null, xmlBase = node.xmlBase)
+        return if (cascade.winners.isEmpty()) null else computedStyle(cascade, parent, parent.language, xmlBase = node.xmlBase)
     }
 
     private fun isCssMimeType(type: String?): Boolean {
@@ -909,7 +917,7 @@ internal class SvgStyles(
         return parsed
     }
 
-    private fun staticPresentationFor(node: SvgNode): SvgCachedPresentation {
+    private fun staticPresentationFor(node: SvgNode, inline: List<Declaration>): SvgCachedPresentation {
         node.cachedPresentation?.let { return it }
         val attrs = node.attributes
         if (attrs.isEmpty()) {
@@ -928,14 +936,23 @@ internal class SvgStyles(
                 if (decls.isNotEmpty()) (shorthands ?: ArrayList<Declaration>(4).also { shorthands = it }).addAll(decls)
             }
         }
+        var unchanged = shorthands == null && inline.isEmpty()
         for ((property, value) in attrs) {
-            if (isSvgPresentationProperty(property)) {
-                val decls = styleDeclarations(property, value, presentation = true)
-                if (decls.isNotEmpty()) (secondary ?: ArrayList<Declaration>(attrs.size).also { secondary = it }).addAll(decls)
+            if (!isSvgPresentationProperty(property)) {
+                unchanged = false
+                continue
             }
+            val decls = styleDeclarations(property, value, presentation = true)
+            if (decls.size != 1 || decls[0].property != property || decls[0].value != value) unchanged = false
+            if (decls.isNotEmpty()) (secondary ?: ArrayList<Declaration>(attrs.size).also { secondary = it }).addAll(decls)
         }
-        val built = if (shorthands == null && secondary == null) SvgCachedPresentation.Empty
-        else SvgCachedPresentation(shorthands ?: emptyList(), secondary ?: emptyList())
+        val built = if (shorthands == null && secondary == null && inline.isEmpty()) SvgCachedPresentation.Empty
+        else {
+            val hints = shorthands.orEmpty()
+            val attributes = secondary.orEmpty()
+            val literals = literalValues(if (unchanged) attrs else null, hints, attributes, inline)
+            SvgCachedPresentation(hints, attributes, literals)
+        }
         node.cachedPresentation = built
         return built
     }
@@ -969,6 +986,43 @@ internal class SvgStyles(
         if (node.name == "#text") return SvgStyle(emptyMap(), parent, useShadow = shadow)
         val language = node.declaredLanguage() ?: parent?.language
         val inline = inlineDeclarationsFor(node)
+        val selectors = selectorsAt(sampleTimeMillis)
+        val clipsViewport = node.name in clippedViewportElements &&
+            (node.name != "svg" || links[node] != null || shadow?.root === node)
+        val isRoot = node === root && parent == null
+        val isLeaf = node.children.isEmpty() && !node.isXhtml && node.name in leafStyleElements && node !in detachedParents
+        val presentation = if (node.isXhtml || animation?.xml != null) SvgCachedPresentation.Empty else staticPresentationFor(node, inline)
+        val literals = presentation.literalValues
+        // SVG 2 §6.6: matching rules, important declarations and XML animations
+        // still need the original cascade. Only typed CSS geometry can overlay literals.
+        val geometry = animation?.literalGeometry(inline)
+        val canUseLiterals = literals != null && !node.isXhtml && (animation == null || geometry != null) && !clipsViewport &&
+            !(isRoot && (defaultFontFamily != null || defaultColor != null || rootCssVariables.isNotEmpty())) &&
+            (shadow != null || !selectors.hasTransition(node))
+        val initial = if (canUseLiterals) null else attributeCascade(node, inline, presentation, animation?.xml, isRoot, clipsViewport)
+        val cascade = if (hasStyleRules) selectors.applyRules(node, shadow, initial, presentation) else initial
+        spendSelectorWork(inline.size)
+        if (cascade == null) {
+            requireNotNull(literals)
+            val values = if (geometry == null) literals else overlayGeometry(literals, geometry)
+            return SvgStyle(
+                values, parent, language, useShadow = shadow, darkMode = darkMode, isLeaf = isLeaf,
+                hasTransformProps = presentation.hasTransformProps, hasEffectsOrClip = presentation.hasEffectsOrClip,
+            )
+        }
+        return finishCascade(node, parent, shadow, animation?.css, sampleTimeMillis, language, inline, selectors, cascade, isLeaf)
+    }
+
+    private fun overlayGeometry(literals: Map<String, String>, geometry: Map<String, String>): Map<String, String> {
+        spendSelectorWork(geometry.size)
+        for (value in geometry.values) spendSelectorWork(value.length)
+        return if (literals.isEmpty()) geometry else HashMap(literals).apply { putAll(geometry) }
+    }
+
+    private fun attributeCascade(
+        node: SvgNode, inline: List<Declaration>, presentation: SvgCachedPresentation, smilXml: Map<String, String>?,
+        isRoot: Boolean, clipsViewport: Boolean,
+    ): StyleCascade {
         var inlineRollback: MutableSet<String>? = null
         for (declaration in inline) {
             if (!declaration.mayRevertLayer) continue
@@ -976,26 +1030,18 @@ internal class SvgStyles(
             properties.add(declaration.property)
         }
         val cascade = StyleCascade(rollbackProperties, inlineRollback.orEmpty())
-        var uaDefaults: MutableMap<String, String>? = null
-        fun applyUa(declaration: Declaration, order: Int) {
-            cascade.apply(declaration, 0L, order, UA_STYLE)
-            val map = uaDefaults ?: HashMap<String, String>().also { uaDefaults = it }
-            map[declaration.property] = declaration.value
-        }
         fun apply(declaration: Declaration, layer: Int, order: Int) =
             cascade.apply(declaration, 0L, order, layer)
-        if (node === root && parent == null) {
-            if (defaultFontFamily != null) applyUa(Declaration("font-family", defaultFontFamily), 0)
-            if (defaultColor != null) applyUa(Declaration("color", defaultColor), 0)
+        if (isRoot) {
+            if (defaultFontFamily != null) cascade.applyUa(Declaration("font-family", defaultFontFamily), 0)
+            if (defaultColor != null) cascade.applyUa(Declaration("color", defaultColor), 0)
         }
-        val clipsViewport = node.name in clippedViewportElements &&
-            (node.name != "svg" || links[node] != null || shadow?.root === node)
         if (clipsViewport) {
-            applyUa(Declaration("overflow", "hidden"), 0)
+            cascade.applyUa(Declaration("overflow", "hidden"), 0)
         }
         if (node.isXhtml) {
-            for (declaration in xhtmlDefaultDeclarations[node.name].orEmpty()) applyUa(declaration, 0)
-            if (node["hidden"] != null) applyUa(Declaration("display", "none"), 1)
+            for (declaration in xhtmlDefaultDeclarations[node.name].orEmpty()) cascade.applyUa(declaration, 0)
+            if (node["hidden"] != null) cascade.applyUa(Declaration("display", "none"), 1)
             node["dir"]?.lowercase()?.takeIf { it == "rtl" || it == "ltr" }?.let {
                 apply(Declaration("direction", it), PRESENTATION_STYLE, 0)
             }
@@ -1010,46 +1056,52 @@ internal class SvgStyles(
                 val number = if (node.name == "img") value else value.removeSuffix("%")
                 if (number.toFloatOrNull()?.let { it.isFinite() && it >= 0f } == true) apply(Declaration(property, value), PRESENTATION_STYLE, 0)
             }
+        } else if (smilXml == null) {
+            cascade.applyPresentation(presentation)
         } else {
-            val smilXml = animation?.xml
-            if (smilXml == null) {
-                val presentation = staticPresentationFor(node)
-                for (declaration in presentation.shorthands) apply(declaration, PRESENTATION_STYLE, 0)
-                for (declaration in presentation.attributes) apply(declaration, PRESENTATION_STYLE, 1)
-            } else {
-                val effectiveAttributes = LinkedHashMap<String, String>(node.attributes).apply { putAll(smilXml) }
-                // CSS Transforms §6.1: the paint-server aliases participate in the transform cascade.
-                node.paintTransformAttribute(effectiveAttributes)?.let { value ->
-                    for (declaration in styleDeclarations("transform", value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 0)
+            val effectiveAttributes = LinkedHashMap<String, String>(node.attributes).apply { putAll(smilXml) }
+            // CSS Transforms §6.1: the paint-server aliases participate in the transform cascade.
+            node.paintTransformAttribute(effectiveAttributes)?.let { value ->
+                for (declaration in styleDeclarations("transform", value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 0)
+            }
+            for (property in presentationShorthands) {
+                effectiveAttributes[property]?.let { value ->
+                    for (declaration in styleDeclarations(property, value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 0)
                 }
-                for (property in presentationShorthands) {
-                    effectiveAttributes[property]?.let { value ->
-                        for (declaration in styleDeclarations(property, value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 0)
-                    }
-                }
-                for ((property, value) in effectiveAttributes) {
-                    if (isSvgPresentationProperty(property)) {
-                        spendSelectorWork(value.length)
-                        for (declaration in styleDeclarations(property, value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 1)
-                    }
+            }
+            for ((property, value) in effectiveAttributes) {
+                if (isSvgPresentationProperty(property)) {
+                    spendSelectorWork(value.length)
+                    for (declaration in styleDeclarations(property, value, presentation = true)) apply(declaration, PRESENTATION_STYLE, 1)
                 }
             }
         }
-        val selectors = selectorsAt(sampleTimeMillis)
-        fun applyRules(rules: List<StyleRule>?) {
-            if (rules == null) return
-            for (rule in rules) {
-                if (selectors.matches(rule.selector, node, shadow)) {
-                    spendSelectorWork(rule.declarations.size)
-                    for (declaration in rule.declarations) {
-                        cascade.apply(declaration, rule.selector.specificity, rule.order, rule.layerOrder, rule.base)
-                    }
+        return cascade
+    }
+
+    private fun SelectorSnapshot.applyRules(
+        node: SvgNode, shadow: SvgUseShadow?, initial: StyleCascade?, presentation: SvgCachedPresentation,
+    ): StyleCascade? {
+        fun applyRules(previous: StyleCascade?, rules: List<StyleRule>?): StyleCascade? {
+            if (rules.isNullOrEmpty()) return previous
+            var cascade = previous
+            for (index in rules.indices) {
+                val rule = rules[index]
+                if (!matches(rule.selector, node, shadow)) continue
+                spendSelectorWork(rule.declarations.size)
+                if (cascade == null) {
+                    cascade = StyleCascade(rollbackProperties)
+                    cascade.applyPresentation(presentation)
+                }
+                for (declaration in rule.declarations) {
+                    cascade.apply(declaration, rule.selector.specificity, rule.order, rule.layerOrder, rule.base)
                 }
             }
+            return cascade
         }
-        applyRules(otherRules)
-        applyRules(tagRules[node.name])
-        (node["id"] ?: node["xml:id"])?.let { applyRules(idRules[it]) }
+        var cascade = applyRules(initial, otherRules)
+        if (tagRules.isNotEmpty()) cascade = applyRules(cascade, tagRules[node.name])
+        if (idRules.isNotEmpty()) (node["id"] ?: node["xml:id"])?.let { cascade = applyRules(cascade, idRules[it]) }
         if (classRules.isNotEmpty()) {
             node["class"]?.let { classes ->
                 var index = 0
@@ -1058,13 +1110,20 @@ internal class SvgStyles(
                     while (index < length && classes[index].cssSpace()) index++
                     val start = index
                     while (index < length && !classes[index].cssSpace()) index++
-                    if (index > start) applyRules(classRules[classes.substring(start, index)])
+                    if (index > start) cascade = applyRules(cascade, classRules[classes.substring(start, index)])
                 }
             }
         }
-        spendSelectorWork(inline.size)
+        return cascade
+    }
+
+    private fun finishCascade(
+        node: SvgNode, parent: SvgStyle?, shadow: SvgUseShadow?, smilCss: Map<String, String>?, sampleTimeMillis: Double,
+        language: String?, inline: List<Declaration>, selectors: SelectorSnapshot, cascade: StyleCascade, isLeaf: Boolean,
+    ): SvgStyle {
+        fun apply(declaration: Declaration, layer: Int, order: Int) =
+            cascade.apply(declaration, 0L, order, layer)
         for (declaration in inline) apply(declaration, INLINE_STYLE, 0)
-        val smilCss = animation?.css
         if (smilCss != null) {
             spendSelectorWork(smilCss.size)
             var smilOrder = 0
@@ -1096,12 +1155,11 @@ internal class SvgStyles(
         }
         // SVG 2 §5.4.2 gives the instantiated symbol an overriding UA display of inline.
         if (node.name == "symbol" && shadow?.root === node) cascade.winners.remove("display")
-        val isLeaf = node.children.isEmpty() && !node.isXhtml && node.name in leafStyleElements && node !in detachedParents
-        val base = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase, isLeaf)
-        if (keyframes.isEmpty()) return selectors.withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
+        val base = computedStyle(cascade, parent, language, shadow, node.xmlBase, isLeaf)
+        if (keyframes.isEmpty()) return selectors.withTransitions(node, base, cascade, parent, language, shadow, isLeaf)
         val names = base["animation-name"]
         if (names == null || names.equals("none", ignoreCase = true)) {
-            return selectors.withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
+            return selectors.withTransitions(node, base, cascade, parent, language, shadow, isLeaf)
         }
         // CSS Cascade 4 §6.1: the animation origin sits above normal author declarations and below !important ones.
         val resolvedCurrentColor = base["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
@@ -1122,7 +1180,7 @@ internal class SvgStyles(
             },
             chargeWork = ::spendSelectorWork,
         )
-        if (overrides.isEmpty()) return selectors.withTransitions(node, base, cascade, parent, language, uaDefaults, shadow, isLeaf)
+        if (overrides.isEmpty()) return selectors.withTransitions(node, base, cascade, parent, language, shadow, isLeaf)
         spendSelectorWork(overrides.size)
         var animationOrder = 0
         for ((property, value) in overrides) {
@@ -1131,16 +1189,16 @@ internal class SvgStyles(
             ) "path(\"$value\")" else value
             for (declaration in styleDeclarations(property, specified)) apply(declaration, CSS_ANIMATION_STYLE, animationOrder++)
         }
-        val animated = computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase, isLeaf)
-        return selectors.withTransitions(node, animated, cascade, parent, language, uaDefaults, shadow, isLeaf)
+        val animated = computedStyle(cascade, parent, language, shadow, node.xmlBase, isLeaf)
+        return selectors.withTransitions(node, animated, cascade, parent, language, shadow, isLeaf)
     }
 
     // CSS Cascade 4 §6.1: the transition origin overrides every other origin, including !important.
     private fun SelectorSnapshot.withTransitions(
         node: SvgNode, style: SvgStyle, cascade: StyleCascade, parent: SvgStyle?, language: String?,
-        uaDefaults: Map<String, String>?, shadow: SvgUseShadow?, isLeaf: Boolean = false,
+        shadow: SvgUseShadow?, isLeaf: Boolean = false,
     ): SvgStyle {
-        if (shadow != null || pointer?.hasTransitions != true) return style
+        if (shadow != null || pointer == null || !hasTransition(node)) return style
         val resolvedCurrentColor = style["color"]?.let { svgColor(it, Color.BLACK, darkMode) } ?: Color.BLACK
         val values = pointer.transitionValues(
             node, svgLength(style["font-size"], 16f, 16f), mediaViewport, resolvedCurrentColor, darkMode,
@@ -1153,7 +1211,7 @@ internal class SvgStyles(
             ) "path(\"$value\")" else value
             for (declaration in styleDeclarations(property, specified)) cascade.apply(declaration, 0L, order++, TRANSITION_STYLE)
         }
-        return computedStyle(cascade, parent, language, uaDefaults, shadow, node.xmlBase, isLeaf)
+        return computedStyle(cascade, parent, language, shadow, node.xmlBase, isLeaf)
     }
 
     /** Returns `(animated, finiteEndMillis or null when infinite)` for rendered instances, not source definitions. */
@@ -1166,7 +1224,7 @@ internal class SvgStyles(
     }
 
     private fun computedStyle(
-        cascade: StyleCascade, parent: SvgStyle?, language: String?, uaDefaults: Map<String, String>?,
+        cascade: StyleCascade, parent: SvgStyle?, language: String?,
         shadow: SvgUseShadow? = parent?.useShadow, xmlBase: SvgXmlBase? = null, isLeaf: Boolean = false,
     ): SvgStyle {
         if (cascade.winners.isEmpty()) return SvgStyle(emptyMap(), parent, language, useShadow = shadow, darkMode = darkMode, isLeaf = isLeaf)
@@ -1193,11 +1251,11 @@ internal class SvgStyles(
                 "inherit" -> parent?.get(property) ?: initialStyles[property]
                 "initial" -> initialStyles[property]
                 "unset", "revert" -> {
-                    val ua = if (value.equals("revert", true)) uaDefaults?.get(property) else null
+                    val ua = if (value.equals("revert", true)) cascade.uaDefaults?.get(property) else null
                     ua ?: (if (property in nonInheritedStyles) null else parent?.get(property)) ?: initialStyles[property]
                 }
-                else -> when (property) {
-                    "color" -> if (value.equals("currentColor", true)) parent?.get(property) ?: "black" else value
+                else -> contextFreeValue(property, value) ?: when (property) {
+                    "color" -> parent?.get(property) ?: "black"
                     "font-size" -> computeFontSize(value, parent, mediaViewport)
                     "font-weight" -> computeFontWeight(value, parent)
                     "line-height" -> when {
@@ -1214,8 +1272,6 @@ internal class SvgStyles(
                             else "${svgLength(value, size, fontSize = size, viewport = remViewport)}px"
                         }
                     }
-                    "inline-size", "path-length", "letter-spacing", "word-spacing", "kerning", "stroke-width", "stroke-dashoffset", "text-indent", "offset-distance" ->
-                        computeFontRelativeLength(value, fontSize ?: parent?.get("font-size"), parent?.rootFontSize, mediaViewport)
                     "tab-size" -> if (cssNumericValue(value) != null) value else {
                         val computedLength = computeFontRelativeLength(value, fontSize ?: parent?.get("font-size"), parent?.rootFontSize, mediaViewport)
                         if (computedLength === value) value else "${computedLength}px"
@@ -1223,16 +1279,7 @@ internal class SvgStyles(
                     "stroke-dasharray" -> fontRelativeDashLength.replace(value) { token ->
                         computeFontRelativeLength(token.value, fontSize ?: parent?.get("font-size"), parent?.rootFontSize, mediaViewport)
                     }
-                    "display", "visibility", "overflow", "fill-rule", "clip-rule", "stroke-linecap", "stroke-linejoin",
-                    "shape-rendering", "image-rendering", "text-rendering",
-                    "font-style", "font-variant", "font-stretch", "font-kerning", "text-anchor", "text-decoration", "dominant-baseline",
-                    "text-decoration-style", "alignment-baseline", "baseline-shift", "paint-order", "vector-effect", "mask-type", "direction", "unicode-bidi",
-                    "line-break", "overflow-wrap", "word-break", "writing-mode", "text-orientation", "enable-background",
-                    "text-overflow", "white-space-collapse", "text-wrap-mode", "line-increment", "text-align", "display-align",
-                    "text-transform", "font-variant-caps", "font-optical-sizing",
-                    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
-                    "pointer-events" -> value.lowercase()
-                    else -> value
+                    else -> computeFontRelativeLength(value, fontSize ?: parent?.get("font-size"), parent?.rootFontSize, mediaViewport)
                 }
             }
         }
@@ -1248,9 +1295,7 @@ internal class SvgStyles(
                 val value = computed(property, raw, fontSize)
                 values[property] = value
                 if (value == null) return@resolve
-                val iccColor = (property in colorProperties || property == "fill" || property == "stroke" || property == "viewport-fill") &&
-                    svgIccSuffixStart(value) >= 0
-                if (!iccColor && property != "color-profile" && !value.contains("url(", ignoreCase = true)) return@resolve
+                if (!needsReferenceOrigin(property, value)) return@resolve
                 val keyword = cssWideKeyword(raw.trim())
                 val inherited = keyword == "inherit" || (keyword == "unset" || keyword == "revert") && property !in nonInheritedStyles ||
                     property == "color" && raw.equals("currentColor", ignoreCase = true)
@@ -1515,12 +1560,90 @@ private fun isSvgPresentationProperty(property: String): Boolean =
         property != "text-decoration-thickness" && property != "text-underline-offset" && property != "font-variant-caps" &&
         property != "text-transform" && property != "tab-size"
 
+private fun needsReferenceOrigin(property: String, value: String): Boolean {
+    if (property == "color-profile") return true
+    if ('(' !in value) return false
+    return value.contains("url(", ignoreCase = true) ||
+        (property in colorProperties || property == "fill" || property == "stroke" || property == "viewport-fill") && svgIccSuffixStart(value) >= 0
+}
+
+// Null means that the property needs the current style context. Keep normalization shared
+// with the full cascade so the literal path can reuse only already-canonical strings.
+private fun contextFreeValue(property: String, value: String): String? = when (property) {
+    "color" -> value.takeUnless { it.equals("currentColor", true) }
+    "font-size", "font-weight", "line-height", "tab-size", "stroke-dasharray" -> null
+    "inline-size", "path-length", "letter-spacing", "word-spacing", "kerning", "stroke-width", "stroke-dashoffset", "text-indent", "offset-distance" ->
+        value.takeUnless { hasFontUnit(it) }
+    "display", "visibility", "overflow", "fill-rule", "clip-rule", "stroke-linecap", "stroke-linejoin",
+    "shape-rendering", "image-rendering", "text-rendering",
+    "font-style", "font-variant", "font-stretch", "font-kerning", "text-anchor", "text-decoration", "dominant-baseline",
+    "text-decoration-style", "alignment-baseline", "baseline-shift", "paint-order", "vector-effect", "mask-type", "direction", "unicode-bidi",
+    "line-break", "overflow-wrap", "word-break", "writing-mode", "text-orientation", "enable-background",
+    "text-overflow", "white-space-collapse", "text-wrap-mode", "line-increment", "text-align", "display-align",
+    "text-transform", "font-variant-caps", "font-optical-sizing",
+    "font-synthesis-weight", "font-synthesis-style", "font-synthesis-small-caps", "font-synthesis-position",
+    "pointer-events" -> value.lowercase()
+    else -> value
+}
+
+private fun Declaration.literalValue(): String? {
+    if (pending != null || property.startsWith("--") || property == "animation-name" || value.trim() != value ||
+        cssWideKeyword(value) != null || needsReferenceOrigin(property, value)
+    ) return null
+    // Only user-unit and px sizes are independent of font metrics, DPI, and viewport.
+    // Use the same numeric conversion and serialization as computeFontSize.
+    if (property == "font-size" && (value.lastOrNull()?.isDigit() == true || value.endsWith('.') || value.endsWith("px", true))) {
+        return svgLength(value, Float.NaN, Float.NaN, Float.NaN).takeIf { it >= 0f }?.toString()
+    }
+    return contextFreeValue(property, value)
+}
+
+private fun literalValues(
+    original: Map<String, String>?, shorthands: List<Declaration>, attributes: List<Declaration>, inline: List<Declaration>,
+): Map<String, String>? {
+    if (original != null) {
+        var normalized: HashMap<String, String>? = null
+        for (declaration in attributes) {
+            val value = declaration.literalValue() ?: return null
+            if (value != declaration.value) {
+                val mapped = normalized ?: HashMap(original).also { normalized = it }
+                mapped[declaration.property] = value
+            }
+        }
+        return normalized ?: original
+    }
+    val size = shorthands.size + attributes.size + inline.size
+    if (size == 1) {
+        val declaration = shorthands.firstOrNull() ?: attributes.firstOrNull() ?: inline.first()
+        return mapOf(declaration.property to (declaration.literalValue() ?: return null))
+    }
+    // parseDeclarations places inline !important after normal inline declarations.
+    val values = HashMap<String, String>(size)
+    for (declaration in shorthands) values[declaration.property] = declaration.literalValue() ?: return null
+    for (declaration in attributes) values[declaration.property] = declaration.literalValue() ?: return null
+    for (declaration in inline) values[declaration.property] = declaration.literalValue() ?: return null
+    return values
+}
+
 private class StyleCascade(
     private val rollbackProperties: Set<String>,
     private val inlineRollback: Set<String> = emptySet(),
 ) {
     val winners = HashMap<String, CascadedValue>()
     private var alternatives: MutableMap<String, MutableMap<Long, CascadedValue>>? = null
+    var uaDefaults: MutableMap<String, String>? = null
+        private set
+
+    fun applyUa(declaration: Declaration, order: Int) {
+        apply(declaration, 0L, order, UA_STYLE)
+        val map = uaDefaults ?: HashMap<String, String>().also { uaDefaults = it }
+        map[declaration.property] = declaration.value
+    }
+
+    fun applyPresentation(presentation: SvgCachedPresentation) {
+        for (declaration in presentation.shorthands) apply(declaration, 0L, 0, PRESENTATION_STYLE)
+        for (declaration in presentation.attributes) apply(declaration, 0L, 1, PRESENTATION_STYLE)
+    }
 
     fun apply(declaration: Declaration, specificity: Long, order: Int, layer: Int, base: SvgStyleBase? = null) {
         val property = declaration.property
@@ -2801,6 +2924,8 @@ internal fun svgPaintOrder(value: String): List<SvgPaintPhase>? {
 }
 
 internal fun cssWideKeyword(value: String): String? {
+    // An escaped first character must still go through the identifier parser.
+    if (value.isEmpty() || value[0].code < 128 && value[0] !in "iIuUrR\\") return null
     val token = if ('\\' in value) {
         val cursor = CssCursor(value)
         cursor.ident()?.takeIf { cursor.ended } ?: return null
@@ -3051,11 +3176,13 @@ private fun computeFontSize(value: String, parent: SvgStyle?, mediaViewport: Svg
     return (size.takeIf { it.isFinite() && it >= 0f } ?: inherited).toString()
 }
 
-private fun computeFontRelativeLength(value: String, fontSize: String?, rootFontSize: Float?, mediaViewport: SvgViewport?): String {
-    val hasFontUnit = value.endsWith("em", true) || value.endsWith("ex", true) || value.endsWith("ch", true) ||
+private fun hasFontUnit(value: String): Boolean =
+    value.endsWith("em", true) || value.endsWith("ex", true) || value.endsWith("ch", true) ||
         value.endsWith("cap", true) || value.endsWith("ic", true) || value.endsWith("lh", true) ||
         (value.endsWith(')') && '%' !in value)
-    if (!hasFontUnit) return value
+
+private fun computeFontRelativeLength(value: String, fontSize: String?, rootFontSize: Float?, mediaViewport: SvgViewport?): String {
+    if (!hasFontUnit(value)) return value
     val size = fontSize?.toFloatOrNull() ?: 16f
     val viewport = SvgViewport(
         mediaViewport?.cssWidth ?: 0f,

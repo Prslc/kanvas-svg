@@ -5,6 +5,43 @@ import kotlin.test.assertEquals
 
 class SvgCssCascadeTest {
     @Test
+    fun geometryValidatesAttributesAndDistinguishesExplicitInheritanceFromOmission() {
+        val styled = ParsedStyles("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="10" fill="lime" stroke="red">
+                <rect id="invalid" width="-1" style="fill: blue !important; fill: red"/>
+                <rect id="explicit" width="i\6e herit" height="\69 nherit" fill="unset" stroke="INITIAL"/>
+            </svg>
+        """)
+        val invalid = styled["invalid"]
+        assertEquals("auto", invalid["width"])
+        assertEquals("auto", invalid["height"])
+        assertEquals("blue", invalid["fill"])
+        val explicit = styled["explicit"]
+        assertEquals("24", explicit["width"])
+        assertEquals("10", explicit["height"])
+        assertEquals("lime", explicit["fill"])
+        assertEquals("none", explicit["stroke"])
+    }
+
+    @Test
+    fun fontSizesComputeInTheDeclaringContextBeforeInheritance() {
+        val styled = ParsedStyles("""
+            <svg xmlns="http://www.w3.org/2000/svg" font-size="20">
+                <g font-size="12.5px">
+                    <text id="inherited"/>
+                    <text id="relative" font-size="1.5em"/>
+                    <text id="rooted" font-size="1.5rem"/>
+                    <text id="override" font-size="32" style="font-size: 40%"/>
+                </g>
+            </svg>
+        """)
+        assertEquals(12.5f, styled["inherited"]["font-size"]?.toFloat())
+        assertEquals(18.75f, styled["relative"]["font-size"]?.toFloat())
+        assertEquals(30f, styled["rooted"]["font-size"]?.toFloat())
+        assertEquals(5f, styled["override"]["font-size"]?.toFloat())
+    }
+
+    @Test
     fun namespaceSelectorsUseExpandedNamesAndOriginalAttributeValues() {
         val styled = ParsedStyles("""
             <svg xmlns="http://www.w3.org/2000/svg" xmlns:l="http://www.w3.org/1999/xlink" xmlns:meta="urn:details">
