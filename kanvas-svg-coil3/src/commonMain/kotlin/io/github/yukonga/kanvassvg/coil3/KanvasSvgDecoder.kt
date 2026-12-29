@@ -85,7 +85,7 @@ public class KanvasSvgDecoder private constructor(
             }.build()
             document.renderResult(rasterOptions).getOrThrow().bitmap.coilBitmap().asImage()
         } else {
-            VectorImage(
+            KanvasSvgImage(
                 document, render, bytes.size.toLong(),
                 (width * scale).roundToInt().coerceAtLeast(1),
                 (height * scale).roundToInt().coerceAtLeast(1),
@@ -123,9 +123,10 @@ private fun BufferedSource.hasSvgTag(limit: Int): Boolean {
     return false
 }
 
-private class VectorImage(
-    val document: ParsedSvgDocument,
-    val options: SvgRenderOptions,
+/** A decoded vector. Playback state belongs to each Compose target. */
+public class KanvasSvgImage internal constructor(
+    public val document: ParsedSvgDocument,
+    public val options: SvgRenderOptions,
     override val size: Long,
     override val width: Int,
     override val height: Int,

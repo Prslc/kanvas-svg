@@ -12,8 +12,10 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.ContentScale
 import coil3.ImageLoader
 import coil3.compose.AsyncImage
+import coil3.compose.AsyncImagePainter.State
 import coil3.compose.LocalPlatformContext
 import coil3.request.ImageRequest
+import io.github.yukonga.kanvassvg.coil3.KanvasSvgAnimation
 import io.github.yukonga.kanvassvg.SvgException
 import io.github.yukonga.kanvassvg.SvgFailureReason
 import io.github.yukonga.kanvassvg.SvgResult
@@ -34,6 +36,7 @@ internal fun CoilPreview(
     metrics: CoilPreviewMetrics,
     contentScale: ContentScale,
     modifier: Modifier,
+    animation: KanvasSvgAnimation? = null,
 ) {
     val context = LocalPlatformContext.current
     val loader = remember(context) { ImageLoader.Builder(context).build() }
@@ -59,22 +62,27 @@ internal fun CoilPreview(
                     metrics.firstDrawMs = mark.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
                 }
             },
-            onLoading = {
-                metrics.requestMs = null
-                metrics.firstDrawMs = null
-                metrics.output = null
-            },
-            onSuccess = {
-                val image = it.result.image
-                metrics.requestMs = start.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
-                metrics.output = "${image.width} × ${image.height}"
-            },
-            onError = {
-                val cause = it.result.throwable
-                metrics.failure = SvgResult.Failure(
-                    (cause as? SvgException)?.reason ?: SvgFailureReason.RenderError,
-                    cause.message,
-                )
+            transform = animation?.transform ?: { it },
+            onState = { state ->
+                when (state) {
+                    is State.Success -> {
+                        val image = state.result.image
+                        metrics.requestMs = start.elapsedNow().toDouble(DurationUnit.MILLISECONDS)
+                        metrics.output = "${image.width} × ${image.height}"
+                    }
+                    is State.Error -> {
+                        val cause = state.result.throwable
+                        metrics.failure = SvgResult.Failure(
+                            (cause as? SvgException)?.reason ?: SvgFailureReason.RenderError,
+                            cause.message,
+                        )
+                    }
+                    else -> {
+                        metrics.requestMs = null
+                        metrics.firstDrawMs = null
+                        metrics.output = null
+                    }
+                }
             },
         )
     }

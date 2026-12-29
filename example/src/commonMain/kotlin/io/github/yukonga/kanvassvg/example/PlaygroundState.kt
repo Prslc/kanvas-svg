@@ -202,8 +202,11 @@ internal class PlaygroundRenderSession {
             }
         }
 
-        val isDynamic = document.isAnimated || document.isInteractive
-        val effectiveRenderMode = if (isDynamic) RenderMode.GpuDirect else config.renderMode
+        val effectiveRenderMode = when {
+            document.isInteractive -> RenderMode.GpuDirect
+            document.isAnimated -> RenderMode.GpuDirect.withLoader(config.renderMode.usesCoil)
+            else -> config.renderMode
+        }
         val viewportResult = parseViewportInput(config.viewportWidthText, config.viewportHeightText)
         if (viewportResult is ViewportParseResult.Invalid) {
             return PlaygroundRenderSnapshot(

@@ -85,13 +85,31 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 ```
 
 - 工厂接受 `parseOptions` 和 `renderOptions`。默认按 Coil 请求的尺寸、缩放方式和位图限制光栅化，同时遵守 KanvasSVG 的上限（默认布局尺寸的 2 倍，单边最多 2048 像素）。
-- 使用 `KanvasSvgDecoder.Factory(renderToBitmap = false)` 开启矢量直绘，每个目标独立持有矢量图像。两种模式均显示 `sampleTimeMillis` 对应的静态帧。
+- 使用 `KanvasSvgDecoder.Factory(renderToBitmap = false)` 开启矢量直绘，每个目标独立持有矢量图像。未启用动画时，两种模式均显示 `sampleTimeMillis` 对应的静态帧。
 - 自定义内存缓存键时，在设置键之后调用 `kanvasSvg`。请求覆盖的 `currentColor`、`darkMode` 和 `cssVariables` 都会计入缓存键。CSS 变量会与工厂默认值合并。
 - 解码器接受 `image/svg+xml`，也会在前 1 KiB 内探测 SVG 标签，并尝试将 gzip 数据解析为 SVGZ。加载网络地址需另行配置 Coil 网络组件。
 
-在示例应用中打开静态样例，选择 **Preview → Loader → Coil 3**，在 **Mode** 中切换 **Vector** 和 **Bitmap**，即可对比同一素材在相同缩放下的效果。指标包括返回图像的尺寸、到 `AsyncImage` 加载成功为止的请求耗时，以及首次绘制的 CPU 耗时。示例应用会单独解析源文件以读取元数据并识别动态内容。动画和交互文档仍使用 GPU Direct。
+在示例应用中打开静态样例，选择 **Preview → Loader → Coil 3**，在 **Mode** 中切换 **Vector** 和 **Bitmap**，即可对比同一素材在相同缩放下的效果。指标包括返回图像的尺寸、到 `AsyncImage` 加载成功为止的请求耗时，以及首次绘制的 CPU 耗时。示例应用会单独解析源文件以读取元数据并识别动态内容。选择 **SMIL & Motion Path** 或 **CSS Keyframes & Motion** 即可体验 Coil 动画。交互样例仍使用 GPU Direct。
 
 按含小数的 CSS 尺寸计算缩放比例时，可使用 `measurePreciseLayoutSizeResult()`。`measureLayoutSizeResult()` 仍返回取整后的尺寸。
+
+#### 在 AsyncImage 中播放 SVG 动画
+
+添加 `implementation(project(":kanvas-svg-coil3-compose"))` 即可引入解码器及其 Coil Compose 集成。按上例创建共享的 `vectorLoader`，注册 `KanvasSvgDecoder.Factory(renderToBitmap = false)`。在可组合函数中，为每个目标分别创建播放实例。
+
+```kotlin
+import io.github.yukonga.kanvassvg.coil3.rememberKanvasSvgAnimation
+
+val playback = rememberKanvasSvgAnimation()
+AsyncImage(
+    model = svgBytes,
+    imageLoader = vectorLoader,
+    transform = playback.transform,
+    contentDescription = null,
+)
+```
+
+SMIL 和 CSS 动画从 `sampleTimeMillis` 开始，按文档定义的时间播放。设置 `loop = true` 可循环播放有限时间轴，设置 `autoPlay = false` 可从暂停状态开始。加载后通过 `playback.controller` 播放、暂停、跳转或调速。Coil 更换画笔或目标离开组合时，控制器会解绑。目标不可见但仍保留在组合中时，传入 `active = false` 可暂停帧时钟。位图结果保持静态。
 
 ### 声明式动画与指针交互
 

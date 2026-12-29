@@ -72,6 +72,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import kotlinx.coroutines.channels.Channel
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
@@ -83,6 +84,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.github.yukonga.kanvassvg.SvgAnimationController
 import io.github.yukonga.kanvassvg.SvgResult
+import io.github.yukonga.kanvassvg.coil3.rememberKanvasSvgAnimation
 import io.github.yukonga.kanvassvg.rememberSvgAnimationController
 import top.yukonga.miuix.kmp.basic.Button
 import top.yukonga.miuix.kmp.basic.ButtonDefaults
@@ -165,7 +167,10 @@ internal fun PreviewScreen(
     val scrollBehavior = MiuixScrollBehavior()
     val backdrop = rememberBlurBackdrop()
     var showSampleSheet by rememberSaveable { mutableStateOf(false) }
-    val coilMetrics = remember(snapshot, config.zoomMode) { CoilPreviewMetrics() }
+    // Animated vectors scale at draw time. Keep their request and timeline across zoom changes.
+    val coilMetrics = remember(snapshot, config.zoomMode.takeUnless { snapshot?.isDynamicDocument == true }) {
+        CoilPreviewMetrics()
+    }
     var directDrawMs by remember(snapshot) { mutableDoubleStateOf(0.0) }
     var directDrawReplayed by remember(snapshot) { mutableStateOf(false) }
     var directDrawFailure by remember(snapshot) { mutableStateOf<SvgResult.Failure?>(null) }
@@ -533,7 +538,11 @@ private fun SvgHeroStageSection(
     val doc = snapshot?.document
     val renderOptions = snapshot?.renderOptions
     val isDynamic = snapshot?.isDynamicDocument == true
-    val controller = doc?.let { parsed ->
+    var stageVisible by remember { mutableStateOf(true) }
+    val animation = if (snapshot?.coilInput != null && doc?.isAnimated == true) {
+        rememberKanvasSvgAnimation(active = stageVisible, loop = doc.animationDurationMillis != null)
+    } else null
+    val controller = if (animation != null) animation.controller else doc?.let { parsed ->
         rememberSvgAnimationController(
             document = parsed,
             autoPlay = parsed.isAnimated,
@@ -576,7 +585,10 @@ private fun SvgHeroStageSection(
                 .height(stageHeight)
                 .squircleClip(16.dp)
                 .squircleBorder(1.dp, stageBorderColor, 16.dp)
-                .onGloballyPositioned { stageTouchGuard?.stageCoordinates = it }
+                .onGloballyPositioned {
+                    stageTouchGuard?.stageCoordinates = it
+                    stageVisible = !it.boundsInWindow().isEmpty
+                }
                 .pointerInput(controller, renderOptions, doc?.isInteractive) {
                     if (controller == null || renderOptions == null || !controller.document.isInteractive) return@pointerInput
                     val touchSlop = viewConfiguration.touchSlop
@@ -846,7 +858,7 @@ private fun SvgHeroStageSection(
                     }.then(transformModifier)
                     val input = snapshot.coilInput
                     if (input != null) {
-                        CoilPreview(input, coilMetrics, contentScale, imageModifier)
+                        CoilPreview(input, coilMetrics, contentScale, imageModifier, animation)
                     } else {
                         Image(
                             bitmap = checkNotNull(raster).bitmap,
@@ -919,13 +931,15 @@ private fun SvgHeroStageSection(
             insideMargin = StageControlsPadding,
         ) {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (!isDynamic) {
+                if (!isDynamic || doc?.isInteractive == false) {
                     StageControlRow(
                         label = "Loader",
                         options = listOf("KanvasSVG", "Coil 3"),
                         selectedIndex = if (renderMode.usesCoil) 1 else 0,
                         onSelect = { onRenderModeChange(renderMode.withLoader(it == 1)) },
                     )
+                }
+                if (!isDynamic) {
                     StageControlRow(
                         label = "Mode",
                         options = if (renderMode.usesCoil) listOf("Vector", "Bitmap") else modes.map { it.label },
