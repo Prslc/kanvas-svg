@@ -1,0 +1,122 @@
+package io.github.yukonga.kanvassvg.coil3
+
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.ImageBitmap
+import coil3.Bitmap
+import coil3.Image
+import coil3.ImageLoader
+import coil3.asImage
+import coil3.decode.DecodeResult
+import coil3.decode.DecodeUtils
+import coil3.decode.Decoder
+import coil3.fetch.SourceFetchResult
+import coil3.request.Options
+import coil3.request.maxBitmapSize
+import coil3.util.component1
+import coil3.util.component2
+import io.github.yukonga.kanvassvg.ParsedSvgDocument
+import io.github.yukonga.kanvassvg.SvgException
+import io.github.yukonga.kanvassvg.SvgFailureReason
+import io.github.yukonga.kanvassvg.SvgParseOptions
+import io.github.yukonga.kanvassvg.SvgRenderOptions
+import io.github.yukonga.kanvassvg.SvgResult
+import io.github.yukonga.kanvassvg.parseSvgDocumentResult
+import okio.BufferedSource
+import okio.ByteString.Companion.decodeHex
+import okio.use
+import kotlin.math.roundToInt
+import coil3.Canvas as CoilCanvas
+
+/** Decodes a static SVG or SVGZ sample. Register [Factory] with the image loader. */
+public class KanvasSvgDecoder private constructor(
+    private val source: BufferedSource,
+    private val options: Options,
+    private val factory: Factory,
+    private val probeGzip: Boolean,
+) : Decoder {
+    public class Factory(
+        public val renderToBitmap: Boolean = true,
+        public val parseOptions: SvgParseOptions = SvgParseOptions.Default,
+        public val renderOptions: SvgRenderOptions = SvgRenderOptions.Default,
+    ) : Decoder.Factory {
+        override fun create(result: SourceFetchResult, options: Options, imageLoader: ImageLoader): Decoder? {
+            val source = result.source.source()
+            val declared = result.mimeType?.substringBefore(';')?.trim().equals("image/svg+xml", ignoreCase = true)
+            val probeGzip = !declared && source.rangeEquals(0, gzipMagic)
+            if (!declared && !probeGzip && !source.hasSvgTag(parseOptions.maxBytes)) return null
+            return KanvasSvgDecoder(source, options, this, probeGzip)
+        }
+    }
+
+    @OptIn(coil3.annotation.ExperimentalCoilApi::class)
+    override suspend fun decode(): DecodeResult? {
+        // Gzip has no SVG-specific signature. Keep the source intact for subsequent decoders.
+        val limit = factory.parseOptions.maxBytes
+        val bytes = source.peek().use {
+            if (it.request(limit.toLong() + 1)) {
+                if (probeGzip) return null
+                throw SvgException(SvgFailureReason.InputLimitExceeded, "SVG input exceeds $limit bytes")
+            }
+            it.readByteArray()
+        }
+        val parsed = parseSvgDocumentResult(bytes, factory.parseOptions)
+        if (probeGzip && parsed is SvgResult.Failure && parsed.reason == SvgFailureReason.InvalidInput) return null
+        val document = parsed.getOrThrow()
+        val render = options.svgRenderOptions(factory.renderOptions)
+        val layout = document.measureLayoutSizeResult(render).getOrThrow()
+        val width = layout.width
+        val height = layout.height
+        val (dstWidth, dstHeight) = DecodeUtils.computeDstSize(
+            width, height, options.size, options.scale, options.maxBitmapSize,
+        )
+        val scale = DecodeUtils.computeSizeMultiplier(
+            width, height, dstWidth, dstHeight, options.scale, options.maxBitmapSize,
+        )
+        val image = if (factory.renderToBitmap) {
+            val rasterOptions = render.newBuilder().apply {
+                maxRasterScale = minOf(maxRasterScale, scale.toFloat())
+            }.build()
+            document.renderResult(rasterOptions).getOrThrow().bitmap.coilBitmap().asImage()
+        } else {
+            VectorImage(
+                document, render, bytes.size.toLong(),
+                (width * scale).roundToInt().coerceAtLeast(1),
+                (height * scale).roundToInt().coerceAtLeast(1),
+            )
+        }
+        return DecodeResult(image, isSampled = factory.renderToBitmap)
+    }
+}
+
+private val gzipMagic = "1f8b".decodeHex()
+private val xmlStartBytes = setOf('<'.code, ' '.code, '\t'.code, '\n'.code, '\r'.code, 0xef.toByte().toInt())
+private val svgRoot = Regex("""<([A-Za-z_][\w.-]*:)?svg[\s/>]""")
+
+private fun BufferedSource.hasSvgTag(limit: Int): Boolean {
+    val end = minOf(limit, 1024).toLong()
+    if (!request(1) || buffer[0].toInt() !in xmlStartBytes) return false
+    request(end)
+    val header = peek().use { it.readUtf8(minOf(end, buffer.size)) }.removePrefix("\uFEFF").trimStart()
+    if (!header.startsWith('<')) return false
+    val root = svgRoot.find(header) ?: return false
+    // An XML declaration, comment or doctype may precede the root.
+    return root.range.first == 0 || header.startsWith("<?") || header.startsWith("<!")
+}
+
+private class VectorImage(
+    val document: ParsedSvgDocument,
+    val options: SvgRenderOptions,
+    override val size: Long,
+    override val width: Int,
+    override val height: Int,
+) : Image {
+    override val shareable: Boolean = false
+
+    override fun draw(canvas: CoilCanvas) {
+        document.draw(canvas.composeCanvas(), Size(width.toFloat(), height.toFloat()), options)
+    }
+}
+
+internal expect fun ImageBitmap.coilBitmap(): Bitmap
+internal expect fun CoilCanvas.composeCanvas(): Canvas

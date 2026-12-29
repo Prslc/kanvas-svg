@@ -10,6 +10,7 @@ androidx-activity = "1.13.1"
 miuix = "0.9.5-rc07"
 
 [libraries]
+coil-core = { module = "io.coil-kt.coil3:coil-core", version = "3.7.0" }
 compose-foundation = { module = "org.jetbrains.compose.foundation:foundation", version.ref = "compose" }
 compose-graphics = { module = "org.jetbrains.compose.ui:ui-graphics", version.ref = "compose" }
 compose-runtime = { module = "org.jetbrains.compose.runtime:runtime", version.ref = "compose" }

@@ -60,6 +60,35 @@ Canvas(modifier = Modifier.size(240.dp)) {
 
 `ParsedSvgDocument` 提供元数据与布局查询（`intrinsicWidth`、`intrinsicHeight`、`viewBox`、`title`、`description`、`viewIds`、`elementIds`、`isAnimated`、`animationDurationMillis`、`isInteractive`、`measureLayoutSize`、`measureElementBounds`、`hitTest`）。设置 `softwareFiltering = true` 可强制纯 CPU 滤镜；通过 `displayListCachePolicy`（`Auto` / `Always` / `Disabled`）控制显示列表缓存，并可通过 `doc.clearCache()` 显式释放。
 
+### Coil 3
+
+在使用 Coil Compose 的模块中添加 `implementation(project(":kanvas-svg-coil3"))`。该可选模块依赖 Coil Core 3.7.0。在共享的 ImageLoader 上注册一次解码器即可。如果同时使用 `coil-svg`，请优先注册 KanvasSVG。
+
+```kotlin
+import androidx.compose.ui.graphics.Color
+import coil3.ImageLoader
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import io.github.yukonga.kanvassvg.coil3.KanvasSvgDecoder
+import io.github.yukonga.kanvassvg.coil3.kanvasSvg
+
+val loader = ImageLoader.Builder(context)
+    .components { add(KanvasSvgDecoder.Factory()) }
+    .build()
+
+val request = ImageRequest.Builder(context)
+    .data(svgBytes)
+    .kanvasSvg(currentColor = Color.White, darkMode = true)
+    .build()
+
+AsyncImage(model = request, imageLoader = loader, contentDescription = null)
+```
+
+- 工厂接受 `parseOptions` 和 `renderOptions`。默认按 Coil 请求的尺寸、缩放方式和位图限制光栅化，同时遵守 KanvasSVG 的上限（默认布局尺寸的 2 倍，单边最多 2048 像素）。
+- 使用 `KanvasSvgDecoder.Factory(renderToBitmap = false)` 开启矢量直绘，每个目标独立持有矢量图像。两种模式均显示 `sampleTimeMillis` 对应的静态帧。
+- 自定义内存缓存键时，在设置键之后调用 `kanvasSvg`。请求覆盖的 `currentColor`、`darkMode` 和 `cssVariables` 都会计入缓存键。CSS 变量会与工厂默认值合并。
+- 解码器接受 `image/svg+xml`，也会在前 1 KiB 内探测 SVG 标签，并尝试将 gzip 数据解析为 SVGZ。加载网络地址需另行配置 Coil 网络组件。
+
 ### 声明式动画与指针交互
 
 ```kotlin
