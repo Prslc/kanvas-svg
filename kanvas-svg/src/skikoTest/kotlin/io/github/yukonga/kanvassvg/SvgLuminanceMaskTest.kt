@@ -54,6 +54,58 @@ class SvgLuminanceMaskTest {
     }
 
     @Test
+    fun subByteAlphaAccumulatesAcrossLayersBeforeTheOnlyDestinationIn() = svgRasterTest {
+        val faint = List(8) { "url(#faint)" }.joinToString(",")
+        val document = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="12" height="130">
+                <mask id="faint">
+                    <rect width="12" height="64" fill="#010000"/>
+                    <rect y="64" width="12" height="65" fill="#020000"/>
+                </mask>
+                <rect width="12" height="130" fill="blue" mask-image="$faint"/>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        val pixels = document.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.toPixelMap()
+        // 255 × (1 − (1 − a / 255)^8), with a = .2126 or .4252. Rounding each layer loses the signal.
+        assertEquals(0x020000ff, pixels[6, 63].toArgb())
+        assertEquals(0x030000ff, pixels[6, 64].toArgb())
+        assertEquals(0x030000ff, pixels[6, 128].toArgb())
+        assertEquals(0, pixels[6, 129].toArgb())
+    }
+
+    @Test
+    fun maskStacksKeepFractionalColorThroughAllOperatorsAndMixedModes() = svgRasterTest {
+        val deep = List(10) { "url(#light)" }.joinToString(",")
+        val document = parseSvgDocumentResult("""
+            <svg xmlns="http://www.w3.org/2000/svg" width="56" height="131">
+              <mask id="light"><rect width="56" height="131" fill="#0f3663" fill-opacity=".333333"/></mask>
+              <mask id="base"><rect width="56" height="131" fill="#cc3366"/></mask>
+              <mask id="linear" color-interpolation="linearRGB"><rect width="56" height="131" fill="#cc3366"/></mask>
+              <mask id="alpha" mask-type="alpha"><rect width="56" height="131" fill-opacity=".666667"/></mask>
+              <rect width="56" height="131"/>
+              <g fill="#339966" fill-opacity=".666667">
+                <rect width="8" height="131" mask="url(#light) add, url(#base) subtract"/>
+                <rect x="8" width="8" height="131" mask="url(#light) subtract, url(#base)"/>
+                <rect x="16" width="8" height="131" mask="url(#light) intersect, url(#base)"/>
+                <rect x="24" width="8" height="131" mask="url(#light) exclude, url(#base)"/>
+                <rect x="32" width="8" height="131" mask="url(#light), url(#alpha) intersect, url(#base)"/>
+                <rect x="40" width="8" height="131" mask="url(#light), url(#alpha) intersect, url(#linear)"/>
+                <rect x="48" width="8" height="131" mask-image="$deep"/>
+              </g>
+            </svg>
+        """.trimIndent()).getOrThrow()
+        // CSS Masking §§7.8, 7.10.1: s = 16.3192/255, d = 87.21/255. Over black,
+        // RGB is (34,102,68) times final coverage. Rounding s × d first gives blue 2, not 1.
+        val expected = intArrayOf(0x0d271a, 0x010403, 0x010201, 0x0c2519, 0x091c13, 0x06110b, 0x103121)
+        val pixels = document.renderResult(SvgRenderOptions { maxRasterScale = 1f }).getOrThrow().bitmap.toPixelMap()
+        for (i in expected.indices) {
+            for (y in intArrayOf(0, 63, 64, 129, 130)) {
+                assertEquals(0xff000000.toInt() or expected[i], pixels[4 + 8 * i, y].toArgb(), "column $i at $y")
+            }
+        }
+    }
+
+    @Test
     fun translucentLuminanceMatchesLayeredCoverageAcrossStripBoundaries() = svgRasterTest {
         // CSS Masking §7.10.1: multiply unassociated sRGB luminance by alpha, once.
         // Both colors have byte-exact premultiplied channels at their respective opacities.
