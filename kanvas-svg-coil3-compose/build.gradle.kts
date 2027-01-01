@@ -32,7 +32,7 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             api(project(":kanvas-svg-coil3"))
-            api(libs.coil.compose.core)
+            api(libs.coil3.compose.core)
             implementation(libs.compose.runtime)
         }
         named("desktopTest") {

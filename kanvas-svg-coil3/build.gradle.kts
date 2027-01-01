@@ -39,7 +39,7 @@ kotlin {
     sourceSets {
         commonMain.dependencies {
             api(project(":kanvas-svg"))
-            api(libs.coil.core)
+            api(libs.coil3.core)
             implementation(libs.coroutines.core)
         }
         val skikoMain = create("skikoMain") {
