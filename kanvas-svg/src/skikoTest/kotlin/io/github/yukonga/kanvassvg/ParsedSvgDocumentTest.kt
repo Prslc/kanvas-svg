@@ -47,6 +47,23 @@ class ParsedSvgDocumentTest {
     }
 
     @Test
+    fun rasterScaleUsesUnroundedLayoutAndRespectsBothLimits() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""<svg width="10.4" height="20"/>""").getOrThrow()
+        val adjusted = doc.renderResult { size ->
+            assertEquals(Size(10.4f, 20f), size)
+            20f / size.width
+        }.getOrThrow()
+        assertEquals(20, adjusted.bitmap.width)
+        assertEquals(38, adjusted.bitmap.height)
+        assertEquals(40, assertNotNull(doc.render { 4f }).bitmap.height)
+        val limited = SvgRenderOptions { maxRasterSide = 25 }
+        assertEquals(25, assertNotNull(doc.render(limited) { 4f }).bitmap.height)
+        for (scale in listOf(0f, -1f, Float.NaN, Float.POSITIVE_INFINITY)) {
+            assertEquals(SvgFailureReason.InvalidOptions, doc.renderResult { scale }.failureOrNull()?.reason)
+        }
+    }
+
+    @Test
     fun rendersIndependentViewportsAndTargetsFromOneDocument() = svgRasterTest {
         val bytes = """
             <svg width="100%" height="100%">

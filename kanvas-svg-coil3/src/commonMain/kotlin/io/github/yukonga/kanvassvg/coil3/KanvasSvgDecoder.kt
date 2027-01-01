@@ -54,7 +54,6 @@ public class KanvasSvgDecoder private constructor(
         }
     }
 
-    @OptIn(coil3.annotation.ExperimentalCoilApi::class)
     override suspend fun decode(): DecodeResult? {
         val context = currentCoroutineContext()
         context.ensureActive()
@@ -73,32 +72,37 @@ public class KanvasSvgDecoder private constructor(
         val document = parsed.getOrThrow()
         context.ensureActive()
         val render = options.svgRenderOptions(factory.renderOptions)
-        val layout = document.measurePreciseLayoutSizeResult(render).getOrThrow()
+        val image = if (factory.renderToBitmap) {
+            document.renderResult(render) { layout ->
+                context.ensureActive()
+                scaleFor(layout)
+            }.getOrThrow().bitmap.coilBitmap().asImage()
+        } else {
+            val layout = document.measurePreciseLayoutSizeResult(render).getOrThrow()
+            context.ensureActive()
+            val scale = scaleFor(layout)
+            KanvasSvgImage(
+                document, render, bytes.size.toLong(),
+                (layout.width * scale).roundToInt().coerceAtLeast(1),
+                (layout.height * scale).roundToInt().coerceAtLeast(1),
+            )
+        }
+        return DecodeResult(image, isSampled = factory.renderToBitmap)
+    }
+
+    @OptIn(coil3.annotation.ExperimentalCoilApi::class)
+    private fun scaleFor(layout: Size): Float {
         val width = layout.width
         val height = layout.height
         val (dstWidth, dstHeight) = DecodeUtils.computeDstSize(
             width.roundToInt(), height.roundToInt(), options.size, options.scale, options.maxBitmapSize,
         )
-        val scale = DecodeUtils.computeSizeMultiplier(
+        return DecodeUtils.computeSizeMultiplier(
             width, height,
             if (options.size.isOriginal) width else dstWidth.toFloat(),
             if (options.size.isOriginal) height else dstHeight.toFloat(),
             options.scale, options.maxBitmapSize,
         )
-        context.ensureActive()
-        val image = if (factory.renderToBitmap) {
-            val rasterOptions = render.newBuilder().apply {
-                maxRasterScale = minOf(maxRasterScale, scale)
-            }.build()
-            document.renderResult(rasterOptions).getOrThrow().bitmap.coilBitmap().asImage()
-        } else {
-            KanvasSvgImage(
-                document, render, bytes.size.toLong(),
-                (width * scale).roundToInt().coerceAtLeast(1),
-                (height * scale).roundToInt().coerceAtLeast(1),
-            )
-        }
-        return DecodeResult(image, isSampled = factory.renderToBitmap)
     }
 }
 

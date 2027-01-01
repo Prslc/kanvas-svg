@@ -83,6 +83,33 @@ class KanvasSvgDecoderTest {
     }
 
     @Test
+    fun rasterSizingAndPaintingUseOneStylesheetSamplePerDecode() = runTest {
+        val bytes = """<svg width="20" height="20"><style>@import 'size.css';</style>
+            <rect width="100%" height="100%"/></svg>""".encodeToByteArray()
+        var loads = 0
+        val render = SvgRenderOptions {
+            styleSheetLoader = SvgStyleSheetLoader {
+                if (++loads == 1) "rect { fill: red }"
+                else "svg { width: 200px; height: 100px } rect { fill: blue }"
+            }
+        }
+        val decoder = KanvasSvgDecoder.Factory(renderOptions = render)
+        val extras = ImageRequest.Builder(context).maxBitmapSize(Size(20, 30)).build().extras
+        val options = Options(context, Size(20, 20), Scale.FIT, extras = extras)
+        val first = checkNotNull(decode(bytes, decoder, options)).image
+        assertEquals(20, first.width)
+        assertEquals(20, first.height)
+        assertEquals(0xffff0000.toInt(), first.toBitmap().pixel(5, 5))
+        assertEquals(1, loads)
+
+        val second = checkNotNull(decode(bytes, decoder, options)).image
+        assertEquals(20, second.width)
+        assertEquals(10, second.height)
+        assertEquals(0xff0000ff.toInt(), second.toBitmap().pixel(5, 5))
+        assertEquals(2, loads)
+    }
+
+    @Test
     fun fractionalLayoutRespectsPerAxisBitmapLimit() = runTest {
         val bytes = """<svg width="10.4" height="20"><rect width="10" height="20"/></svg>""".encodeToByteArray()
         val extras = ImageRequest.Builder(context).maxBitmapSize(Size(20, 100)).build().extras

@@ -772,6 +772,22 @@ public class ParsedSvgDocument internal constructor(
      * In [SvgInput.Readme] mode, external resource callbacks and additional CSS are ignored.
      */
     public fun renderResult(options: SvgRenderOptions = SvgRenderOptions.Default): SvgResult<SvgImageRaster> =
+        renderWithScale(options, null)
+
+    /**
+     * Chooses a scale from the unrounded CSS layout size before allocating the bitmap.
+     * Layout and drawing share one resource sample. [rasterScale] must return a positive
+     * finite multiplier. The raster limits in [options] still apply.
+     */
+    public fun renderResult(
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+        rasterScale: (Size) -> Float,
+    ): SvgResult<SvgImageRaster> = renderWithScale(options, rasterScale)
+
+    private fun renderWithScale(
+        options: SvgRenderOptions,
+        rasterScale: ((Size) -> Float)?,
+    ): SvgResult<SvgImageRaster> =
         withScopedResources(options) { viewport, fonts ->
             renderSvgRasterResult(
                 document = document,
@@ -781,6 +797,7 @@ public class ParsedSvgDocument internal constructor(
                 input = parseOptions.input,
                 fragment = options.fragment,
                 maxRasterScale = options.maxRasterScale,
+                rasterScale = rasterScale,
                 documentViewport = viewport,
                 imageResolver = options.imageResolver,
                 darkMode = options.darkMode,
@@ -803,6 +820,12 @@ public class ParsedSvgDocument internal constructor(
     /** Convenience overload of [renderResult] returning the rendered [SvgImageRaster] or null on failure. */
     public fun render(options: SvgRenderOptions = SvgRenderOptions.Default): SvgImageRaster? =
         renderResult(options).getOrNull()
+
+    /** Renders at a scale chosen from the CSS layout size, returning null on failure. */
+    public fun render(
+        options: SvgRenderOptions = SvgRenderOptions.Default,
+        rasterScale: (Size) -> Float,
+    ): SvgImageRaster? = renderResult(options, rasterScale).getOrNull()
 
     /**
      * Draws this SVG directly onto a Compose [ComposeCanvas] within [size], keeping vector paths,

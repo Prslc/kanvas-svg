@@ -363,6 +363,7 @@ internal fun renderSvgRasterResult(
     input: SvgInput,
     fragment: String? = null,
     maxRasterScale: Float = 2f,
+    rasterScale: ((Size) -> Float)? = null,
     documentViewport: SvgViewport? = null,
     imageResolver: SvgImageResolver? = null,
     darkMode: Boolean = false,
@@ -407,7 +408,11 @@ internal fun renderSvgRasterResult(
             )
         }
         require(width >= 1f && height >= 1f) { "SVG layout size is empty: ${width}x$height" }
-        val scale = minOf(maxRasterScale, rasterSide / maxOf(width, height))
+        val requestedScale = rasterScale?.invoke(Size(width, height)) ?: maxRasterScale
+        if (!requestedScale.isFinite() || requestedScale <= 0f) {
+            throw SvgLimitException(SvgFailureReason.InvalidOptions, "Invalid raster scale: $requestedScale")
+        }
+        val scale = minOf(requestedScale, maxRasterScale, rasterSide / maxOf(width, height))
         val bitmap = Bitmap.createBitmap(
             (width * scale).roundToInt().coerceAtLeast(1), (height * scale).roundToInt().coerceAtLeast(1),
             Bitmap.Config.ARGB_8888,
