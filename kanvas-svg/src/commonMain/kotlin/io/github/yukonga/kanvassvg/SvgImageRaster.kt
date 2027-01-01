@@ -7,6 +7,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.isSpecified
 import androidx.compose.ui.graphics.toArgb
+import kotlin.math.roundToInt
 
 /** A clickable `<a>` link region in CSS layout coordinates of the rendered SVG. */
 public class SvgLinkRegion(
@@ -664,6 +665,10 @@ public class ParsedSvgDocument internal constructor(
      * Takes `viewport`, `fragment`, `viewBox`, `preserveAspectRatio`, `targetId`, `renderDpi`, and stylesheets into account.
      */
     public fun measureLayoutSizeResult(options: SvgRenderOptions = SvgRenderOptions.Default): SvgResult<SvgSize> =
+        measurePreciseLayoutSizeResult(options).map { SvgSize(it.width.roundToInt(), it.height.roundToInt()) }
+
+    /** Returns the CSS layout dimensions before rounding, for computing constrained output scales. */
+    public fun measurePreciseLayoutSizeResult(options: SvgRenderOptions = SvgRenderOptions.Default): SvgResult<Size> =
         withScopedResources(options) { viewport, fonts ->
             measureSvgLayoutSizeResult(
                 document = document,
@@ -690,6 +695,10 @@ public class ParsedSvgDocument internal constructor(
                 interaction = options.interactionState,
             )
         }
+
+    /** Returns the unrounded CSS layout dimensions or null on failure. */
+    public fun measurePreciseLayoutSize(options: SvgRenderOptions = SvgRenderOptions.Default): Size? =
+        measurePreciseLayoutSizeResult(options).getOrNull()
 
     /** Convenience overload of [measureLayoutSizeResult] returning the measured [SvgSize] or null on failure. */
     public fun measureLayoutSize(options: SvgRenderOptions = SvgRenderOptions.Default): SvgSize? =

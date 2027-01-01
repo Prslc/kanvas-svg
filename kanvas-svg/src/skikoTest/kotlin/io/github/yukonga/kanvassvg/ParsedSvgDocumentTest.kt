@@ -26,6 +26,15 @@ import kotlin.test.assertTrue
 
 class ParsedSvgDocumentTest {
     @Test
+    fun preservesFractionalLayoutBeforeRasterScaling() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""<svg width="10.4" height="20.6"/>""").getOrThrow()
+        assertEquals(Size(10.4f, 20.6f), doc.measurePreciseLayoutSizeResult().getOrThrow())
+        assertEquals(Size(10.4f, 20.6f), doc.measurePreciseLayoutSize())
+        assertEquals(SvgSize(10, 21), doc.measureLayoutSize())
+        assertNull(doc.measurePreciseLayoutSize(SvgRenderOptions { maxLayoutSide = 10 }))
+    }
+
+    @Test
     fun rendersIndependentViewportsAndTargetsFromOneDocument() = svgRasterTest {
         val bytes = """
             <svg width="100%" height="100%">
