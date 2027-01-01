@@ -89,6 +89,8 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - 自定义内存缓存键时，在设置键之后调用 `kanvasSvg`。请求覆盖的 `currentColor`、`darkMode` 和 `cssVariables` 都会计入缓存键。CSS 变量会与工厂默认值合并。
 - 解码器接受 `image/svg+xml`，也会在前 1 KiB 内探测 SVG 标签，并尝试将 gzip 数据解析为 SVGZ。加载网络地址需另行配置 Coil 网络组件。
 
+在示例应用中选择 **Preview → Loader → Coil 3**。静态样例可切换 **Vector** 和 **Bitmap**，动画样例使用矢量播放，交互样例使用 GPU Direct。请求耗时不含示例应用单独解析元数据的时间。
+
 #### 在 AsyncImage 中播放 SVG 动画
 
 添加 `implementation(project(":kanvas-svg-coil3-compose"))` 即可引入解码器及其 Coil Compose 集成。按上例创建共享的 `vectorLoader`，注册 `KanvasSvgDecoder.Factory(renderToBitmap = false)`。在可组合函数中，为每个目标分别创建播放实例。
