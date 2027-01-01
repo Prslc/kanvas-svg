@@ -58,7 +58,7 @@ Canvas(modifier = Modifier.size(240.dp)) {
 }
 ```
 
-`ParsedSvgDocument` 提供元数据与布局查询（`intrinsicWidth`、`intrinsicHeight`、`viewBox`、`title`、`description`、`viewIds`、`elementIds`、`isAnimated`、`animationDurationMillis`、`isInteractive`、`measureLayoutSize`、`measurePreciseLayoutSize`、`measureElementBounds`、`hitTest`）。设置 `softwareFiltering = true` 可强制纯 CPU 滤镜；通过 `displayListCachePolicy`（`Auto` / `Always` / `Disabled`）控制显示列表缓存，并可通过 `doc.clearCache()` 显式释放。
+`ParsedSvgDocument` 提供元数据与布局查询（`intrinsicWidth`、`intrinsicHeight`、`viewBox`、`title`、`description`、`viewIds`、`elementIds`、`isAnimated`、`animationDurationMillis`、`animationDurationMillis(options)`、`isInteractive`、`measureLayoutSize`、`measurePreciseLayoutSize`、`measureElementBounds`、`hitTest`）。设置 `softwareFiltering = true` 可强制纯 CPU 滤镜；通过 `displayListCachePolicy`（`Auto` / `Always` / `Disabled`）控制显示列表缓存，并可通过 `doc.clearCache()` 显式释放。
 
 ### 声明式动画与指针交互
 

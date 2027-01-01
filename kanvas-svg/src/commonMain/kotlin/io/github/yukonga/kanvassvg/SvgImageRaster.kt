@@ -593,6 +593,25 @@ public class ParsedSvgDocument internal constructor(
     public val animationDurationMillis: Long? get() = metrics.animationDurationMillis
 
     /**
+     * Estimates the initial animation duration with [options] applied, using the same
+     * zero and indefinite values as [animationDurationMillis]. May load external CSS.
+     * A running controller can discover later changes to referenced styles.
+     */
+    public fun animationDurationMillis(options: SvgRenderOptions): Long? {
+        val defaultDuration = animationDurationMillis
+        if (input == SvgInput.Readme || !options.mayChangeSvgSelectors()) return defaultDuration
+        val smil = document.smilPlan.durationMillis ?: return null
+        return try {
+            val state = options.interactionState ?: SvgInteractionState.Empty
+            val styles = SvgInteractionStyles(this, options, options.sampleTimeMillis, state).current
+            val css = resolveCssDuration(this, options, styles, styles.cssAnimationSummary().second)
+            combinedAnimationEnd(smil, css)
+        } catch (_: IllegalArgumentException) {
+            defaultDuration
+        }
+    }
+
+    /**
      * True when pointer input can change rendering: `:hover`/`:active` selectors or SMIL event timing
      * (such as `begin="button.click"`). Drive these with [SvgAnimationController].
      */

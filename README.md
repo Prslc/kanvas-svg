@@ -58,7 +58,7 @@ Canvas(modifier = Modifier.size(240.dp)) {
 }
 ```
 
-`ParsedSvgDocument` exposes metadata and layout queries (`intrinsicWidth`, `intrinsicHeight`, `viewBox`, `title`, `description`, `viewIds`, `elementIds`, `isAnimated`, `animationDurationMillis`, `isInteractive`, `measureLayoutSize`, `measurePreciseLayoutSize`, `measureElementBounds`, `hitTest`). Use `softwareFiltering = true` for CPU-only filtering, configure `displayListCachePolicy` (`Auto` / `Always` / `Disabled`), and call `doc.clearCache()` to release cached GPU display lists.
+`ParsedSvgDocument` exposes metadata and layout queries (`intrinsicWidth`, `intrinsicHeight`, `viewBox`, `title`, `description`, `viewIds`, `elementIds`, `isAnimated`, `animationDurationMillis`, `animationDurationMillis(options)`, `isInteractive`, `measureLayoutSize`, `measurePreciseLayoutSize`, `measureElementBounds`, `hitTest`). Use `softwareFiltering = true` for CPU-only filtering, configure `displayListCachePolicy` (`Auto` / `Always` / `Disabled`), and call `doc.clearCache()` to release cached GPU display lists.
 
 ### Declarative animation & pointer interaction
 

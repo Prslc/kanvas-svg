@@ -26,6 +26,18 @@ import kotlin.test.assertTrue
 
 class ParsedSvgDocumentTest {
     @Test
+    fun animationDurationUsesTheRequestedViewportAndTarget() = svgRasterTest {
+        val doc = parseSvgDocumentResult("""<svg width="40" height="20"><style>
+            @keyframes fade { from { opacity: 1 } to { opacity: 0 } }
+            @media (min-width: 60px) { rect:target { animation: fade 320ms linear } }
+        </style><rect id="swatch" width="40" height="20"/></svg>""").getOrThrow()
+        val wide = SvgRenderOptions { viewport = SvgSize(80, 20) }
+        assertEquals(0L, doc.animationDurationMillis(wide))
+        assertEquals(320L, doc.animationDurationMillis(wide.newBuilder().apply { targetId = "swatch" }.build()))
+        assertEquals(0L, doc.animationDurationMillis)
+    }
+
+    @Test
     fun preservesFractionalLayoutBeforeRasterScaling() = svgRasterTest {
         val doc = parseSvgDocumentResult("""<svg width="10.4" height="20.6"/>""").getOrThrow()
         assertEquals(Size(10.4f, 20.6f), doc.measurePreciseLayoutSizeResult().getOrThrow())
