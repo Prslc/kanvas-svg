@@ -17,3 +17,4 @@ rootProject.name = "KanvasSVG"
 include(":kanvas-svg")
 include(":example")
 include(":example:android")
+include(":kanvas-svg-coil3")
