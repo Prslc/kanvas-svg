@@ -90,6 +90,24 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - 按请求切换解码器时，使用 `kanvasSvg(factory = decoder)`，让 Coil 在查询内存缓存前区分不同输出。配置相同的工厂可以共享缓存。包含资源回调或交互状态时，缓存按工厂实例隔离。
 - 解码器接受 `image/svg+xml`，也会在前 1 KiB 内探测 SVG 标签，并尝试将 gzip 数据解析为 SVGZ。加载网络地址需另行配置 Coil 网络组件。
 
+#### 在 AsyncImage 中播放 SVG 动画
+
+添加 `implementation(project(":kanvas-svg-coil3-compose"))` 即可引入解码器及其 Coil Compose 集成。按上例创建共享的 `vectorLoader`，注册 `KanvasSvgDecoder.Factory(renderToBitmap = false)`。在可组合函数中，为每个目标分别创建播放实例。
+
+```kotlin
+import io.github.yukonga.kanvassvg.coil3.rememberKanvasSvgAnimation
+
+val playback = rememberKanvasSvgAnimation()
+AsyncImage(
+    model = svgBytes,
+    imageLoader = vectorLoader,
+    transform = playback.transform,
+    contentDescription = null,
+)
+```
+
+SMIL 和 CSS 动画从 `sampleTimeMillis` 开始，按文档定义的时间播放。设置 `loop = true` 可循环播放有限时间轴，设置 `autoPlay = false` 可从暂停状态开始。加载后通过 `playback.controller` 播放、暂停、跳转或调速。Coil 更换画笔或目标离开组合时，控制器会解绑。目标不可见但仍保留在组合中时，传入 `active = false` 可暂停帧时钟。修改 `loop` 会更新当前控制器。外部样式表可在下次绘制时启动动画，空闲画笔不会轮询加载器。位图结果保持静态。
+
 ### 声明式动画与指针交互
 
 ```kotlin

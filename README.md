@@ -90,6 +90,24 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - When switching decoders per request, use `kanvasSvg(factory = decoder)` so Coil can distinguish the outputs before checking its memory cache. Equivalent factories share entries. Factories with resource callbacks or interaction state use separate entries per instance.
 - The decoder accepts `image/svg+xml`, detects SVG tags in the first KiB, and probes gzip data for SVGZ. Supply a Coil network fetcher separately for URLs.
 
+#### Animated SVGs in AsyncImage
+
+Add `implementation(project(":kanvas-svg-coil3-compose"))` to include the decoder and its Coil Compose integration. Build a shared `vectorLoader` as above with `KanvasSvgDecoder.Factory(renderToBitmap = false)`. In your composable, remember one playback instance per target.
+
+```kotlin
+import io.github.yukonga.kanvassvg.coil3.rememberKanvasSvgAnimation
+
+val playback = rememberKanvasSvgAnimation()
+AsyncImage(
+    model = svgBytes,
+    imageLoader = vectorLoader,
+    transform = playback.transform,
+    contentDescription = null,
+)
+```
+
+SMIL and CSS animations start at `sampleTimeMillis` and follow the document’s timing. Set `loop = true` to repeat a finite timeline or `autoPlay = false` to start paused. After loading, use `playback.controller` to play, pause, seek or change speed. The controller detaches when Coil replaces the painter or the target leaves composition. For a hidden target retained in composition, pass `active = false` to suspend its clock. Changing `loop` updates the current controller. An external stylesheet can start playback on a later draw. Idle painters do not poll the loader. Bitmap results stay static.
+
 ### Declarative animation & pointer interaction
 
 ```kotlin
