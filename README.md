@@ -60,6 +60,36 @@ Canvas(modifier = Modifier.size(240.dp)) {
 
 `ParsedSvgDocument` exposes metadata and layout queries (`intrinsicWidth`, `intrinsicHeight`, `viewBox`, `title`, `description`, `viewIds`, `elementIds`, `isAnimated`, `animationDurationMillis`, `animationDurationMillis(options)`, `isInteractive`, `measureLayoutSize`, `measurePreciseLayoutSize`, `measureElementBounds`, `hitTest`). Use `softwareFiltering = true` for CPU-only filtering, configure `displayListCachePolicy` (`Auto` / `Always` / `Disabled`), and call `doc.clearCache()` to release cached GPU display lists.
 
+### Coil 3
+
+Add `implementation(project(":kanvas-svg-coil3"))` alongside Coil Compose. The optional module uses Coil Core 3.7.0. Register the decoder once on a shared loader. If you also use `coil-svg`, register KanvasSVG first.
+
+```kotlin
+import androidx.compose.ui.graphics.Color
+import coil3.ImageLoader
+import coil3.compose.AsyncImage
+import coil3.request.ImageRequest
+import io.github.yukonga.kanvassvg.coil3.KanvasSvgDecoder
+import io.github.yukonga.kanvassvg.coil3.kanvasSvg
+
+val loader = ImageLoader.Builder(context)
+    .components { add(KanvasSvgDecoder.Factory()) }
+    .build()
+
+val request = ImageRequest.Builder(context)
+    .data(svgBytes)
+    .kanvasSvg(currentColor = Color.White, darkMode = true)
+    .build()
+
+AsyncImage(model = request, imageLoader = loader, contentDescription = null)
+```
+
+- The factory accepts `parseOptions` and `renderOptions`. Rasterization uses Coil’s requested size, scale and bitmap limits within the KanvasSVG caps (by default 2× layout size and 2048 px per side).
+- Use `KanvasSvgDecoder.Factory(renderToBitmap = false)` for direct vector drawing. Each target gets its own vector image. Vector draws run on the drawing thread and skip Coil’s memory cache. Without the animation transform, both modes show a static frame at `sampleTimeMillis`.
+- Call `kanvasSvg` after setting any custom memory cache key. Overrides for `currentColor`, `darkMode` and `cssVariables` participate in the key. CSS variables merge with factory defaults.
+- When switching decoders per request, use `kanvasSvg(factory = decoder)` so Coil can distinguish the outputs before checking its memory cache. Equivalent factories share entries. Factories with resource callbacks or interaction state use separate entries per instance.
+- The decoder accepts `image/svg+xml`, detects SVG tags in the first KiB, and probes gzip data for SVGZ. Supply a Coil network fetcher separately for URLs.
+
 ### Declarative animation & pointer interaction
 
 ```kotlin
