@@ -90,6 +90,8 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - 按请求切换解码器时，使用 `kanvasSvg(factory = decoder)`，让 Coil 在查询内存缓存前区分不同输出。配置相同的工厂可以共享缓存。包含资源回调或交互状态时，缓存按工厂实例隔离。
 - 解码器接受 `image/svg+xml`，也会在前 1 KiB 内探测 SVG 标签，并尝试将 gzip 数据解析为 SVGZ。加载网络地址需另行配置 Coil 网络组件。
 
+在示例应用中选择 **Preview → Loader → Coil 3**。静态样例可切换 **Vector** 和 **Bitmap**，动画样例使用矢量播放，交互样例使用 GPU Direct。
+
 #### 在 AsyncImage 中播放 SVG 动画
 
 添加 `implementation(project(":kanvas-svg-coil3-compose"))` 即可引入解码器及其 Coil Compose 集成。按上例创建共享的 `vectorLoader`，注册 `KanvasSvgDecoder.Factory(renderToBitmap = false)`。在可组合函数中，为每个目标分别创建播放实例。

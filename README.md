@@ -90,6 +90,8 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 - When switching decoders per request, use `kanvasSvg(factory = decoder)` so Coil can distinguish the outputs before checking its memory cache. Equivalent factories share entries. Factories with resource callbacks or interaction state use separate entries per instance.
 - The decoder accepts `image/svg+xml`, detects SVG tags in the first KiB, and probes gzip data for SVGZ. Supply a Coil network fetcher separately for URLs.
 
+In the example app, choose **Preview → Loader → Coil 3**. Static samples support both **Vector** and **Bitmap**. Animated samples use vector playback, and interactive samples use GPU Direct.
+
 #### Animated SVGs in AsyncImage
 
 Add `implementation(project(":kanvas-svg-coil3-compose"))` to include the decoder and its Coil Compose integration. Build a shared `vectorLoader` as above with `KanvasSvgDecoder.Factory(renderToBitmap = false)`. In your composable, remember one playback instance per target.
