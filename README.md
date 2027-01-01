@@ -94,7 +94,7 @@ In the example app, choose **Preview → Loader → Coil 3**. Static samples sup
 
 #### Animated SVGs in AsyncImage
 
-Add `implementation(project(":kanvas-svg-coil3-compose"))` to include the decoder and its Coil Compose integration. Build a shared `vectorLoader` as above with `KanvasSvgDecoder.Factory(renderToBitmap = false)`. In your composable, remember one playback instance per target.
+Add `implementation(project(":kanvas-svg-coil3-compose"))` to include the decoder and its Coil Compose integration. Build a shared `vectorLoader` as above with `KanvasSvgDecoder.Factory(renderToBitmap = false)`. Remember one playback instance per target. Read `playback.transform` directly at the image call site so removing the image also stops playback with crossfade enabled.
 
 ```kotlin
 import io.github.yukonga.kanvassvg.coil3.rememberKanvasSvgAnimation

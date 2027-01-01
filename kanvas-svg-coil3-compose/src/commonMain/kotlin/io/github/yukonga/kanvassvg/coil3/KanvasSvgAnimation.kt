@@ -44,15 +44,32 @@ public class KanvasSvgAnimation internal constructor(
     /** The current SVG timeline, including an idle timeline waiting for external CSS on a later draw. */
     public val controller: SvgAnimationController? get() = current?.controller
 
-    /** Pass to the transform parameter of AsyncImage or rememberAsyncImagePainter. */
-    public val transform: (State) -> State = ::transformState
+    /**
+     * Read this at the AsyncImage or rememberAsyncImagePainter call site so that
+     * removing that image also releases playback when Coil wraps the painter.
+     */
+    public val transform: (State) -> State
+        @Composable get() = remember(this) { Binding() }.transform
 
-    private fun transformState(state: State): State {
-        if (state !is State.Success) return state
-        val image = state.result.image as? KanvasSvgImage ?: return state
-        // An external sheet can introduce an animation on a later draw.
-        if (!image.isAnimated && image.options.styleSheetLoader == null) return state
-        return state.copy(painter = Target(image, state.painter))
+    private inner class Binding : RememberObserver {
+        val transform: (State) -> State = ::transformState
+
+        private fun transformState(state: State): State {
+            if (state !is State.Success) return state
+            val image = state.result.image as? KanvasSvgImage ?: return state
+            // An external sheet can introduce an animation on a later draw.
+            if (!image.isAnimated && image.options.styleSheetLoader == null) return state
+            return state.copy(painter = Target(this, image, state.painter))
+        }
+
+        override fun onRemembered() = Unit
+
+        override fun onForgotten() {
+            // Crossfade wraps the painter and can prevent Target.onForgotten from running.
+            current?.takeIf { it.owner === this }?.onForgotten()
+        }
+
+        override fun onAbandoned() = onForgotten()
     }
 
     @Composable
@@ -74,8 +91,12 @@ public class KanvasSvgAnimation internal constructor(
         }
     }
 
-    // Coil calls RememberObserver when a painter becomes current, is replaced, or leaves composition.
-    private inner class Target(val image: KanvasSvgImage, val fallback: Painter) : Painter(), RememberObserver {
+    // Coil notifies the target directly when a request replaces the current painter.
+    private inner class Target(
+        val owner: Binding,
+        val image: KanvasSvgImage,
+        val fallback: Painter,
+    ) : Painter(), RememberObserver {
         val controller = SvgAnimationController(image.document, autoPlay).apply {
             loop = this@KanvasSvgAnimation.loop
             if (image.options.sampleTimeMillis > 0L) seekTo(image.options.sampleTimeMillis)

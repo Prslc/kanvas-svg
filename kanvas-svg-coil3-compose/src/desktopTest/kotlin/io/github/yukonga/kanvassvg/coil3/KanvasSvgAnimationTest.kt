@@ -12,6 +12,7 @@ import coil3.ImageLoader
 import coil3.PlatformContext
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
+import coil3.request.crossfade
 import io.github.yukonga.kanvassvg.SvgRenderOptions
 import io.github.yukonga.kanvassvg.SvgStyleSheetLoader
 import kotlin.test.AfterTest
@@ -38,6 +39,43 @@ class KanvasSvgAnimationTest {
 
     @AfterTest
     fun close() = loader.shutdown()
+
+    @Test
+    fun removingCrossfadedImageStopsPlaybackWhileOwnerStaysComposed() {
+        val request = ImageRequest.Builder(PlatformContext.INSTANCE)
+            .data(css.encodeToByteArray())
+            .crossfade(true)
+            .build()
+        val visible = mutableStateOf(true)
+        lateinit var playback: KanvasSvgAnimation
+        val scene = ImageComposeScene(100, 20, Density(1f)) {
+            playback = rememberKanvasSvgAnimation()
+            if (visible.value) {
+                AsyncImage(request, null, loader, transform = playback.transform, modifier = Modifier.fillMaxSize())
+            }
+        }
+        try {
+            val clock = Frames(scene)
+            clock.await { (playback.controller?.currentTimeMillis ?: 0L) > 0L }
+            val first = assertNotNull(playback.controller)
+            clock.frame(500)
+            visible.value = false
+            clock.frame()
+            val stoppedAt = first.currentTimeMillis
+            clock.frame(400)
+            assertEquals(stoppedAt, first.currentTimeMillis)
+            assertFalse(first.needsFrames)
+            assertNull(playback.controller)
+
+            visible.value = true
+            clock.await { (playback.controller?.currentTimeMillis ?: 0L) > 0L }
+            assertTrue(first !== playback.controller)
+            assertEquals(stoppedAt, first.currentTimeMillis)
+        } finally {
+            scene.close()
+        }
+        assertNull(playback.controller)
+    }
 
     @Test
     fun externalSheetCanStartPlaybackOnRedraw() {

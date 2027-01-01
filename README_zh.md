@@ -94,7 +94,7 @@ AsyncImage(model = request, imageLoader = loader, contentDescription = null)
 
 #### 在 AsyncImage 中播放 SVG 动画
 
-添加 `implementation(project(":kanvas-svg-coil3-compose"))` 即可引入解码器及其 Coil Compose 集成。按上例创建共享的 `vectorLoader`，注册 `KanvasSvgDecoder.Factory(renderToBitmap = false)`。在可组合函数中，为每个目标分别创建播放实例。
+添加 `implementation(project(":kanvas-svg-coil3-compose"))` 即可引入解码器及其 Coil Compose 集成。按上例创建共享的 `vectorLoader`，注册 `KanvasSvgDecoder.Factory(renderToBitmap = false)`。在可组合函数中，为每个目标分别创建播放实例。直接在图片调用处读取 `playback.transform`，这样开启淡入淡出时，移除图片也会停止播放。
 
 ```kotlin
 import io.github.yukonga.kanvassvg.coil3.rememberKanvasSvgAnimation
